@@ -73,8 +73,10 @@ Then:
    keep it there.
 2. **Grant its permissions:** run `backstage doctor` (or wait for macOS to ask) and turn on
    Backstage in the three lists above.
-3. **The command-line tool** agents use: Homebrew links `backstage` for you; from the DMG, choose
-   **Install Command-Line Tool…** in the menu.
+3. **The command-line tool** agents use is installed for you: Homebrew links `backstage`, and the
+   app links it into `/opt/homebrew/bin` or `/usr/local/bin` when it starts, if it can do that
+   without an administrator password. Otherwise choose **Install Command-Line Tool…** in the menu.
+   The link leads into the app, so updates keep it current.
 4. **Your coding agents:** `backstage install --hooks` adds the skill and hook for Claude Code,
    Codex, Grok, Cursor and OpenCode.
 

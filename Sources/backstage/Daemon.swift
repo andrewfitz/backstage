@@ -313,6 +313,7 @@ final class Daemon {
                 log("running as \(bundle.lastPathComponent): serving commands on \(AppMode.socketPath)")
             } catch { log("couldn't serve commands: \(error)") }
             updater = Updater()
+            if Paths.isDefaultHome { CommandLineTool.installQuietly(log: log) }
             if updater != nil { log("updates: checking with Sparkle") }
         }
         log(inputGuardUp ? "input guard up" : "input guard unavailable (event tap refused; Accessibility not granted?): input commands will refuse to run")

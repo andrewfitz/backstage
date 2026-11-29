@@ -13,7 +13,9 @@
 - **Auto-send:** apps that go backstage whenever they start, however you open them, always or
   for a while (`--for 2h`, `--until 18:00`, `--until tomorrow`). Set it from an app's Always Send
   Backstage submenu, Auto-Send ▸ Add App…, or `backstage settings auto-send add <app>`.
-- **Install Command-Line Tool…** in the menu, for DMG installs.
+- **The `backstage` command installs itself:** the app links it into `/opt/homebrew/bin` or
+  `/usr/local/bin` when it can without an administrator password (never over another
+  `backstage`); otherwise **Install Command-Line Tool…** in the menu does it.
 - Quitting the app (an update, logout) shuts it down cleanly: apps you sent come back to your
   screen, agents' apps are quit.
 - The Homebrew formula is replaced by the cask; `brew update` moves you over (see the README).

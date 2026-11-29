@@ -29,7 +29,10 @@ and a command whose caller goes away (a tool timeout, Ctrl-C) is ended. `help`, 
 process. The command-line version (`make install`, the old formula) runs everything in the
 calling process, as before, and its permissions belong to the terminal or agent host that starts
 the daemon. `BACKSTAGE_LOCAL=1` runs an app install's command in the calling process too
-(diagnostics).
+(diagnostics). At startup the app links `backstage` into `/opt/homebrew/bin` or `/usr/local/bin`
+when the folder is writable without an administrator password and holds no other `backstage`
+(a link into a Backstage.app is replaced); the menu's Install Command-Line Tool… otherwise uses
+the administrator prompt.
 
 **Hidden display.** A virtual monitor that only backstage's daemon can see. It's created when
 the daemon starts and parked touching only the bottom-right corner of your desktop, never along
