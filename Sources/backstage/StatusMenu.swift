@@ -644,6 +644,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         menu.addItem(.separator())
         menu.addItem(sendItem())
         menu.addItem(sendToItem())
+        menu.addItem(autoSendItem())
         let recover = NSMenuItem(title: "Recover Lost Windows", action: #selector(recoverWindows), keyEquivalent: "")
         recover.target = self
         recover.toolTip = "Brings windows of apps backstage isn't running back to your screen when they've ended up on a hidden display "
@@ -724,6 +725,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
             + (app.audioMode == .inaudible ? "It stays silent until it's relaunched." : "You'll hear its sound again.")
         sub.addItem(show)
         sub.addItem(moveItem(for: app, name: name))
+        if let id = app.bundleID { sub.addItem(alwaysSendItem(bundleID: id, name: name)) }
         sub.addItem(.separator())
         sub.addItem(action("Quit \(name)", #selector(quitApp(_:))))
         // Hold Option, as in the Apple menu.
@@ -1049,6 +1051,122 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         do { try Settings.update { $0.keepInMenuBar = !$0.keep } }
         catch { d.log("couldn't save settings: \(error)"); return }
         d.applySettings()
+    }
+
+    // MARK: auto-send
+
+    /// Auto-Send ▸: the rules (each with Remove), and Add App….
+    private func autoSendItem() -> NSMenuItem {
+        let item = NSMenuItem(title: "Auto-Send", action: nil, keyEquivalent: "")
+        item.toolTip = "Apps that go backstage whenever they start, however you open them"
+        let sub = NSMenu()
+        sub.autoenablesItems = false
+        let rules = (daemon?.settings.autoSend ?? []).filter { $0.active() }
+        if rules.isEmpty {
+            let none = NSMenuItem(title: "No apps yet", action: nil, keyEquivalent: "")
+            none.isEnabled = false
+            sub.addItem(none)
+        }
+        for rule in rules {
+            let row = NSMenuItem(title: rule.name, action: nil, keyEquivalent: "")
+            if #available(macOS 14.4, *) { row.subtitle = rule.describedUntil.prefix(1).uppercased() + rule.describedUntil.dropFirst() }
+            if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: rule.bundleID) {
+                let icon = NSWorkspace.shared.icon(forFile: url.path)
+                icon.size = NSSize(width: 16, height: 16)
+                row.image = icon
+            }
+            let actions = NSMenu()
+            actions.addItem(alwaysSendItem(bundleID: rule.bundleID, name: rule.name, title: "Send Backstage"))
+            row.submenu = actions
+            sub.addItem(row)
+        }
+        sub.addItem(.separator())
+        let add = NSMenuItem(title: "Add App…", action: #selector(addAutoSendApp), keyEquivalent: "")
+        add.target = self
+        add.toolTip = "Pick an app that should go backstage whenever it starts"
+        sub.addItem(add)
+        item.submenu = sub
+        return item
+    }
+
+    /// "Always Send Backstage ▸": Always, For 1 Hour, Until Tomorrow, Off.
+    private func alwaysSendItem(bundleID: String, name: String, title: String = "Always Send Backstage") -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        let current = daemon?.activeAutoSendRule(for: bundleID)
+        let sub = NSMenu()
+        sub.autoenablesItems = false
+        func choice(_ title: String, _ until: Double?, remove: Bool, on: Bool) {
+            let c = NSMenuItem(title: title, action: #selector(chooseAutoSend(_:)), keyEquivalent: "")
+            c.target = self
+            c.representedObject = AutoSendChoice(bundleID: bundleID, name: name, until: until, remove: remove)
+            c.state = on ? .on : .off
+            sub.addItem(c)
+        }
+        choice("Always", nil, remove: false, on: current != nil && current?.until == nil)
+        choice("For 1 Hour", Date().timeIntervalSince1970 + 3600, remove: false, on: false)
+        choice("Until Tomorrow, 6 AM", AutoSendTime.tomorrowMorning(), remove: false, on: false)
+        if let until = current?.until {
+            let shown = NSMenuItem(title: current!.describedUntil.prefix(1).uppercased() + current!.describedUntil.dropFirst(), action: nil, keyEquivalent: "")
+            shown.state = .on
+            shown.isEnabled = false
+            _ = until
+            sub.insertItem(shown, at: 0)
+        }
+        sub.addItem(.separator())
+        choice("Off", nil, remove: true, on: current == nil)
+        item.submenu = sub
+        item.toolTip = "Send \(name) backstage whenever it starts, however you open it"
+        if current != nil { item.badge = NSMenuItemBadge(string: "✓") }
+        return item
+    }
+
+    final class AutoSendChoice: NSObject {
+        let bundleID: String, name: String, until: Double?, remove: Bool
+        init(bundleID: String, name: String, until: Double?, remove: Bool) {
+            self.bundleID = bundleID; self.name = name; self.until = until; self.remove = remove
+        }
+    }
+
+    @objc private func chooseAutoSend(_ sender: NSMenuItem) {
+        guard let d = daemon, let choice = sender.representedObject as? AutoSendChoice else { return }
+        var confirmed = false
+        if !choice.remove, let notice = sendCaution(bundleID: choice.bundleID, name: choice.name) {
+            // A terminal or agent host: confirmed once, here, not at every launch.
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Always send \(choice.name) backstage?"
+            alert.informativeText = notice + " Whenever it starts, it will go backstage: you won't see it or type into it until you choose Show on My Screen in the backstage menu."
+            alert.addButton(withTitle: "Always Send Backstage")
+            alert.addButton(withTitle: "Cancel")
+            NSApp.activate(ignoringOtherApps: true)
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            confirmed = true
+        }
+        d.setAutoSendRule(bundleID: choice.bundleID, name: choice.name, until: choice.until, remove: choice.remove, confirmed: confirmed)
+    }
+
+    @objc private func addAutoSendApp() {
+        guard let d = daemon else { return }
+        let panel = NSOpenPanel()
+        panel.title = "Choose an app to send backstage whenever it starts"
+        panel.prompt = "Add"
+        panel.allowedContentTypes = [.applicationBundle]
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.allowsMultipleSelection = false
+        NSApp.activate(ignoringOtherApps: true)
+        guard panel.runModal() == .OK, let url = panel.url, let bundle = Bundle(url: url), let id = bundle.bundleIdentifier else { return }
+        let name = (bundle.infoDictionary?["CFBundleName"] as? String) ?? url.deletingPathExtension().lastPathComponent
+        if let why = sendRefusal(bundleID: id, name: name, path: url.path) {
+            let alert = NSAlert()
+            alert.messageText = "\(name) can't be sent backstage"
+            alert.informativeText = why.prefix(1).uppercased() + why.dropFirst() + "."
+            alert.runModal()
+            return
+        }
+        let item = NSMenuItem()
+        item.representedObject = AutoSendChoice(bundleID: id, name: name, until: nil, remove: false)
+        chooseAutoSend(item)
+        _ = d
     }
 
     @objc private func toggleStartAtLogin() {

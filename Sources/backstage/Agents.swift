@@ -169,12 +169,14 @@ func cmdShow(_ args: Args) throws -> [String: Any] {
                     openArgs = [url.path]
                     isApp = Bundle(url: url)?.bundleIdentifier != nil && url.pathExtension == "app"
                     handler = isApp ? url : NSWorkspace.shared.urlForApplication(toOpen: url)
+                    if let id = handler.flatMap({ Bundle(url: $0)?.bundleIdentifier }) { ShowExemptions.note(bundleID: id) }
                 }
             } else {
                 let url = try resolveApp(target)
                 openArgs = [url.path]
                 isApp = true
                 handler = url
+                if let id = Bundle(url: url)?.bundleIdentifier { ShowExemptions.note(bundleID: id) }
             }
         }
         if let handler, managedInstanceRunning(of: handler) {

@@ -263,6 +263,11 @@ final class Daemon {
 
         lastUserApp = NSWorkspace.shared.frontmostApplication
         if let front = lastUserApp { noteUserApp(front) }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] n in
+            if let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
+                self?.considerAutoSend(app, reason: "started")
+            }
+        }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] n in
             guard let self, let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
             if self.managed.contains(app.processIdentifier) {
@@ -797,6 +802,7 @@ final class Daemon {
             }
         }
         if first || old.startAtLogin != settings.startAtLogin { applyLoginItem() }
+        if first || old.autoSend != settings.autoSend { autoSendRulesChanged(old: first ? nil : old.autoSend) }
         do { try writeInfo() } catch { log("cannot update display state: \(error)") }
         statusMenu?.update(apps: managed.count)
     }
@@ -1034,6 +1040,9 @@ final class Daemon {
     /// (as a display the system removed always has); an extra one is dropped.
     var nextHostCheck = 0.0
     var nextStandInCheck = 0.0
+    /// Apps queued by auto-send rules, with when to give up (AutoSend.swift).
+    var autoSendPending: [pid_t: Double] = [:]
+    var nextAutoSend = 0.0
     /// Backstage.app's command socket (AppMode.swift).
     var execServer: ExecServer?
     /// The stand-in screen's host while no real display is attached (StandIn.swift).
@@ -1129,6 +1138,7 @@ final class Daemon {
         if now >= nextSettingsCheck {
             nextSettingsCheck = now + 0.5
             if settingsStamp() != settingsApplied { applySettings() }
+            if !autoSendPending.isEmpty, now >= nextAutoSend { nextAutoSend = now + 1; processAutoSends(now: now) }
             if testSendRequests { checkTestSendRequest(); checkTestMoveRequest() }
         }
         // Auto-Hide When Idle off: never idle. Turning it on starts the idle timeout from then.

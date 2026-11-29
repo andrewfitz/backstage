@@ -14,6 +14,8 @@ struct Settings: Codable, Equatable {
     var hotkey: String?
     /// Open Backstage.app at login (a login item the daemon registers). nil: off.
     var startAtLogin: Bool?
+    /// Apps sent backstage whenever they start (AutoSend.swift).
+    var autoSend: [AutoSendRule]?
 
     static var url: URL { Paths.dir.appendingPathComponent("settings.json") }
 
@@ -36,6 +38,9 @@ struct Settings: Codable, Equatable {
             if updated.keepInMenuBar != current.keepInMenuBar { object["keepInMenuBar"] = updated.keepInMenuBar }
             if updated.hotkey != current.hotkey { object["hotkey"] = updated.hotkey }
             if updated.startAtLogin != current.startAtLogin { object["startAtLogin"] = updated.startAtLogin }
+            if updated.autoSend != current.autoSend {
+                object["autoSend"] = try updated.autoSend.map { try JSONSerialization.jsonObject(with: JSONEncoder().encode($0)) }
+            }
             let output = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys])
             try output.write(to: destination, options: .atomic)
         }
@@ -59,7 +64,8 @@ struct Settings: Codable, Equatable {
     /// For `status` and `settings`.
     func json() -> [String: Any] {
         var out: [String: Any] = ["autoHide": autoHide, "keepInMenuBar": keep, "hotkey": effectiveHotKey ?? "off",
-                                  "startAtLogin": startAtLogin ?? false]
+                                  "startAtLogin": startAtLogin ?? false,
+                                  "autoSend": (autoSend ?? []).filter { $0.active() }.map { $0.json() }]
         if let spec = effectiveHotKey, let combo = try? HotKeyCombo(spec) { out["hotkeySymbols"] = combo.symbols }
         if hotkey == nil, !Paths.isDefaultHome { out["hotkeyNote"] = "off by default outside ~/.backstage; set one with `backstage settings hotkey <combo>`" }
         return out
@@ -218,6 +224,8 @@ func cmdSettings(_ args: Args) throws -> [String: Any] {
         }
         let keep = name == "auto-hide" ? !on : on
         change = { $0.keepInMenuBar = keep }
+    case ("auto-send", _):
+        change = try autoSendSettingsChange(args)
     case ("start-at-login", let value?):
         let on: Bool
         switch value.lowercased() {
@@ -241,7 +249,7 @@ func cmdSettings(_ args: Args) throws -> [String: Any] {
             change = { $0.hotkey = combo.spec }
         }
     default:
-        throw CLIError("usage: backstage settings [auto-hide on|off | hotkey <combo|off> | start-at-login on|off]  (combo e.g. ctrl+opt+cmd+b)")
+        throw CLIError("usage: backstage settings [auto-hide on|off | hotkey <combo|off> | start-at-login on|off | auto-send add|remove|list …]  (combo e.g. ctrl+opt+cmd+b)")
     }
     let update = try change.map(Settings.update)
     let settings = update?.settings ?? Settings.load()

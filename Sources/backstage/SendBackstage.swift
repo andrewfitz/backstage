@@ -266,10 +266,14 @@ extension Daemon {
     /// `target` replaces the frontmost app (the daemon's test trigger only).
     /// `to`: "new" or a display number (the menu's Send Front Window To); nil: the display the
     /// user's sent apps are on, else the primary.
+    /// `quiet` (auto-send): no cue when it can't send; the queue tries again.
     func sendFrontWindowBackstage(from origin: String, target: NSRunningApplication? = nil, to want: String? = nil,
-                                  confirmed: Bool = false) {
+                                  confirmed: Bool = false, quiet: Bool = false) {
         guard !stopping, !shutdownRequested else { return }
-        guard !sendInFlight, !sendConfirming else { log("send backstage (\(origin)): already sending one; ignored"); return }
+        guard !sendInFlight, !sendConfirming else {
+            if !quiet { log("send backstage (\(origin)): already sending one; ignored") }
+            return
+        }
         guard let front = target ?? NSWorkspace.shared.frontmostApplication, !front.isTerminated else {
             log("send backstage (\(origin)): refused: no frontmost app")
             statusMenu?.sendCue(text: "Nothing to send backstage", success: false)
@@ -327,7 +331,7 @@ extension Daemon {
                     self.confirmSend(front, name: name, notice: notice, origin: origin, to: want)
                 } else {
                     let why = result["refused"] as? String ?? result["error"] as? String ?? "it didn't finish"
-                    self.statusMenu?.sendCue(text: "Can't send \(name) backstage: \(why)", success: false)
+                    if !quiet { self.statusMenu?.sendCue(text: "Can't send \(name) backstage: \(why)", success: false) }
                 }
             }
         }
