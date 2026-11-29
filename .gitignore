@@ -6,3 +6,4 @@ load-results/
 *.orig
 dist/Backstage.app/
 dist/*.dmg
+dist/appcast.xml

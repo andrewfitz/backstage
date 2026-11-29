@@ -154,7 +154,7 @@ func launch(_ args: Args) throws -> [String: Any] {
     let audio = try planAudio(args, executable: bareExecutable ?? bundleExecutable,
                               name: bareExecutable?.lastPathComponent ?? url.deletingPathExtension().lastPathComponent)
     guard AXIsProcessTrusted() else {
-        throw CLIError("launch requires Accessibility permission for the terminal or agent host in System Settings > Privacy & Security > Accessibility")
+        throw CLIError("launch requires Accessibility permission for \(AppMode.bundleURL != nil && AppMode.proxied ? "Backstage" : "the terminal or agent host") in System Settings > Privacy & Security > Accessibility")
     }
     guard audioSupported() else { throw CLIError("audio muting needs macOS 14.2 or later, so backstage can't launch apps on this Mac") }
     let session = try Session.current()

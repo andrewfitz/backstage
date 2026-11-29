@@ -99,14 +99,20 @@ func audioSupported() -> Bool {
 
 func readAudioHealth() -> AudioHealth? { readJSON(AudioFiles.health, AudioHealth.self) }
 
+/// The host's name as System Settings lists it: Backstage when the daemon is Backstage.app.
+private func hostName(_ name: String, _ path: String?) -> String {
+    path?.contains(".app/Contents/MacOS/backstage") == true ? "Backstage" : name
+}
+
 private func hostDescription(_ h: AudioHealth?) -> String {
     guard let host = h?.host else { return "the app that started the backstage daemon (your terminal or agent host)" }
+    if hostName(host.name, host.path) == "Backstage" { return "Backstage" }
     return "\(host.name)\(host.path.map { " (\($0))" } ?? ""), the app that started the backstage daemon"
 }
 
 func audioGrantHelp(_ h: AudioHealth?) -> String {
     "System Settings › Privacy & Security › Screen & System Audio Recording › System Audio Recording Only: enable "
-        + "\(h?.host?.name ?? "your terminal or agent host"), then run `backstage doctor`"
+        + "\(h?.host.map { hostName($0.name, $0.path) } ?? "your terminal or agent host"), then run `backstage doctor`"
 }
 
 /// `launch` refuses unless the daemon can mute the app (user decision: muting is unconditional).
