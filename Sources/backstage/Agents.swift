@@ -31,9 +31,15 @@ func isCursorShellHook(_ payload: [String: Any]) -> Bool {
 
 /// Split a shell string into simple-command word lists. Handles quotes, escapes and the
 /// usual separators. It isn't a full shell parser, but it doesn't need to be.
+/// A here-document's body is text unless it's fed to a shell (`bash <<EOF`, `cat <<EOF | sh`),
+/// when it's parsed as commands; otherwise only the `$(…)` and backtick substitutions in an
+/// unquoted one (`<<EOF`) run, so those are all that's kept. A body fed to `osascript` is kept as
+/// its script. `$((…))` and `((…))` are parsed apart, so a shift (`<<`) in them isn't a here-document.
 func shellSegments(_ s: String) -> [[String]] {
     var segments: [[String]] = [], words: [String] = [], cur = "", inWord = false
     var quote: Character? = nil
+    var heredocs: [(delimiter: String, stripTabs: Bool, literal: Bool)] = []
+    var lineStart = 0   // index in `segments` of the current line's first command
     let it = Array(s)
     var i = 0
     func endWord() { if inWord { words.append(cur); cur = ""; inWord = false } }
@@ -44,16 +50,129 @@ func shellSegments(_ s: String) -> [[String]] {
             if c == q { quote = nil }
             else if c == "\\" && q == "\"" && i + 1 < it.count { i += 1; cur.append(it[i]) }
             else { cur.append(c) }
+        } else if c == "$", i + 1 < it.count, let close = arithmeticClose(it, i + 1) {
+            segments += shellSegments(String(it[(i + 3)..<(close - 1)]))
+            cur.append("0"); inWord = true
+            i = close + 1
+            continue
+        } else if c == "(", words.isEmpty, !inWord, let close = arithmeticClose(it, i) {
+            // Bash runs `((…))` that isn't arithmetic as nested subshells, so its text is checked too.
+            segments += shellSegments(String(it[(i + 2)..<(close - 1)]))
+            i = close + 1
+            continue
+        } else if c == "<", let start = heredocWordStart(it, i) {
+            // `<<WORD` / `<<-WORD`: the body starts on the next line.
+            endWord()
+            i = start
+            let stripTabs = it[i] == "-"
+            if stripTabs { i += 1 }
+            while i < it.count, it[i] == " " || it[i] == "\t" { i += 1 }
+            var delimiter = "", literal = false, q: Character? = nil
+            while i < it.count {
+                let d = it[i]
+                if let open = q { if d == open { q = nil } else { delimiter.append(d) } }
+                else if d == "'" || d == "\"" { q = d; literal = true }
+                else if d == "\\" && i + 1 < it.count { literal = true; i += 1; delimiter.append(it[i]) }
+                else if " \t\n;&|<>()".contains(d) { break }
+                else { delimiter.append(d) }
+                i += 1
+            }
+            if !delimiter.isEmpty { heredocs.append((delimiter, stripTabs, literal)) }
+            continue
+        } else if c == "\n" && !heredocs.isEmpty {
+            endSeg()
+            let programs = Set(segments[lineStart...].compactMap(segmentProgram))
+            for doc in heredocs {
+                var body = ""
+                while i < it.count {
+                    let start = i + 1
+                    var end = start
+                    while end < it.count, it[end] != "\n" { end += 1 }
+                    i = end
+                    guard start < it.count else { break }
+                    let line = String(it[start..<end])
+                    if (doc.stripTabs ? String(line.drop(while: { $0 == "\t" })) : line) == doc.delimiter { break }
+                    body += line + "\n"
+                }
+                if !programs.isDisjoint(with: ["sh", "bash", "zsh", "dash", "ksh"]) { segments += shellSegments(body) }
+                else if programs.contains("osascript") { segments.append(["osascript", "-e", body]) }
+                else if !doc.literal { for command in commandSubstitutions(body) { segments += shellSegments(command) } }
+            }
+            heredocs = []
+            lineStart = segments.count
         } else if c == "'" || c == "\"" { quote = c; inWord = true }
         else if c == "\\" && i + 1 < it.count { i += 1; if it[i] != "\n" { cur.append(it[i]); inWord = true } }
         else if c == " " || c == "\t" { endWord() }
-        else if ";&|\n(){}`".contains(c) { endSeg() }
+        else if c == "\n" { endSeg(); lineStart = segments.count }
+        else if ";&|(){}`".contains(c) { endSeg() }
         else if c == "$" && i + 1 < it.count && it[i + 1] == "(" { endSeg(); i += 1 }
         else { cur.append(c); inWord = true }
         i += 1
     }
     endSeg()
     return segments
+}
+
+/// The program a simple command runs, past variable assignments and prefixes such as `sudo`.
+func segmentProgram(_ words: [String]) -> String? {
+    var w = words[...]
+    while let f = w.first, f.contains("="), !f.hasPrefix("=") { w.removeFirst() }
+    while let f = w.first, ["sudo", "env", "exec", "nohup", "command", "time", "caffeinate"].contains(f) {
+        w.removeFirst()
+        while let g = w.first, g.hasPrefix("-") || g.contains("=") { w.removeFirst() }
+    }
+    return w.first.map { ($0 as NSString).lastPathComponent }
+}
+
+/// If `it[open]` starts `((…))` (arithmetic: the inner `(` closes right before the outer `)`),
+/// the index of the final `)`. Not `((cmd) | other)`, a subshell inside a subshell.
+func arithmeticClose(_ it: [Character], _ open: Int) -> Int? {
+    guard open + 1 < it.count, it[open] == "(", it[open + 1] == "(" else { return nil }
+    var depth = 0, k = open + 1
+    while k < it.count {
+        if it[k] == "(" { depth += 1 } else if it[k] == ")" { depth -= 1; if depth == 0 { break } }
+        k += 1
+    }
+    guard k + 1 < it.count, depth == 0, it[k + 1] == ")" else { return nil }
+    return k + 1
+}
+
+/// If `it[i]` starts a here-document operator (`<<WORD`, `<<-WORD`, `<< 'WORD'`), the index after
+/// the `<<`. Not `<<<` (a here-string), and not a word that starts with a digit or `=`, which is
+/// more likely a shift (`x <<= 2`) than a delimiter.
+func heredocWordStart(_ it: [Character], _ i: Int) -> Int? {
+    guard i + 2 < it.count, it[i] == "<", it[i + 1] == "<", it[i + 2] != "<" else { return nil }
+    var j = i + 2
+    if it[j] == "-" { j += 1 }
+    while j < it.count, it[j] == " " || it[j] == "\t" { j += 1 }
+    guard j < it.count, it[j].isLetter || "_'\"\\".contains(it[j]) else { return nil }
+    return i + 2
+}
+
+
+/// The commands in `$(…)` and backtick substitutions in text such as an unquoted here-document.
+func commandSubstitutions(_ text: String) -> [String] {
+    var out: [String] = []
+    let it = Array(text)
+    var i = 0
+    while i < it.count {
+        if it[i] == "\\" { i += 2; continue }
+        if it[i] == "$" && i + 1 < it.count && it[i + 1] == "(" {
+            var depth = 1, j = i + 2
+            while j < it.count && depth > 0 {
+                if it[j] == "(" { depth += 1 } else if it[j] == ")" { depth -= 1 }
+                j += 1
+            }
+            out.append(String(it[(i + 2)..<(depth == 0 ? j - 1 : j)]))
+            i = j
+        } else if it[i] == "`" {
+            var j = i + 1
+            while j < it.count && it[j] != "`" { j += 1 }
+            out.append(String(it[(i + 1)..<j]))
+            i = j + 1
+        } else { i += 1 }
+    }
+    return out
 }
 
 /// Why a command would put something on the user's screen, or nil if it's fine.
@@ -666,7 +785,8 @@ func cmdInstall(_ args: Args) throws -> [String: Any] {
     var out: [String: Any] = ["ok": true, "installed": report]
     if args.has("hooks") {
         out["hookCommand"] = command
-        out["note"] = "Restart running agent sessions to pick up hooks. Grok only runs hooks it trusts: run /hooks-list in Grok to check. "
+        out["note"] = "Restart running agent sessions to pick up hooks. Codex runs a new or changed hook only after you trust it (its next session asks). "
+            + "Grok only runs hooks it trusts: run /hooks-list in Grok to check. "
             + "OpenCode loads its plugin when it starts."
     } else {
         out["note"] = "Skills only. Add --hooks to also block agents from opening apps on your screen directly."

@@ -242,8 +242,9 @@ backstage uninstall
   `hooks.json` and Grok's `config.toml` (`PreToolUse`) and Cursor's `hooks.json`
   (`beforeShellExecution`). For OpenCode it's a plugin, `~/.config/opencode/plugins/backstage.js`,
   that runs the same check. Your existing entries are kept, a `.backstage-bak` backup is made,
-  and running install again is safe. Restart agent sessions afterwards; Grok only runs hooks for
-  folders you've trusted.
+  and running install again is safe. Restart agent sessions afterwards. Codex asks you to review
+  a new or changed hook when the next session starts, and runs it only once you trust it; Grok
+  only runs hooks for folders you've trusted.
 
 ### Your work or mine?
 

@@ -836,7 +836,9 @@ each shell command and denies the call with the hook's message; it's a file of b
 (first line `// backstage-managed-plugin`), and install refuses to replace a different file there.
 
 Running install again is safe. Restart agent sessions afterwards (OpenCode loads plugins when it
-starts). Grok only runs hooks in trusted folders; check with `/hooks-list`.
+starts). Codex runs a new or changed hook only after you trust it: the next session asks you to
+review it (**Review hooks**, or **Trust all and continue**). Grok only runs hooks in trusted
+folders; check with `/hooks-list`.
 
 ### `uninstall [--claude] [--codex] [--grok] [--cursor] [--opencode]`
 Removes the skill and only backstage's own hook entries (and its OpenCode plugin file).
@@ -856,7 +858,10 @@ denial. It blocks:
 - `osascript` that activates, launches or opens an app
 
 It also looks inside `bash -c`, `sh -c` and `zsh -c`, and past `sudo`/`env`/`nohup` and
-similar prefixes. Anything it can't parse, and any tool that isn't a shell, is allowed.
+similar prefixes. A here-document's body is text, not commands: a quoted one (`<<'EOF'`) is
+skipped, and in an unquoted one only the `$(…)` and backtick substitutions are checked. A body
+fed to a shell (`bash <<EOF`, `cat <<EOF | sh`) is checked as commands, and one fed to
+`osascript` as its script. Anything it can't parse, and any tool that isn't a shell, is allowed.
 
 Two environment variables change it:
 - `BACKSTAGE_SHOW=1 <command>` lets one deliberate, user-requested command through.

@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.5.1
+
+- The hook no longer reads a here-document's body as commands, so writing text that mentions
+  `open` or an app's executable to a file isn't blocked. Commands in an unquoted body's `$(…)` or
+  backticks are still checked, as is anything after the body, and a body fed to a shell
+  (`bash <<EOF`) or to `osascript` is checked whole.
+- `backstage install --hooks` and the docs say that Codex runs a new or changed hook only once
+  you've trusted it.
+
 ## 1.5.0
 
 - **Backstage.app.** Backstage is now a signed, notarized Mac app: install it with
