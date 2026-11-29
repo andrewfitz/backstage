@@ -1,4 +1,4 @@
-// Draws Backstage's app icon: the menu bar glyph (a display in front of a faded one) in white on a
+// Draws Backstage's app icon: the menu bar glyph (a display in front of a dashed, faded one) in white on a
 // deep gradient, in the macOS icon grid, and writes Resources/AppIcon.icns.
 //   swift Tools/make-icon.swift
 import AppKit
@@ -27,10 +27,10 @@ func render(_ px: Int) -> Data {
     NSGraphicsContext.restoreGraphicsState()
     NSGradient(colors: [NSColor(srgbRed: 0.16, green: 0.18, blue: 0.36, alpha: 1), NSColor(srgbRed: 0.05, green: 0.06, blue: 0.14, alpha: 1)])!
         .draw(in: shape, angle: -90)
-    // The glyph: the menu bar icon's two layers, the back one faded.
+    // The glyph: the menu bar icon, the display behind dashed and faded.
     let config = NSImage.SymbolConfiguration(pointSize: 470 * s, weight: .medium)
         .applying(.init(paletteColors: [.white, NSColor.white.withAlphaComponent(0.32)]))
-    if let glyph = NSImage(systemSymbolName: "rectangle.on.rectangle", accessibilityDescription: nil)?.withSymbolConfiguration(config) {
+    if let glyph = NSImage(systemSymbolName: "rectangle.on.rectangle.dashed", accessibilityDescription: nil)?.withSymbolConfiguration(config) {
         let size = glyph.size
         glyph.draw(in: NSRect(x: (CGFloat(px) - size.width) / 2, y: (CGFloat(px) - size.height) / 2 - 6 * s, width: size.width, height: size.height))
     }
