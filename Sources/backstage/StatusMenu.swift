@@ -685,6 +685,11 @@ final class StatusMenu: NSObject, NSMenuDelegate {
                 : "Open Backstage when you log in, so its icon and shortcut are always there."
             menu.addItem(login)
         }
+        if daemon?.updater != nil {
+            let check = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
+            check.target = self
+            menu.addItem(check)
+        }
         menu.addItem(.separator())
         let footer = NSMenuItem()
         footer.view = MenuFooterView(width: MenuHeroView.width(previewWidth: Self.thumbWidth)) { [weak self] in
@@ -1168,6 +1173,8 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         chooseAutoSend(item)
         _ = d
     }
+
+    @objc private func checkForUpdates() { daemon?.updater?.checkForUpdates() }
 
     @objc private func toggleStartAtLogin() {
         guard let d = daemon else { return }

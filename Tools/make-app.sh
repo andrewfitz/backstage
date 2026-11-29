@@ -18,6 +18,8 @@ trap 'rm -rf "$STAGE"' EXIT
 mkdir -p "$STAGE/Backstage.app/Contents/MacOS" "$STAGE/Backstage.app/Contents/Frameworks" "$STAGE/Backstage.app/Contents/Resources"
 cp "$BIN_DIR/backstage" "$STAGE/Backstage.app/Contents/MacOS/backstage"
 cp "$BIN_DIR/libbackstage-inaudible.dylib" "$STAGE/Backstage.app/Contents/Frameworks/libbackstage-inaudible.dylib"
+SPARKLE="$("$ROOT/Tools/fetch-sparkle.sh")"
+ditto "$SPARKLE/Sparkle.framework" "$STAGE/Backstage.app/Contents/Frameworks/Sparkle.framework"
 if [[ -f "$ROOT/Resources/AppIcon.icns" ]]; then cp "$ROOT/Resources/AppIcon.icns" "$STAGE/Backstage.app/Contents/Resources/AppIcon.icns"; fi
 cat > "$STAGE/Backstage.app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -35,6 +37,9 @@ cat > "$STAGE/Backstage.app/Contents/Info.plist" <<PLIST
     <key>LSMinimumSystemVersion</key><string>14.2</string>
     <key>LSUIElement</key><true/>
     <key>NSHighResolutionCapable</key><true/>
+    <key>SUFeedURL</key><string>https://github.com/andrewfitz/backstage/releases/latest/download/appcast.xml</string>
+    <key>SUPublicEDKey</key><string>M6H8UnsFuA2QbnPKu5hhVGXPiNar92Ieend7MVxtuXQ=</string>
+    <key>SUEnableAutomaticChecks</key><true/>
     <key>NSHumanReadableCopyright</key><string>A hidden display for your Mac: agents test apps there, and you send apps there.</string>
 </dict>
 </plist>
@@ -45,8 +50,15 @@ if [[ -z "$IDENTITY" ]]; then
     IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*\([0-9A-F]\{40\}\) "Apple Development: .*/\1/p' | head -1)"
     IDENTITY="${IDENTITY:--}"
 fi
-# Inside out: the library, then the app (the binary is the app's main executable).
-codesign --force --options runtime --timestamp=none --sign "$IDENTITY" "$STAGE/Backstage.app/Contents/Frameworks/libbackstage-inaudible.dylib"
+# Inside out: Sparkle's helpers and framework, the library, then the app (the binary is its main
+# executable).
+FW="$STAGE/Backstage.app/Contents/Frameworks"
+SIGN=(codesign --force --options runtime --timestamp=none --sign "$IDENTITY")
+for xpc in "$FW"/Sparkle.framework/Versions/B/XPCServices/*.xpc; do "${SIGN[@]}" "$xpc"; done
+"${SIGN[@]}" "$FW/Sparkle.framework/Versions/B/Autoupdate"
+"${SIGN[@]}" "$FW/Sparkle.framework/Versions/B/Updater.app"
+"${SIGN[@]}" "$FW/Sparkle.framework"
+"${SIGN[@]}" "$FW/libbackstage-inaudible.dylib"
 codesign --force --options runtime --timestamp=none --sign "$IDENTITY" "$STAGE/Backstage.app"
 codesign --verify --deep --strict "$STAGE/Backstage.app"
 

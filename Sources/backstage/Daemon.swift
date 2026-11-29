@@ -309,6 +309,8 @@ final class Daemon {
                 execServer = try ExecServer(log: { [weak self] in self?.log($0) })
                 log("running as \(bundle.lastPathComponent): serving commands on \(AppMode.socketPath)")
             } catch { log("couldn't serve commands: \(error)") }
+            updater = Updater()
+            if updater != nil { log("updates: checking with Sparkle") }
         }
         log(inputGuardUp ? "input guard up" : "input guard unavailable (event tap refused; Accessibility not granted?): input commands will refuse to run")
         // Menu bar indicator: the daemon runs as an accessory app (no Dock icon, never activates).
@@ -1043,6 +1045,8 @@ final class Daemon {
     /// Apps queued by auto-send rules, with when to give up (AutoSend.swift).
     var autoSendPending: [pid_t: Double] = [:]
     var nextAutoSend = 0.0
+    /// Backstage.app's in-app updates (Updater.swift).
+    var updater: Updater?
     /// Backstage.app's command socket (AppMode.swift).
     var execServer: ExecServer?
     /// The stand-in screen's host while no real display is attached (StandIn.swift).
