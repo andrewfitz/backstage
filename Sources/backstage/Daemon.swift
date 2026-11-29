@@ -300,6 +300,9 @@ final class Daemon {
             s.resume()
             signalSources.append(s)
         }
+        // Backstage.app asked to quit (an update relaunching it, logout, a Quit request): the same
+        // clean shutdown as `stop`, keeping the display for the relaunched app.
+        NSApplication.shared.delegate = appDelegate
 
         try writeInfo()
         log("daemon up pid=\(getpid()) display=\(display.id) serial=\(display.serial) bounds=\(display.bounds)")
@@ -1045,6 +1048,10 @@ final class Daemon {
     /// Apps queued by auto-send rules, with when to give up (AutoSend.swift).
     var autoSendPending: [pid_t: Double] = [:]
     var nextAutoSend = 0.0
+    let appDelegate = DaemonAppDelegate()
+    /// The app was asked to quit (an update, logout): apps the user sent come back to their screen,
+    /// agents' apps are quit, and the display stays for the relaunched app.
+    static let appQuitReason = "app quit requested (update or logout)"
     /// Backstage.app's in-app updates (Updater.swift).
     var updater: Updater?
     /// Backstage.app's command socket (AppMode.swift).
@@ -1381,7 +1388,7 @@ final class Daemon {
         // `stop` (a signal), so a restart doesn't reconfigure the user's displays; any other
         // shutdown (the last monitor unplugged, the display couldn't be parked) removes it.
         for slot in extras.keys.sorted() { extras[slot]?.remove() }
-        if !reason.hasPrefix("signal") || DisplayHosts.homeLinger() == 0 {
+        if !(reason.hasPrefix("signal") || reason == Daemon.appQuitReason) || DisplayHosts.homeLinger() == 0 {
             display.remove()
             // Without the hidden display, macOS puts up its own fallback screen if nothing else is left.
             if let s = standIn { DisplayHosts.end((s.pid, s.start), id: s.id, displayID: s.displayID) }
@@ -1650,4 +1657,14 @@ func stopAll() throws -> [String: Any] {
     Locks.pruneSessionLocks()
     if daemon != nil { return ["ok": true] }
     return quit.isEmpty ? ["ok": true, "note": "daemon not running"] : ["ok": true, "quit": quit]
+}
+
+/// Quit requests to the daemon's app (Sparkle relaunching it after an update, logout, Apple Events):
+/// a clean shutdown, as SIGTERM does, which exits the process itself.
+final class DaemonAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let d = Daemon.shared, !d.stopping else { return .terminateNow }
+        d.shutdown(reason: Daemon.appQuitReason)
+        return .terminateCancel
+    }
 }
