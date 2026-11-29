@@ -506,6 +506,11 @@ private func launchResolved(_ url: URL, bareExecutable: URL?, args: Args, info: 
 /// The agent that ran this command (known agent CLIs first, else the first non-shell ancestor),
 /// for the menu bar's per-app label.
 func launchingAgent() -> (name: String, pid: Int32)? {
+    // Run by Backstage.app's daemon for a client: the client found its agent.
+    if AppMode.proxied, let value = ProcessInfo.processInfo.environment["BACKSTAGE_PROXY_AGENT"] {
+        let parts = value.split(separator: "\t", maxSplits: 1).map(String.init)
+        if parts.count == 2, let pid = Int32(parts[1]) { return (parts[0], pid) }
+    }
     let chain = Session.ancestors()
     if let a = chain.first(where: { $0.agent != nil }), let name = a.agent { return (name, a.pid) }
     return chain.first(where: { !$0.skipped }).map { (name: $0.name, pid: $0.pid) }

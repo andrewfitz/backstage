@@ -79,7 +79,8 @@ func screenIntrusion(_ command: String, depth: Int = 0) -> String? {
             if args.isEmpty || args.contains(where: { ["-h", "--help"].contains($0) }) { continue }
             return "`open` brings an app, file or URL to the front of the user's screen"
         }
-        if exe.contains(".app/Contents/MacOS/") {
+        // Backstage.app's own CLI lives in its bundle: running it is backstage, not an app's window.
+        if exe.contains(".app/Contents/MacOS/"), name != "backstage" {
             return "running an app bundle's executable directly opens its windows on the user's screen"
         }
         if name == "osascript" {

@@ -473,8 +473,17 @@ func cmdList(_ args: Args) throws -> [String: Any] {
 }
 
 func cmdStatus(doctor: Bool = false) throws -> [String: Any] {
+    // Backstage.app's doctor asks for what's missing, so Backstage shows up in System Settings
+    // with macOS's prompt (the grants are the app's: this runs as its daemon's child).
+    if doctor, AppMode.bundleURL != nil, AppMode.proxied {
+        if !AXIsProcessTrusted() {
+            _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+        }
+        if !CGPreflightScreenCaptureAccess() { _ = CGRequestScreenCaptureAccess() }
+    }
     let accessibility = AXIsProcessTrusted()
     let recording = CGPreflightScreenCaptureAccess()
+    let grantee = AppMode.bundleURL != nil && AppMode.proxied ? "Backstage" : "the app that runs this CLI (your terminal / agent host)"
     var s: [String: Any] = [
         "accessibility": accessibility,
         "screenRecording": recording,
@@ -521,7 +530,7 @@ func cmdStatus(doctor: Bool = false) throws -> [String: Any] {
     let audioIssues = audioProblems(audio)
     if doctor { problems += audioIssues }
     else if !audioIssues.isEmpty { s["warnings"] = audioIssues }
-    if !accessibility { problems.append("Accessibility not granted: System Settings > Privacy & Security > Accessibility — enable the app that runs this CLI (your terminal / agent host).") }
+    if !accessibility { problems.append("Accessibility not granted: System Settings > Privacy & Security > Accessibility — enable \(grantee).") }
     if let d = live, d.inputGuard != true {
         problems.append("The daemon's input guard isn't running (see \(Paths.log.path)), so input commands refuse to run. Check Accessibility, then `backstage stop --all`.")
     }
@@ -532,7 +541,10 @@ func cmdStatus(doctor: Bool = false) throws -> [String: Any] {
             problems.append("ColorSync has \(leftovers) leftover backstage displays registered (older versions used a new display identity per BACKSTAGE_HOME); it slows down as that list grows. Remove them once: \(DisplayRegistry.cleanupCommand)")
         }
     }
-    if !recording { problems.append("Screen Recording not granted: System Settings > Privacy & Security > Screen & System Audio Recording — enable the terminal / agent host, then restart it.") }
+    if !recording {
+        problems.append("Screen Recording not granted: System Settings > Privacy & Security > Screen & System Audio Recording — enable \(grantee)"
+            + (grantee == "Backstage" ? ", then `backstage stop --all && backstage start`." : ", then restart it."))
+    }
     s["ok"] = problems.isEmpty
     if !problems.isEmpty { s["problems"] = problems }
     return s
@@ -697,10 +709,7 @@ func run() throws {
         emit(["ok": true, "pid": app.pid, "dock": restoreDock(app.pid), "type": LaunchServices.applicationType(app.pid) ?? "unknown"])
     case "__display-host": runDisplayHost(args)
     case "__daemon":
-        try Paths.ensure()
-        let d = try Daemon()
-        Daemon.shared = d
-        try d.run()
+        try runDaemonProcess()
     case "help", "-h", "--help": print(usage)
     case "version", "--version": print("backstage \(backstageVersion)")
     case "start": let d = try ensureDaemon(); emit(["ok": true, "pid": d.pid, "displayID": d.displayID])
@@ -843,7 +852,34 @@ func run() throws {
     }
 }
 
+/// The daemon, in this process. As Backstage.app (opened by LaunchServices) its output goes to
+/// the daemon log, its children run their commands themselves, and it serves `exec.sock`.
+func runDaemonProcess() throws -> Never {
+    try Paths.ensure()
+    if AppMode.bundleURL != nil {
+        setenv("BACKSTAGE_PROXIED", "1", 1)
+        if getppid() == 1 {
+            let log = open(Paths.log.path, O_WRONLY | O_CREAT | O_APPEND, 0o600)
+            if log >= 0 { dup2(log, 1); dup2(log, 2); close(log) }
+        }
+    }
+    let d = try Daemon()
+    Daemon.shared = d
+    try d.run()
+}
+
 do {
+    if AppMode.launchedAsApp {
+        // Opened from Finder, the Dock or a login item: be the daemon, unless one is running.
+        if liveDaemon() != nil { exit(0) }
+        try runDaemonProcess()
+    }
+    if AppMode.enabled, let command = CommandLine.arguments.dropFirst().first, !AppMode.runsLocally(command),
+       liveDaemon() == nil || FileManager.default.fileExists(atPath: AppMode.socketPath) {
+        // Runs in the app's daemon, with Backstage's permissions (a daemon of an older,
+        // non-app install has no socket: then it runs here, as before).
+        ExecClient.run(Array(CommandLine.arguments.dropFirst()))
+    }
     try run()
 } catch {
     var result: [String: Any] = ["ok": false, "error": "\(error)"]

@@ -41,6 +41,7 @@ enum InaudibleLibrary {
         guard let exe = Bundle.main.executableURL?.resolvingSymlinksInPath() else { return nil }
         let dir = exe.deletingLastPathComponent()
         for candidate in [dir.appendingPathComponent(fileName),
+                          dir.appendingPathComponent("../Frameworks/\(fileName)").standardizedFileURL,   // Backstage.app
                           dir.appendingPathComponent("../lib/backstage/\(fileName)").standardizedFileURL]
         where FileManager.default.isReadableFile(atPath: candidate.path) {
             return candidate.resolvingSymlinksInPath()

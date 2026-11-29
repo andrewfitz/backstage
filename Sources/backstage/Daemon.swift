@@ -298,6 +298,13 @@ final class Daemon {
 
         try writeInfo()
         log("daemon up pid=\(getpid()) display=\(display.id) serial=\(display.serial) bounds=\(display.bounds)")
+        if let bundle = AppMode.bundleURL {
+            // Backstage.app: clients' commands run here, with the app's permissions (AppMode.swift).
+            do {
+                execServer = try ExecServer(log: { [weak self] in self?.log($0) })
+                log("running as \(bundle.lastPathComponent): serving commands on \(AppMode.socketPath)")
+            } catch { log("couldn't serve commands: \(error)") }
+        }
         log(inputGuardUp ? "input guard up" : "input guard unavailable (event tap refused; Accessibility not granted?): input commands will refuse to run")
         // Menu bar indicator: the daemon runs as an accessory app (no Dock icon, never activates).
         if ProcessInfo.processInfo.environment["BACKSTAGE_MENUBAR"] != "off" {
@@ -1026,6 +1033,8 @@ final class Daemon {
     /// (as a display the system removed always has); an extra one is dropped.
     var nextHostCheck = 0.0
     var nextStandInCheck = 0.0
+    /// Backstage.app's command socket (AppMode.swift).
+    var execServer: ExecServer?
     /// The stand-in screen's host while no real display is attached (StandIn.swift).
     var standIn: DisplayHostInfo?
     var standInWaitSince: Double?
@@ -1367,6 +1376,7 @@ final class Daemon {
         }
         unlink(Paths.daemon.path)
         inputGuard.logActivity(log, force: true)
+        execServer?.stop()
         log("bye")
         exit(0)
     }
@@ -1458,6 +1468,17 @@ private func startDaemon() throws -> DaemonInfo {
     let argv: [UnsafeMutablePointer<CChar>?] = [strdup(selfPath), strdup("__daemon"), nil]
     defer { for pointer in argv { free(pointer) } }
     guard argv[0] != nil, argv[1] != nil else { throw POSIXError(.ENOMEM) }
+    if AppMode.bundleURL != nil && !AppMode.proxied {
+        // Backstage.app: the daemon is the app, opened by LaunchServices, so the permissions are Backstage's.
+        try AppMode.openDaemon()
+        let deadline = ProcessInfo.processInfo.systemUptime + 15
+        repeat {
+            if let info = try compatibleDaemon() { return info }
+            pump(0.1)
+        } while ProcessInfo.processInfo.systemUptime < deadline
+        if let why = lastLoggedError(since: logStart) { throw CLIError(why) }
+        throw CLIError("Backstage.app didn't start its daemon within 15 s; see \(Paths.log.path)")
+    }
     try checkSpawn(posix_spawn(&pid, selfPath, &fa, &attr, argv, environ))
     var status: Int32 = 0
     let deadline = ProcessInfo.processInfo.systemUptime + 10

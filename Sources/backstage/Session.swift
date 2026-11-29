@@ -71,6 +71,10 @@ struct Session {
             guard !name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
                 throw CLIError("BACKSTAGE_SESSION must not contain control characters")
             }
+            // A command Backstage.app's daemon runs for a client: the client resolved the session.
+            if env["BACKSTAGE_PROXIED"] == "1", let source = env["BACKSTAGE_SESSION_SOURCE"], !source.isEmpty {
+                return Session(id: name, source: source)
+            }
             return Session(id: name, source: "BACKSTAGE_SESSION")
         }
         func variable(_ key: String) -> String? { env[key].flatMap { $0.isEmpty ? nil : $0 } }
