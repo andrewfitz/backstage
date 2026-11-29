@@ -177,7 +177,7 @@ final class ExecServer {
     private let listener: Int32
     private let log: (String) -> Void
 
-    /// Listen on the home's socket: only this user may connect (the socket is 0600, and each
+    /// Listen on the home's socket: only this user may connect (the socket has no group or other access, and each
     /// peer's user is checked).
     init(log: @escaping (String) -> Void) throws {
         self.log = log
@@ -268,6 +268,7 @@ final class ExecServer {
             try? ExecWire.send(client, type: UInt8(ascii: "x"), payload: Data(bytes: &status, count: 4))
             return
         }
+        log("command: \(first) (pid \(pid))")
         // Relay both streams, and watch the client: it hanging up ends the command.
         let sendLock = NSLock()
         let group = DispatchGroup()
