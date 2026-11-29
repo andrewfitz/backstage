@@ -214,8 +214,9 @@ Agents in the Claude and Codex desktop apps can also have computer-use tools. Tw
   time: if it's gone, open it again. Close menus you no longer need (`key esc`).
 - Web pages: for your own checks use a headless browser or HTTP. Use `backstage show <url>`
   only if the user wants it open in front of them.
-- If `backstage doctor` reports missing permissions, tell the user what to grant. The host
-  terminal/agent needs Accessibility and Screen Recording, and System Audio Recording for
+- If `backstage doctor` reports missing permissions, tell the user what to grant: its problems
+  name the app to turn on (Backstage, when installed as the app; otherwise the terminal or
+  agent host). It needs Accessibility and Screen Recording, and System Audio Recording for
   `audio`/`wait --sound`.
 - Alert sounds and beeps (`NSBeep`, system sounds) are played by macOS, not the app: they
   aren't muted or measured. An app you launch may ask for the Microphone the first time it

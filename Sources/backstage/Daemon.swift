@@ -1663,8 +1663,17 @@ func stopAll() throws -> [String: Any] {
 /// a clean shutdown, as SIGTERM does, which exits the process itself.
 final class DaemonAppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let d = Daemon.shared, !d.stopping else { return .terminateNow }
-        d.shutdown(reason: Daemon.appQuitReason)
-        return .terminateCancel
+        guard let d = Daemon.shared else { return .terminateNow }
+        // shutdown exits the process once the apps are dealt with. It returns when it can't yet (a
+        // launch is registering, an app won't quit): then quit anyway after 10 s, so a logout or an
+        // update is never refused; the display host keeps the display for the next daemon.
+        DispatchQueue.main.async {
+            if !d.stopping { d.shutdown(reason: Daemon.appQuitReason) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 10) {
+                d.log("quitting: the app was asked to quit and the shutdown didn't finish")
+                sender.reply(toApplicationShouldTerminate: true)
+            }
+        }
+        return .terminateLater
     }
 }

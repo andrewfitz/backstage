@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.5.0
+
+- **Backstage.app.** Backstage is now a signed, notarized Mac app: install it with
+  `brew install --cask backstage` or from the DMG on the releases page. Its permissions
+  (Accessibility, Screen & System Audio Recording, System Audio Recording Only) are granted
+  once, to Backstage, instead of to every terminal and agent host. Commands agents run go to the
+  app over a private socket and run as its child processes; output and exit codes are
+  unchanged. `backstage doctor` asks for whatever's missing.
+- **Updates itself** with Sparkle: Check for Updates… in the menu, and a daily check.
+- **Start at Login**, in the menu or `backstage settings start-at-login on`.
+- **Auto-send:** apps that go backstage whenever they start, however you open them, always or
+  for a while (`--for 2h`, `--until 18:00`, `--until tomorrow`). Set it from an app's Always Send
+  Backstage submenu, Auto-Send ▸ Add App…, or `backstage settings auto-send add <app>`.
+- **Install Command-Line Tool…** in the menu, for DMG installs.
+- Quitting the app (an update, logout) shuts it down cleanly: apps you sent come back to your
+  screen, agents' apps are quit.
+- The Homebrew formula is replaced by the cask; `brew update` moves you over (see the README).
+  The command-line version still builds from source (`make install`).
+
 ## 1.4.1
 
 - **Fix: the menu's app rows** couldn't be highlighted (the highlight jumped to another row) and

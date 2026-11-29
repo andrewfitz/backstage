@@ -79,8 +79,13 @@ Then:
    Codex, Grok, Cursor and OpenCode.
 
 Everything agents run goes through the app, so the permissions belong to Backstage alone, never to
-each terminal or agent host. If you installed the `backstage` formula before, `brew update` moves
-you to the cask by itself.
+each terminal or agent host.
+
+**Coming from the `backstage` formula** (1.4 and earlier): `brew update` switches you to the
+cask, or, if your Homebrew asks you to trust taps, prints the two commands to do it
+(`brew trust --cask andrewfitz/tap/backstage`, then `brew install --cask andrewfitz/tap/backstage`).
+Then `brew uninstall --formula --force backstage` and run `backstage stop --all && backstage start`
+so the app takes over the daemon, and grant Backstage its permissions.
 
 **From source**, for development: `make install` builds the command-line version into
 `$(PREFIX)/bin` (`/opt/homebrew` by default) and `make app` builds `dist/Backstage.app`. The

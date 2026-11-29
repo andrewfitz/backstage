@@ -1195,9 +1195,12 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     @objc private func installCommandLineTool() {
         guard let exe = AppMode.bundleURL?.appendingPathComponent("Contents/MacOS/backstage").path else { return }
         let fm = FileManager.default
+        // Only a missing file, or a link into a Backstage.app (an older copy), is replaced: never a
+        // Homebrew formula's link or anything else.
         func replaceable(_ path: String) -> Bool {
             guard let type = try? fm.attributesOfItem(atPath: path)[.type] as? FileAttributeType else { return true }
-            return type == .typeSymbolicLink
+            guard type == .typeSymbolicLink, let target = try? fm.destinationOfSymbolicLink(atPath: path) else { return false }
+            return target.hasSuffix(".app/Contents/" + "MacOS/backstage")
         }
         var message: String
         if fm.isWritableFile(atPath: "/opt/homebrew/bin"), replaceable("/opt/homebrew/bin/backstage") {
@@ -1214,7 +1217,8 @@ final class StatusMenu: NSObject, NSMenuDelegate {
             NSAppleScript(source: script)?.executeAndReturnError(&error)
             message = error == nil ? "`backstage` is now in /usr/local/bin." : "The command-line tool wasn't installed."
         } else {
-            message = "/usr/local/bin/backstage exists and isn't a link; remove it first."
+            message = "Another `backstage` is installed (/opt/homebrew/bin or /usr/local/bin), such as the Homebrew formula. "
+                + "Remove it first (`brew uninstall backstage`), or install the app with `brew install --cask backstage`."
         }
         daemon?.log("command-line tool: \(message)")
         let alert = NSAlert()
