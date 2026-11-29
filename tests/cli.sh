@@ -400,4 +400,19 @@ jq -e '.keepInMenuBar == false and .hotkey == "off"' "$BACKSTAGE_HOME/settings.j
 # The older, opposite spelling still works.
 "$bin" settings keep-in-menu-bar on | jq -e '.autoHide == false' >/dev/null
 "$bin" settings keep-in-menu-bar off | jq -e '.autoHide == true' >/dev/null
+# Start at Login needs Backstage.app; this binary isn't the app's.
+reject 'needs Backstage.app' settings start-at-login on
+# Auto-send rules: add (always, for a while, until a time), list, remove; refusals.
+"$bin" settings auto-send add /System/Applications/TextEdit.app | jq -e '.ok and ([.autoSend[] | select(.name == "TextEdit" and .until == "always")] | length == 1)' >/dev/null
+"$bin" settings auto-send add com.apple.Calculator --for 2h | jq -e '[.autoSend[] | select(.bundleID == "com.apple.calculator" and (.until | startswith("until")))] | length == 1' >/dev/null
+"$bin" settings auto-send add /System/Applications/TextEdit.app --until tomorrow | jq -e '[.autoSend[] | select(.name == "TextEdit")] | length == 1' >/dev/null
+jq -e '[.autoSend[] | select(.name == "TextEdit")] | length == 1' "$BACKSTAGE_HOME/settings.json" >/dev/null
+"$bin" settings auto-send list | jq -e '.autoSend | length == 2' >/dev/null
+reject 'terminal, agents or remote control' settings auto-send add /System/Applications/Utilities/Terminal.app
+"$bin" settings auto-send add /System/Applications/Utilities/Terminal.app --confirm | jq -e '[.autoSend[] | select(.name == "Terminal" and .confirmed)] | length == 1' >/dev/null
+reject 'part of macOS' settings auto-send add /System/Library/CoreServices/Finder.app
+reject 'duration' settings auto-send add /System/Applications/TextEdit.app --for soon
+reject 'time' settings auto-send add /System/Applications/TextEdit.app --until 25:00
+"$bin" settings auto-send remove TextEdit | jq -e '[.autoSend[] | select(.name == "TextEdit")] | length == 0' >/dev/null
+"$bin" settings auto-send remove com.apple.calculator | jq -e '.autoSend | length == 1' >/dev/null
 echo "CLI regression checks passed"

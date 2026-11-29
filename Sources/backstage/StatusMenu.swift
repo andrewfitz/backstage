@@ -685,6 +685,12 @@ final class StatusMenu: NSObject, NSMenuDelegate {
                 : "Open Backstage when you log in, so its icon and shortcut are always there."
             menu.addItem(login)
         }
+        if AppMode.bundleURL != nil, Paths.isDefaultHome, Self.commandLineToolLink() == nil {
+            let tool = NSMenuItem(title: "Install Command-Line Tool…", action: #selector(installCommandLineTool), keyEquivalent: "")
+            tool.target = self
+            tool.toolTip = "Puts `backstage` in your PATH (/opt/homebrew/bin or /usr/local/bin), for agents and terminals"
+            menu.addItem(tool)
+        }
         if daemon?.updater != nil {
             let check = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
             check.target = self
@@ -1175,6 +1181,48 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     }
 
     @objc private func checkForUpdates() { daemon?.updater?.checkForUpdates() }
+
+    /// Where `backstage` in PATH already leads to this app's binary, if anywhere.
+    static func commandLineToolLink() -> String? {
+        guard let exe = AppMode.bundleURL?.appendingPathComponent("Contents/MacOS/backstage").resolvingSymlinksInPath().path else { return nil }
+        return ["/opt/homebrew/bin/backstage", "/usr/local/bin/backstage"].first {
+            URL(fileURLWithPath: $0).resolvingSymlinksInPath().path == exe
+        }
+    }
+
+    /// Link `backstage` into PATH: /opt/homebrew/bin when it's writable (Homebrew), else
+    /// /usr/local/bin with macOS's administrator prompt. Never replaces a file that isn't a link.
+    @objc private func installCommandLineTool() {
+        guard let exe = AppMode.bundleURL?.appendingPathComponent("Contents/MacOS/backstage").path else { return }
+        let fm = FileManager.default
+        func replaceable(_ path: String) -> Bool {
+            guard let type = try? fm.attributesOfItem(atPath: path)[.type] as? FileAttributeType else { return true }
+            return type == .typeSymbolicLink
+        }
+        var message: String
+        if fm.isWritableFile(atPath: "/opt/homebrew/bin"), replaceable("/opt/homebrew/bin/backstage") {
+            try? fm.removeItem(atPath: "/opt/homebrew/bin/backstage")
+            do {
+                try fm.createSymbolicLink(atPath: "/opt/homebrew/bin/backstage", withDestinationPath: exe)
+                message = "`backstage` is now in /opt/homebrew/bin."
+            } catch { message = "Couldn't link /opt/homebrew/bin/backstage: \(error.localizedDescription)" }
+        } else if replaceable("/usr/local/bin/backstage") {
+            let quoted = exe.replacingOccurrences(of: "'", with: "'\\''")
+            let script = "do shell script \"mkdir -p /usr/local/bin && ln -sfn '\(quoted)' /usr/local/bin/backstage\" with administrator privileges"
+            var error: NSDictionary?
+            NSApp.activate(ignoringOtherApps: true)
+            NSAppleScript(source: script)?.executeAndReturnError(&error)
+            message = error == nil ? "`backstage` is now in /usr/local/bin." : "The command-line tool wasn't installed."
+        } else {
+            message = "/usr/local/bin/backstage exists and isn't a link; remove it first."
+        }
+        daemon?.log("command-line tool: \(message)")
+        let alert = NSAlert()
+        alert.messageText = "Command-Line Tool"
+        alert.informativeText = message + (message.hasPrefix("`backstage` is now") ? " Run `backstage install` to add the skill to your coding agents." : "")
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
+    }
 
     @objc private func toggleStartAtLogin() {
         guard let d = daemon else { return }

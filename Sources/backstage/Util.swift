@@ -69,11 +69,11 @@ struct Args {
 
     init(_ raw: [String], command: String) throws {
         let flags: Set<String> = ["help", "json", "force", "double", "right", "raw", "gone", "full", "claude", "codex", "grok", "cursor", "opencode", "hooks", "all", "sound", "dock",
-                                "audio", "inaudible", "dry-run", "confirmed"]
+                                "audio", "inaudible", "dry-run", "confirmed", "confirm"]
         let values: Set<String> = ["pid", "app", "env", "timeout", "lines", "scale", "o", "out",
                                    "window", "depth", "role", "text", "ref", "steps", "dx", "dy", "since", "min-db", "seconds",
                                    "focus-to", "bundle-id", "name", "path", "display", "displays", "page", "appearance",
-                                   "id", "width", "height", "choice"]
+                                   "id", "width", "height", "choice", "for", "until"]
         var i = 0
         while i < raw.count {
             let token = raw[i]
