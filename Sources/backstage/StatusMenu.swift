@@ -674,6 +674,16 @@ final class StatusMenu: NSObject, NSMenuDelegate {
             ? "Backstage leaves the menu bar when no apps are running, and quits after a while idle. Uncheck to keep it here, with Send Front Window Backstage and its shortcut always at hand."
             : "Backstage stays here with no apps running, so Send Front Window Backstage and its shortcut are always at hand. Check to hide it when no apps are running."
         menu.addItem(keepItem)
+        if AppMode.bundleURL != nil, Paths.isDefaultHome {
+            let login = NSMenuItem(title: "Start at Login", action: #selector(toggleStartAtLogin), keyEquivalent: "")
+            login.target = self
+            let on = daemon?.settings.startAtLogin == true
+            if on { login.badge = NSMenuItemBadge(string: "✓") }
+            login.setAccessibilityValue(on ? "on" : "off")
+            login.toolTip = on ? "Backstage opens when you log in, with its menu bar icon and shortcut."
+                : "Open Backstage when you log in, so its icon and shortcut are always there."
+            menu.addItem(login)
+        }
         menu.addItem(.separator())
         let footer = NSMenuItem()
         footer.view = MenuFooterView(width: MenuHeroView.width(previewWidth: Self.thumbWidth)) { [weak self] in
@@ -1037,6 +1047,13 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     @objc private func toggleKeep() {
         guard let d = daemon else { return }
         do { try Settings.update { $0.keepInMenuBar = !$0.keep } }
+        catch { d.log("couldn't save settings: \(error)"); return }
+        d.applySettings()
+    }
+
+    @objc private func toggleStartAtLogin() {
+        guard let d = daemon else { return }
+        do { try Settings.update { $0.startAtLogin = !($0.startAtLogin ?? false) } }
         catch { d.log("couldn't save settings: \(error)"); return }
         d.applySettings()
     }

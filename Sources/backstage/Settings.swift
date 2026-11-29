@@ -12,6 +12,8 @@ struct Settings: Codable, Equatable {
     /// nil: the default (`HotKeyCombo.defaultSpec`), except in a non-default BACKSTAGE_HOME (see
     /// `effectiveHotKey`).
     var hotkey: String?
+    /// Open Backstage.app at login (a login item the daemon registers). nil: off.
+    var startAtLogin: Bool?
 
     static var url: URL { Paths.dir.appendingPathComponent("settings.json") }
 
@@ -33,6 +35,7 @@ struct Settings: Codable, Equatable {
         if updated != current {
             if updated.keepInMenuBar != current.keepInMenuBar { object["keepInMenuBar"] = updated.keepInMenuBar }
             if updated.hotkey != current.hotkey { object["hotkey"] = updated.hotkey }
+            if updated.startAtLogin != current.startAtLogin { object["startAtLogin"] = updated.startAtLogin }
             let output = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys])
             try output.write(to: destination, options: .atomic)
         }
@@ -55,7 +58,8 @@ struct Settings: Codable, Equatable {
 
     /// For `status` and `settings`.
     func json() -> [String: Any] {
-        var out: [String: Any] = ["autoHide": autoHide, "keepInMenuBar": keep, "hotkey": effectiveHotKey ?? "off"]
+        var out: [String: Any] = ["autoHide": autoHide, "keepInMenuBar": keep, "hotkey": effectiveHotKey ?? "off",
+                                  "startAtLogin": startAtLogin ?? false]
         if let spec = effectiveHotKey, let combo = try? HotKeyCombo(spec) { out["hotkeySymbols"] = combo.symbols }
         if hotkey == nil, !Paths.isDefaultHome { out["hotkeyNote"] = "off by default outside ~/.backstage; set one with `backstage settings hotkey <combo>`" }
         return out
@@ -214,6 +218,18 @@ func cmdSettings(_ args: Args) throws -> [String: Any] {
         }
         let keep = name == "auto-hide" ? !on : on
         change = { $0.keepInMenuBar = keep }
+    case ("start-at-login", let value?):
+        let on: Bool
+        switch value.lowercased() {
+        case "on", "true", "yes", "1": on = true
+        case "off", "false", "no", "0": on = false
+        default: throw CLIError("usage: backstage settings start-at-login on|off")
+        }
+        guard AppMode.bundleURL != nil else {
+            throw CLIError("Start at Login needs Backstage.app (this backstage isn't the app's); install it, or use a LaunchAgent")
+        }
+        guard Paths.isDefaultHome else { throw CLIError("Start at Login is for the default home (~/.backstage) only") }
+        change = { $0.startAtLogin = on }
     case ("hotkey", let value?):
         if value.lowercased() == "off" || value.lowercased() == "none" { change = { $0.hotkey = "off" } }
         else if value.lowercased() == "default" { change = { $0.hotkey = HotKeyCombo.defaultSpec } }
@@ -225,7 +241,7 @@ func cmdSettings(_ args: Args) throws -> [String: Any] {
             change = { $0.hotkey = combo.spec }
         }
     default:
-        throw CLIError("usage: backstage settings [auto-hide on|off | hotkey <combo|off>]  (combo e.g. ctrl+opt+cmd+b)")
+        throw CLIError("usage: backstage settings [auto-hide on|off | hotkey <combo|off> | start-at-login on|off]  (combo e.g. ctrl+opt+cmd+b)")
     }
     let update = try change.map(Settings.update)
     let settings = update?.settings ?? Settings.load()

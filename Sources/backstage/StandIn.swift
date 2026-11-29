@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import CoreGraphics
+import ServiceManagement
 
 // No monitor attached (switched off, a headless Mac, a remote desktop, VNC or Screen Sharing
 // session, SSH): with only backstage's hidden display left, macOS would make it the main screen,
@@ -18,6 +19,24 @@ import CoreGraphics
 // for the other home's to appear rather than making a second.
 
 extension Daemon {
+    /// Start at Login: Backstage.app as a login item (only the app in the default home can be one).
+    func applyLoginItem() {
+        guard AppMode.bundleURL != nil, Paths.isDefaultHome else { return }
+        let service = SMAppService.mainApp
+        let want = settings.startAtLogin == true
+        do {
+            if want, service.status != .enabled {
+                try service.register()
+                log("start at login: on" + (service.status == .requiresApproval ? " (needs approval: System Settings › General › Login Items)" : ""))
+            } else if !want, service.status == .enabled || service.status == .requiresApproval {
+                try service.unregister()
+                log("start at login: off")
+            }
+        } catch {
+            log("start at login: couldn't \(want ? "register" : "unregister") the login item: \(error.localizedDescription)")
+        }
+    }
+
     enum StandInState { case ready, waiting, failed(String) }
 
     /// Called with no user screen left. Puts up (or waits for) the stand-in screen.

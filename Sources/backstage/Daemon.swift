@@ -796,6 +796,7 @@ final class Daemon {
                 log("hotkey: off")
             }
         }
+        if first || old.startAtLogin != settings.startAtLogin { applyLoginItem() }
         do { try writeInfo() } catch { log("cannot update display state: \(error)") }
         statusMenu?.update(apps: managed.count)
     }
