@@ -47,55 +47,49 @@ hidden and to put things on your screen only when you ask.
 ## Requirements
 
 - **macOS 14.2 or later** (tested on macOS 27.0.1, Apple Silicon). Every app backstage runs is
-  muted, which needs 14.2's audio taps; on 14.0 and 14.1, `launch` refuses.
-- **Permissions** for whatever runs backstage (your terminal or agent host), in System Settings ›
-  Privacy & Security: **Accessibility** and **Screen & System Audio Recording**. For agents to
-  check what an app plays (`launch --audio`), the host also needs **System Audio Recording
-  Only**, a separate switch in the same pane; muting works without it.
-  - The audio grant belongs to the app that started the backstage daemon (the terminal or agent
-    host that ran the first `backstage` command), not to `backstage` itself, and it's keyed to
-    that host's binary path, so updating the host may need it granted again. `backstage doctor`
-    names the host (`audio.host`).
-  - `backstage doctor` checks everything. Its audio self-test is what makes macOS ask for System
-    Audio Recording the first time.
-- Building from source needs Xcode or the Command Line Tools (Swift 5.9 or later).
+  muted, which needs 14.2's audio taps.
+- **Permissions, granted once to Backstage:** in System Settings › Privacy & Security,
+  **Accessibility**, **Screen & System Audio Recording**, and **System Audio Recording Only**
+  (for agents to check what an app plays; muting works without it). `backstage doctor` asks for
+  any that are missing and checks them. Updates keep them.
 
 ## Install
 
-With [Homebrew](https://brew.sh):
+**Backstage.app**, with [Homebrew](https://brew.sh):
 
 ```bash
 brew tap andrewfitz/tap
-brew install backstage
-backstage doctor              # check permissions
-backstage start               # the menu bar icon and ⌃⌥⌘B
-backstage install --hooks     # optional: skill + hook for your coding agents
+brew install --cask backstage
 ```
 
-Bottles cover macOS 15 and later on Apple Silicon; other Macs build from source (needs Xcode).
-If you installed from the old `andrewfitz/backstage` tap, `brew update` moves backstage to
-`andrewfitz/tap`.
+Or download `Backstage-<version>.dmg` from the
+[latest release](https://github.com/andrewfitz/backstage/releases/latest) and drag Backstage to
+Applications. The app is signed and notarized, and updates itself (**Check for Updates…** in its
+menu; it also checks daily).
 
-After `brew upgrade backstage`, run `backstage stop --all && backstage start` so the daemon runs
-the new version. This quits the apps backstage runs (yours are given back if they don't quit),
-and your monitor doesn't blink: the hidden display is kept for the new daemon.
+Then:
 
-From source:
+1. **Open Backstage.** Its icon appears in the menu bar. Turn on **Start at Login** in its menu to
+   keep it there.
+2. **Grant its permissions:** run `backstage doctor` (or wait for macOS to ask) and turn on
+   Backstage in the three lists above.
+3. **The command-line tool** agents use: Homebrew links `backstage` for you; from the DMG, choose
+   **Install Command-Line Tool…** in the menu.
+4. **Your coding agents:** `backstage install --hooks` adds the skill and hook for Claude Code,
+   Codex, Grok, Cursor and OpenCode.
 
-```bash
-git clone https://github.com/andrewfitz/backstage.git
-cd backstage
-make install    # $(PREFIX)/bin/backstage and $(PREFIX)/lib/backstage/libbackstage-inaudible.dylib
-                # (PREFIX=/opt/homebrew by default; `make install PREFIX=/usr/local` elsewhere)
-```
+Everything agents run goes through the app, so the permissions belong to Backstage alone, never to
+each terminal or agent host. If you installed the `backstage` formula before, `brew update` moves
+you to the cask by itself.
 
-`make uninstall` stops the daemon and removes both. Use Homebrew or `make install`, not both: a
-`make install` copy in `/opt/homebrew/bin` stops Homebrew from linking its own.
+**From source**, for development: `make install` builds the command-line version into
+`$(PREFIX)/bin` (`/opt/homebrew` by default) and `make app` builds `dist/Backstage.app`. The
+command-line version runs without the app: its permissions then belong to the terminal or agent
+host that starts it. Don't mix it with the cask: both put `backstage` in `/opt/homebrew/bin`.
 
 ## Quick start
 
-**Send one of your own apps backstage:** run `backstage start` once, then press **⌃⌥⌘B** in any
-app. Its windows leave your screen and the menu bar icon counts one more app. To get it back,
+**Send one of your own apps backstage:** with Backstage open, press **⌃⌥⌘B** in any app. Its windows leave your screen and the menu bar icon counts one more app. To get it back,
 open the menu, pick the app, and choose **Show on My Screen**.
 
 **Let an agent test an app hidden:** run `backstage install` (add `--hooks` for the hook), then
@@ -135,17 +129,22 @@ small four-bar level meter (a still waveform with Reduce Motion on). The menu sh
 - **Recover Lost Windows**, which brings back windows of your own apps that ended up on a hidden
   display (an app reopening a window where it was while backstage). The daemon also does this by
   itself after 3 s.
+- **Auto-Send**: apps that go backstage whenever they start, described
+  [below](#always-send-an-app-backstage), with **Add App…**.
 - **Open Screenshots & Logs Folder**.
 - **Quit All Apps**: every app on the hidden displays, agents' and yours.
 - **Auto-Hide When Idle** (off by default): with it on, the icon leaves the menu bar when
   nothing is running and the daemon exits after 30 idle minutes. With it off, the icon and the
   shortcut stay, so sending an app is always one keystroke away. `backstage settings auto-hide
   on|off` sets it too.
+- **Start at Login**, **Install Command-Line Tool…** (until it's installed) and **Check for
+  Updates…**.
 - a quiet footer with the version and a link to this repository.
 
-Long names are shortened in the middle, so nothing widens the menu. The daemon runs as a
-menu-bar-only app: no Dock icon, and it never takes focus. Nothing starts at login yet: after a
-restart, `backstage start` brings the icon back. `BACKSTAGE_MENUBAR=off` runs it without the
+With many agents and apps, the list scrolls in place: past 40% of the screen's height, ▲ and ▼
+rows scroll it while you point at them, so the picture and the actions always stay in view. Long
+names are shortened in the middle, so nothing widens the menu. Backstage runs as a menu-bar-only
+app: no Dock icon, and it never takes focus. `BACKSTAGE_MENUBAR=off` runs it without the
 icon (and so without the shortcut and Auto-Hide When Idle).
 
 ## Sending your own apps backstage
@@ -194,6 +193,26 @@ agent to work in while you carry on.
   the daemon log say why. A shortcut another app registered the same way can't be detected, since
   macOS accepts both. Only the daemon in `~/.backstage` has a shortcut unless another home's
   settings name one.
+
+### Always send an app backstage
+
+To send an app backstage every time it starts, however you open it, give it a rule: in the menu,
+the app's **Always Send Backstage ▸** (Always, For 1 Hour, Until Tomorrow 6 AM), or **Auto-Send ▸
+Add App…** for one that isn't running. From a terminal:
+
+```bash
+backstage settings auto-send add UTM                 # always
+backstage settings auto-send add UTM --for 2h        # or --until 18:00, --until tomorrow
+backstage settings auto-send remove UTM
+backstage settings auto-send list
+```
+
+Once it has an ordinary window, the app is sent like one you sent yourself, and a running app goes
+as soon as you add its rule. Its first window can show on your screen for a moment, since you
+opened it normally. Apps an agent is launching and apps opened with `backstage show` are left
+alone. A rule for a terminal or agent host is confirmed once, when you create it (`--confirm`
+from a terminal). Rules apply while Backstage runs, so turn on **Start at Login** for them to
+apply from the moment you log in.
 
 ## Agents
 
@@ -279,6 +298,7 @@ give agents computer-use tools of two kinds:
 
 | Piece | Mechanism |
 |---|---|
+| Permissions | Backstage.app is the daemon. Commands agents run go to it over a private socket and run as its child processes, which macOS credits with the app's permissions, so they belong to Backstage alone. The command-line tool works out who's asking (the agent's session) before handing a command over, and the output and exit status come back unchanged. |
 | The hidden display | A background daemon creates a private Retina (2x) `CGVirtualDisplay` (the API DeskPad and BetterDisplay use), the same size in points as your main display, and parks it touching only the bottom-right corner of your desktop, never along an edge, so neither your cursor nor the Dock drifts onto it. If the cursor gets there anyway, it's warped back. The display lives in a small helper process, so restarting or upgrading the daemon doesn't add or remove a display (which can blink some monitors). |
 | Launching without popping up | LaunchServices' own open call (the one behind `open -g -j -n`): in the background, hidden, a fresh instance. Windows are moved to the hidden display while the app is still hidden, then it's unhidden there. |
 | No Dock tile | The same call passes a private option that starts the app as a UIElement, the way menu bar apps run: no Dock tile, not in ⌘-Tab, no change to the app's bundle. `show` makes it a regular app again before handing it over. |
@@ -458,7 +478,9 @@ your main display's size), `BACKSTAGE_SCALE` (2, Retina; `1` for 1x), `BACKSTAGE
 
 ```bash
 make build          # swift build -c release, plus the injected library (universal)
-make install        # build, then copy into $(PREFIX)
+make install        # build, then copy into $(PREFIX) (the command-line version)
+make app            # dist/Backstage.app, signed with your Apple Development identity
+Tools/release-app.sh  # notarized Backstage.app (Developer ID via the Xcode account), DMG, appcast
 make dist           # regenerate dist/skills/backstage/SKILL.md from Sources/backstage/Skill.swift
 make test-cli       # offline CLI and process-ownership checks
 make test-agents    # hook decisions, install/uninstall in a throwaway HOME, dist skill sync

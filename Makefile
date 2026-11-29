@@ -15,7 +15,7 @@ define fresh_bin
 testdir=$$(mktemp -d /tmp/backstage-test.XXXXXX) && trap 'rm -f "$$testdir/backstage" "$$testdir/$(DYLIB_NAME)"; rmdir "$$testdir"' EXIT && cp "$(BIN)" "$$testdir/backstage" && cp "$(DYLIB)" "$$testdir/$(DYLIB_NAME)"
 endef
 
-.PHONY: build install uninstall dist test test-cli test-agents test-multi test-concurrency test-focus test-computer-use test-audio test-dock test-launch test-send test-displays test-multidisplay test-strays test-restart test-placement load
+.PHONY: build install uninstall dist test test-cli test-agents test-multi test-concurrency test-focus test-computer-use test-audio test-dock test-launch test-send test-displays test-multidisplay test-strays test-restart test-placement load app
 
 build:
 	swift build -c release --product backstage
@@ -63,6 +63,11 @@ uninstall:
 	fi
 
 # The skill's source of truth is Sources/backstage/Skill.swift; dist/ is generated for packaging.
+# Backstage.app (signed with an Apple Development identity if there is one); Tools/release-app.sh
+# makes the notarized, distributable one.
+app: build
+	Tools/make-app.sh dist
+
 dist: build
 	mkdir -p dist/skills/backstage
 	@set -e; tmp=$$(mktemp dist/skills/backstage/.skill.XXXXXX); trap 'rm -f "$$tmp"' EXIT; \

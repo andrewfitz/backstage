@@ -16,6 +16,21 @@ messages say what to do next.
 
 ## Concepts
 
+**Backstage.app and permissions.** Installed as the app (the Homebrew cask or the DMG), the
+daemon is Backstage.app itself, started by LaunchServices: `backstage start`, any command that
+needs it, opening the app, or its login item. Every other command goes to it over a private
+socket in the home (`exec.sock`, this user only) and runs as the daemon's child process, which
+macOS credits with the app's grants. So Accessibility, Screen Recording and System Audio
+Recording are granted once, to **Backstage**, whatever terminal or agent runs the command. The
+command-line tool resolves the session and the calling agent first and passes them along, with
+the working directory and `BACKSTAGE_*` settings; output and exit status come back unchanged,
+and a command whose caller goes away (a tool timeout, Ctrl-C) is ended. `help`, `version`,
+`skill`, `install`, `uninstall`, `hook`, `settings`, `start` and `stop` always run in the calling
+process. The command-line version (`make install`, the old formula) runs everything in the
+calling process, as before, and its permissions belong to the terminal or agent host that starts
+the daemon. `BACKSTAGE_LOCAL=1` runs an app install's command in the calling process too
+(diagnostics).
+
 **Hidden display.** A virtual monitor that only backstage's daemon can see. It's created when
 the daemon starts and parked touching only the bottom-right corner of your desktop, never along
 an edge, so neither your cursor nor the Dock can drift onto it. Apps agents launch through backstage live there, and so do apps you send
@@ -325,6 +340,9 @@ once. If a display's host dies, its display goes; for the primary, the daemon sh
 backstage settings                          # show them
 backstage settings auto-hide on|off         # hide the menu bar icon (and stop the daemon) with no apps
 backstage settings hotkey <combo|off>       # the Send Front Window Backstage shortcut
+backstage settings start-at-login on|off    # open Backstage.app at login
+backstage settings auto-send add <app> [--for 2h | --until 18:00|tomorrow] [--confirm]
+backstage settings auto-send remove <app>   # or: auto-send list
 ```
 Stored in `$BACKSTAGE_HOME/settings.json`. The running daemon applies a change within half a
 second, without a restart; the command waits for it and reports `hotkeyRegistered` (plus
@@ -337,6 +355,17 @@ second, without a restart; the command waits for it and reports `hotkeyRegistere
   the menu's Quit All quits the apps but keeps it. On: with no apps the icon goes and the idle
   timeout runs from then. Ignored with `BACKSTAGE_MENUBAR=off`. `keep-in-menu-bar on|off` is the
   older, opposite spelling; `settings` reports both `autoHide` and `keepInMenuBar`.
+- **start-at-login** (default off): Backstage.app as a login item (`SMAppService`), registered by
+  the daemon; the menu's Start at Login. Only for the app, in the default home. If macOS wants
+  approval, it's in System Settings › General › Login Items.
+- **auto-send**: rules for apps sent backstage whenever they start (the menu's Auto-Send and each
+  app's Always Send Backstage). `add` takes an app path, name or bundle id; `--for 90m|2h|1d` or
+  `--until 18:00|6pm|tomorrow` (6 AM) limits it, otherwise it's always. The daemon watches app
+  launches: a matching app is sent like Send Front Window Backstage (session `user`) once it has an
+  ordinary window, retried for up to 30 s, one at a time; a running app goes when its rule is
+  added. Apps an agent is launching, and apps `show <app>` opened in the last 20 s, are left alone.
+  Terminals, agent hosts and remote-control tools need `--confirm`. Expired rules are dropped at
+  the next change; `settings` lists the active ones (`autoSend`).
 - **hotkey** (default `ctrl+opt+cmd+b`, ⌃⌥⌘B): two or more of `ctrl`/`control`, `opt`/`option`/
   `alt`, `shift`, `cmd`/`command`, one of them `cmd` or `ctrl`, then a letter, digit or `f1`–`f12`
   (keys by their place on a US keyboard). `default` restores ⌃⌥⌘B; `off` turns it off. It's
@@ -850,11 +879,13 @@ variables only reorder the advice: nothing extra is allowed.
 | `BACKSTAGE_TEST_SEND_REQUESTS` | — | Tests only (set before the daemon starts): `1` makes the daemon send a pid written to `$BACKSTAGE_HOME/send-request` (`PID`, or `PID DISPLAY` for Send Front Window To) through its hotkey path, in place of the frontmost app, and move a managed app as the menu's Move to does for `PID DISPLAY` in `move-request` (result in `move-result`) |
 | `BACKSTAGE_TEST_LS` | — | Tests only: `no-callback`, `no-find` (comma-separated) simulate a LaunchServices that never answers or a process `launch` can't find |
 | `BACKSTAGE_FAKE_AUDIO` / `BACKSTAGE_REDUCE_MOTION` | — | Tests only (set before the daemon starts): a synthetic level for the menu bar meter; force Reduce Motion on (`1`) or off (`0`) |
+| `BACKSTAGE_LOCAL` | — | `1`: an app install runs the command in the calling process instead of the app (diagnostics; its permissions are then the caller's) |
 | `BACKSTAGE_HOOK` | on | `off` disables the hook |
 | `BACKSTAGE_SHOW` | — | `1` as a command prefix lets that command past the hook |
 | `BACKSTAGE_TEST_AUDIO` | — | Tests only (set before the daemon starts): `mute-fail`, `tap-fail` or `no-capture` simulate those failures |
 | `BACKSTAGE_INAUDIBLE_DYLIB` | next to the binary, else `../lib/backstage/` | Path of `libbackstage-inaudible.dylib` for `launch`; empty means none (tests: the fallback to muted) |
 
-`BACKSTAGE_LAUNCH_ID`, `BACKSTAGE_INAUDIBLE_ACK`, `BACKSTAGE_AUDIBLE`, `BACKSTAGE_PLACEMENT` and
+`BACKSTAGE_LAUNCH_ID`, `BACKSTAGE_INAUDIBLE_ACK`, `BACKSTAGE_AUDIBLE`, `BACKSTAGE_PLACEMENT`,
+`BACKSTAGE_PROXIED`, `BACKSTAGE_SESSION_SOURCE`, `BACKSTAGE_PROXY_AGENT` and
 `BACKSTAGE_CAPTURE_RETRY` are internal (set by backstage for the processes it starts); `launch`
 refuses all but the last in `--env`.
