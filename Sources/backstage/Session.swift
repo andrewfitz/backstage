@@ -67,7 +67,9 @@ struct Session {
     static func derive(_ env: [String: String]) throws -> Session {
         if let name = env["BACKSTAGE_SESSION"], !name.isEmpty {
             guard name != legacy else { throw CLIError("BACKSTAGE_SESSION=legacy is reserved for apps launched before sessions existed") }
-            guard !isUser(name) else { throw CLIError("BACKSTAGE_SESSION=user is reserved for apps the user sent backstage") }
+            // The daemon relaunching an app an auto-send rule covers launches it as the user's.
+            let daemonRelaunch = env["BACKSTAGE_USER_LAUNCH"] == "1" && readJSON(Paths.daemon, DaemonInfo.self)?.pid == getppid()
+            guard !isUser(name) || daemonRelaunch else { throw CLIError("BACKSTAGE_SESSION=user is reserved for apps the user sent backstage") }
             guard !name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
                 throw CLIError("BACKSTAGE_SESSION must not contain control characters")
             }

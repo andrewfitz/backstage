@@ -42,6 +42,8 @@ enum LaunchServices {
         var hideFromDock = true
         var environment: [String: String] = [:]
         var arguments: [String] = []
+        /// Documents or URLs to open, as Finder hands them over (an open-documents event).
+        var documents: [URL] = []
         var log: URL
     }
 
@@ -115,8 +117,8 @@ enum LaunchServices {
             guard !dropAnswer else { return }
             request.finish(.init(ok: ok, error: error.map { String(describing: $0) }, pid: asn.flatMap { pid(of: $0) }))
         }
-        // An empty (not nil) URL list: open the application itself.
-        open([] as CFArray, app as CFURL, dict as CFDictionary, completion as AnyObject)
+        // An empty (not nil) URL list opens the application itself; documents go to it.
+        open(options.documents as CFArray, app as CFURL, dict as CFDictionary, completion as AnyObject)
         return request
     }
 

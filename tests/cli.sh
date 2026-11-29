@@ -407,7 +407,8 @@ reject 'needs Backstage.app' settings start-at-login on
 "$bin" settings auto-send add com.apple.Calculator --for 2h | jq -e '[.autoSend[] | select(.bundleID == "com.apple.calculator" and (.until | startswith("until")))] | length == 1' >/dev/null
 "$bin" settings auto-send add /System/Applications/TextEdit.app --until tomorrow | jq -e '[.autoSend[] | select(.name == "TextEdit")] | length == 1' >/dev/null
 jq -e '[.autoSend[] | select(.name == "TextEdit")] | length == 1' "$BACKSTAGE_HOME/settings.json" >/dev/null
-"$bin" settings auto-send list | jq -e '.autoSend | length == 2' >/dev/null
+"$bin" settings auto-send list | jq -e '.autoSend | length == 2 and all(.[]; .relaunch == true)' >/dev/null
+"$bin" settings auto-send add com.apple.Calculator --as-is | jq -e '[.autoSend[] | select(.bundleID == "com.apple.calculator" and .relaunch == false and .until == "always")] | length == 1' >/dev/null
 reject 'terminal, agents or remote control' settings auto-send add /System/Applications/Utilities/Terminal.app
 "$bin" settings auto-send add /System/Applications/Utilities/Terminal.app --confirm | jq -e '[.autoSend[] | select(.name == "Terminal" and .confirmed)] | length == 1' >/dev/null
 reject 'part of macOS' settings auto-send add /System/Library/CoreServices/Finder.app

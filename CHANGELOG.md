@@ -12,7 +12,10 @@
 - **Start at Login**, in the menu or `backstage settings start-at-login on`.
 - **Auto-send:** apps that go backstage whenever they start, however you open them, always or
   for a while (`--for 2h`, `--until 18:00`, `--until tomorrow`). Set it from an app's Always Send
-  Backstage submenu, Auto-Send ▸ Add App…, or `backstage settings auto-send add <app>`.
+  Backstage submenu, Auto-Send ▸ Add App…, or `backstage settings auto-send add <app>`. The app
+  is relaunched hidden as it starts, with the documents, arguments and environment it was opened
+  with, so it has no Dock icon and never shows on your screen (`--as-is` sends it as it is).
+- `launch --open FILE|URL` (repeatable): documents for the app to open, handed over as Finder does.
 - **The `backstage` command installs itself:** the app links it into `/opt/homebrew/bin` or
   `/usr/local/bin` when it can without an administrator password (never over another
   `backstage`); otherwise **Install Command-Line Tool…** in the menu does it.

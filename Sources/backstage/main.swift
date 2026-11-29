@@ -21,8 +21,10 @@ Default: your session's most recently launched app. Apps the user sent backstage
 
 LIFECYCLE
   launch <App.app|bundle.id|Name|/path/to/executable> [--env K=V]... [--timeout S] [--dock]
-         [--audio | --inaudible] [--display N|new] [-- args…]
+         [--audio | --inaudible] [--display N|new] [--open FILE|URL]... [-- args…]
                                     hidden, muted, no Dock tile or ⌘-Tab entry (--dock: with one).
+                                    --open: documents or URLs for it to open, handed over as when
+                                    you open them in Finder (repeatable)
                                     Dev builds and test runners are also made inaudible everywhere,
                                     screen sharing and recordings included ("audio": "inaudible");
                                     other apps are muted on this Mac only ("audio": "muted").

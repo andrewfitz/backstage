@@ -1124,6 +1124,17 @@ final class StatusMenu: NSObject, NSMenuDelegate {
             sub.insertItem(shown, at: 0)
         }
         sub.addItem(.separator())
+        if let rule = current {
+            let relaunch = NSMenuItem(title: "Relaunch Hidden", action: #selector(toggleAutoRelaunch(_:)), keyEquivalent: "")
+            relaunch.target = self
+            relaunch.representedObject = AutoSendChoice(bundleID: bundleID, name: name, until: rule.until, remove: false)
+            relaunch.state = rule.relaunches ? .on : .off
+            relaunch.toolTip = rule.relaunches
+                ? "When \(name) starts, it's quit and opened again backstage, with what it was opened with: no Dock icon, no window on your screen. Uncheck to send it as it is."
+                : "Send \(name) as it is when it starts: nothing is relaunched, but its Dock icon stays and its first window can show for a moment. Check to relaunch it hidden instead."
+            sub.addItem(relaunch)
+            sub.addItem(.separator())
+        }
         choice("Off", nil, remove: true, on: current == nil)
         item.submenu = sub
         item.toolTip = "Send \(name) backstage whenever it starts, however you open it"
@@ -1159,6 +1170,13 @@ final class StatusMenu: NSObject, NSMenuDelegate {
             confirmed = true
         }
         d.setAutoSendRule(bundleID: choice.bundleID, name: choice.name, until: choice.until, remove: choice.remove, confirmed: confirmed)
+    }
+
+    @objc private func toggleAutoRelaunch(_ sender: NSMenuItem) {
+        guard let d = daemon, let choice = sender.representedObject as? AutoSendChoice,
+              let rule = d.activeAutoSendRule(for: choice.bundleID) else { return }
+        d.setAutoSendRule(bundleID: choice.bundleID, name: choice.name, until: rule.until, remove: false, confirmed: false,
+                          relaunch: !rule.relaunches)
     }
 
     @objc private func addAutoSendApp() {

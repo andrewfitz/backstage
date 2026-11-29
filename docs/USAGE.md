@@ -344,7 +344,7 @@ backstage settings                          # show them
 backstage settings auto-hide on|off         # hide the menu bar icon (and stop the daemon) with no apps
 backstage settings hotkey <combo|off>       # the Send Front Window Backstage shortcut
 backstage settings start-at-login on|off    # open Backstage.app at login
-backstage settings auto-send add <app> [--for 2h | --until 18:00|tomorrow] [--confirm]
+backstage settings auto-send add <app> [--for 2h | --until 18:00|tomorrow] [--as-is] [--confirm]
 backstage settings auto-send remove <app>   # or: auto-send list
 ```
 Stored in `$BACKSTAGE_HOME/settings.json`. The running daemon applies a change within half a
@@ -364,9 +364,17 @@ second, without a restart; the command waits for it and reports `hotkeyRegistere
 - **auto-send**: rules for apps sent backstage whenever they start (the menu's Auto-Send and each
   app's Always Send Backstage). `add` takes an app path, name or bundle id; `--for 90m|2h|1d` or
   `--until 18:00|6pm|tomorrow` (6 AM) limits it, otherwise it's always. The daemon watches app
-  launches: a matching app is sent like Send Front Window Backstage (session `user`) once it has an
-  ordinary window, retried for up to 30 s, one at a time; a running app goes when its rule is
-  added. Apps an agent is launching, and apps `show <app>` opened in the last 20 s, are left alone.
+  launches. By default (`"relaunch": true`) a matching app is hidden as it starts; once it has
+  finished starting and shows what it was opened with (a window showing a document, 0.75 s after
+  its first window, or 1.5 s after it finished launching; 8 s at most), the daemon notes its
+  arguments, the environment variables it has that the daemon's own environment lacks, and the
+  documents its windows show (`AXDocument`), quits it (forced after 5 s) and runs
+  `launch <app> --open <document>... --env K=V... -- <arguments>` in session `user`, so the new
+  copy is one of the user's apps with no Dock tile; if that fails, the app is opened again normally
+  and sent as is for the rest of the daemon's run. `--as-is` (`"relaunch": false`; the submenu's
+  Relaunch Hidden unchecked) sends the running app like Send Front Window Backstage (session
+  `user`) once it has an ordinary window, retried for up to 30 s, one at a time. A running app
+  goes, as is, when its rule is added. Apps an agent is launching, and apps `show <app>` opened in the last 20 s, are left alone.
   Terminals, agent hosts and remote-control tools need `--confirm`. Expired rules are dropped at
   the next change; `settings` lists the active ones (`autoSend`).
 - **hotkey** (default `ctrl+opt+cmd+b`, ⌃⌥⌘B): two or more of `ctrl`/`control`, `opt`/`option`/

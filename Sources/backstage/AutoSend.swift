@@ -8,8 +8,13 @@ import AppKit
 // back with Show on My Screen). Apps an agent is launching and apps opened with `backstage show`
 // are left alone. A rule for a terminal or agent host is confirmed once, when it's created.
 //
-// An app the user opens isn't started hidden, so its first window can show for a moment before
-// it moves; it also keeps its Dock tile (it was opened normally), as apps sent by hand do.
+// By default the app is relaunched hidden: the daemon hides it the moment it starts, notes what
+// it was opened with (its arguments, environment and the documents its windows show), quits it
+// and launches it again through `backstage launch` in the user's session, so it runs backstage
+// like an app an agent launched: no Dock tile, no ⌘-Tab entry, no window on the user's screen.
+// A rule with `relaunch: false` (`--as-is`) sends the running app instead, as Send Front Window
+// Backstage does: nothing is relaunched, but its Dock tile stays and its first window can show
+// for a moment. If the relaunch fails, the app is opened again normally and sent as is.
 
 struct AutoSendRule: Codable, Equatable {
     var bundleID: String
@@ -18,6 +23,10 @@ struct AutoSendRule: Codable, Equatable {
     var until: Double?
     /// A terminal, agent host or remote-control tool the user confirmed when creating the rule.
     var confirmed: Bool?
+    /// Quit the app as it starts and relaunch it hidden (the default, nil); false: send it as is.
+    var relaunch: Bool?
+
+    var relaunches: Bool { relaunch != false }
 
     func active(at now: Double = Date().timeIntervalSince1970) -> Bool { until.map { $0 > now } ?? true }
 
@@ -34,6 +43,7 @@ struct AutoSendRule: Codable, Equatable {
         var out: [String: Any] = ["bundleID": bundleID, "name": name, "active": active(), "until": describedUntil]
         if let until { out["untilEpoch"] = until }
         if confirmed == true { out["confirmed"] = true }
+        out["relaunch"] = relaunches
         return out
     }
 }
@@ -95,7 +105,7 @@ func autoSendSettingsChange(_ args: Args) throws -> ((inout Settings) -> Void)? 
     switch args.pos(1) {
     case "list", nil: return nil
     case "add":
-        guard let target = args.pos(2) else { throw CLIError("usage: backstage settings auto-send add <app|bundle-id> [--for 2h | --until 18:00|tomorrow] [--confirm]") }
+        guard let target = args.pos(2) else { throw CLIError("usage: backstage settings auto-send add <app|bundle-id> [--for 2h | --until 18:00|tomorrow] [--as-is] [--confirm]") }
         let url = try resolveApp(target)
         guard let bundle = Bundle(url: url), let id = bundle.bundleIdentifier else { throw CLIError("\(url.path) has no bundle identifier to match") }
         let name = (bundle.infoDictionary?["CFBundleName"] as? String) ?? url.deletingPathExtension().lastPathComponent
@@ -105,7 +115,8 @@ func autoSendSettingsChange(_ args: Args) throws -> ((inout Settings) -> Void)? 
             throw CLIError("\(caution) While it's backstage you won't see it or type into it. Add --confirm to send it backstage automatically anyway.")
         }
         let until = try AutoSendTime.parse(for: args.opt("for"), until: args.opt("until"))
-        let rule = AutoSendRule(bundleID: id, name: name, until: until, confirmed: caution != nil ? true : nil)
+        let rule = AutoSendRule(bundleID: id, name: name, until: until, confirmed: caution != nil ? true : nil,
+                                relaunch: args.has("as-is") ? false : nil)
         return { settings in
             var rules = (settings.autoSend ?? []).filter { $0.bundleID != id && $0.active() }
             rules.append(rule)
@@ -120,7 +131,7 @@ func autoSendSettingsChange(_ args: Args) throws -> ((inout Settings) -> Void)? 
             }
         }
     default:
-        throw CLIError("usage: backstage settings auto-send [list | add <app> [--for 2h | --until 18:00|tomorrow] [--confirm] | remove <app>]")
+        throw CLIError("usage: backstage settings auto-send [list | add <app> [--for 2h | --until 18:00|tomorrow] [--as-is] [--confirm] | remove <app>]")
     }
 }
 
@@ -144,8 +155,147 @@ extension Daemon {
         // An agent's launch of the same app registers it itself.
         if let path = app.bundleURL?.resolvingSymlinksInPath().path,
            Launching.records().contains(where: { URL(fileURLWithPath: $0.bundle).resolvingSymlinksInPath().path == path }) { return }
+        // Relaunching is for an app that's just starting: one already running (a new rule) holds
+        // the user's work, so it's sent as is.
+        // The copy the daemon is launching itself is left to that launch.
+        if let until = autoRelaunching[rule.bundleID], ProcessInfo.processInfo.systemUptime < until { return }
+        if rule.relaunches, reason == "started", !relaunchFallback.contains(rule.bundleID) {
+            app.hide()
+            autoRelaunchPending[pid] = AutoRelaunch(app: app, rule: rule, seen: ProcessInfo.processInfo.systemUptime)
+            log("auto-send: \(rule.name) (pid \(pid)) started; hid it, relaunching it hidden (\(rule.describedUntil))")
+            scheduleAutoRelaunch()
+            return
+        }
         autoSendPending[pid] = ProcessInfo.processInfo.systemUptime + 30
         log("auto-send: \(rule.name) (pid \(pid)) \(reason); sending it backstage once it has a window (\(rule.describedUntil))")
+    }
+
+    // MARK: relaunch hidden
+
+    /// Every 50 ms while an app is waiting to be relaunched.
+    private func scheduleAutoRelaunch() {
+        guard autoRelaunchTimer == nil else { return }
+        autoRelaunchTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in self?.stepAutoRelaunch() }
+    }
+
+    /// Keep the app hidden until it has finished starting and opened what it was asked to (its
+    /// windows are up, or 1.5 s after it finished launching; 8 s at most), then note what it was
+    /// opened with, quit it and launch it again hidden.
+    private func stepAutoRelaunch() {
+        let now = ProcessInfo.processInfo.systemUptime
+        for (pid, pending) in autoRelaunchPending {
+            let app = pending.app
+            if app.isTerminated { autoRelaunchPending[pid] = nil; continue }
+            if !app.isHidden { app.hide() }
+            guard pending.quitAt == nil else { continue }
+            if app.isFinishedLaunching, autoRelaunchPending[pid]?.finishedAt == nil { autoRelaunchPending[pid]?.finishedAt = now }
+            let ax = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(ax, 0.1)
+            let windows = app.isFinishedLaunching ? ax.windows : []
+            // Documents arrive after the first window can be up: settle once one shows a document,
+            // or 0.75 s after the first window.
+            if !windows.isEmpty, autoRelaunchPending[pid]?.windowsAt == nil { autoRelaunchPending[pid]?.windowsAt = now }
+            let showsDocument = windows.contains { $0.attr("AXDocument") is String }
+            let settled = showsDocument
+                || (autoRelaunchPending[pid]?.windowsAt.map { now - $0 > 0.75 } ?? false)
+                || (autoRelaunchPending[pid]?.finishedAt.map { now - $0 > 1.5 } ?? false)
+            guard settled || now - pending.seen > 8 else { continue }
+            // What it was opened with.
+            var documents: [String] = []
+            for window in windows {
+                guard let doc = window.attr("AXDocument") as? String, let url = URL(string: doc), !documents.contains(url.absoluteString) else { continue }
+                documents.append(url.isFileURL ? url.path : url.absoluteString)
+            }
+            let process = processArguments(pid)
+            autoRelaunchPending[pid]?.documents = documents
+            autoRelaunchPending[pid]?.arguments = Array((process?.argv ?? []).dropFirst()).filter { !$0.hasPrefix("-psn_") }
+            autoRelaunchPending[pid]?.environment = Self.launchEnvironmentDifferences(process?.env ?? [:])
+            autoRelaunchPending[pid]?.quitAt = now
+            autoRelaunching[pending.rule.bundleID] = now + 60
+            log("auto-send: quitting \(pending.rule.name) (pid \(pid)) to relaunch it hidden"
+                + (documents.isEmpty ? "" : " with \(documents.count) document\(documents.count == 1 ? "" : "s")"))
+            app.terminate()
+            waitForQuitThenRelaunch(pid)
+        }
+        if autoRelaunchPending.isEmpty { autoRelaunchTimer?.invalidate(); autoRelaunchTimer = nil }
+    }
+
+    /// Quit (forced after 5 s: it has only just started), then launch it again.
+    private func waitForQuitThenRelaunch(_ pid: pid_t) {
+        guard let pending = autoRelaunchPending[pid] else { return }
+        let started = ProcessInfo.processInfo.systemUptime
+        func check() {
+            if !pending.app.isTerminated {
+                if ProcessInfo.processInfo.systemUptime - started > 5 { pending.app.forceTerminate() }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { check() }
+                return
+            }
+            autoRelaunchPending[pid] = nil
+            relaunchHidden(pending)
+        }
+        check()
+    }
+
+    /// `backstage launch` in the user's session, with the original's arguments, environment and
+    /// documents. If it fails, the app is opened again normally and sent as is.
+    private func relaunchHidden(_ pending: AutoRelaunch) {
+        guard let exe = Bundle.main.executablePath, let bundle = pending.app.bundleURL else { return }
+        var argv = ["launch", bundle.path]
+        for (key, value) in pending.environment.sorted(by: { $0.key < $1.key }) { argv += ["--env", "\(key)=\(value)"] }
+        for doc in pending.documents { argv += ["--open", doc] }
+        if !pending.arguments.isEmpty { argv += ["--"] + pending.arguments }
+        var env = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("BACKSTAGE_") && !$0.key.hasPrefix("DYLD_") }
+        env["BACKSTAGE_HOME"] = Paths.dir.path
+        env["BACKSTAGE_SESSION"] = Session.user
+        env["BACKSTAGE_PROXIED"] = "1"   // runs here, with the daemon's permissions
+        env["BACKSTAGE_USER_LAUNCH"] = "1"   // allowed into the user's session: the daemon is its parent
+        let rule = pending.rule
+        DispatchQueue.global().async { [weak self] in
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: exe)
+            task.arguments = argv
+            task.environment = env
+            let out = Pipe()
+            task.standardOutput = out
+            task.standardError = out
+            task.standardInput = FileHandle.nullDevice
+            var output = ""
+            do {
+                try task.run()
+                output = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                task.waitUntilExit()
+            } catch { output = "\(error)" }
+            let ok = task.terminationReason == .exit && task.terminationStatus == 0
+            DispatchQueue.main.async {
+                guard let self else { return }
+                // A little longer, for a launch notification that comes late.
+                self.autoRelaunching[rule.bundleID] = ProcessInfo.processInfo.systemUptime + 3
+                if ok {
+                    let pid = (try? JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any])?["pid"] as? Int
+                    self.log("auto-send: relaunched \(rule.name) hidden" + (pid.map { " (pid \($0))" } ?? ""))
+                    return
+                }
+                let why = (try? JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any])?["error"] as? String ?? output
+                self.log("auto-send: couldn't relaunch \(rule.name) hidden (\(why.prefix(300))); opening it normally and sending it as is")
+                self.relaunchFallback.insert(rule.bundleID)
+                let config = NSWorkspace.OpenConfiguration()
+                config.arguments = pending.arguments
+                config.environment = ProcessInfo.processInfo.environment.merging(pending.environment) { $1 }
+                let urls = pending.documents.compactMap { $0.contains("://") ? URL(string: $0) : URL(fileURLWithPath: $0) }
+                if urls.isEmpty { NSWorkspace.shared.openApplication(at: bundle, configuration: config) }
+                else { NSWorkspace.shared.open(urls, withApplicationAt: bundle, configuration: config) }
+            }
+        }
+    }
+
+    /// The original's environment variables worth passing on: those the daemon's own environment
+    /// lacks or has differently, less what macOS sets per process.
+    static func launchEnvironmentDifferences(_ original: [String: String]) -> [String: String] {
+        let mine = ProcessInfo.processInfo.environment
+        let skippedPrefixes = ["__", "XPC_", "DYLD_", "BACKSTAGE_", "MallocNano", "LaunchInstanceID", "SECURITYSESSIONID", "COMMAND_MODE"]
+        return original.filter { key, value in
+            !skippedPrefixes.contains { key.hasPrefix($0) } && mine[key] != value
+        }
     }
 
     /// Once a second: send one queued app whose window is up, one at a time.
@@ -169,11 +319,16 @@ extension Daemon {
     }
 
     /// The menu: add, change or remove a rule (nil until with `remove` false means always).
-    func setAutoSendRule(bundleID: String, name: String, until: Double?, remove: Bool, confirmed: Bool) {
+    func setAutoSendRule(bundleID: String, name: String, until: Double?, remove: Bool, confirmed: Bool, relaunch: Bool? = nil) {
         do {
             try Settings.update { settings in
+                let previous = settings.autoSend?.first { $0.bundleID == bundleID && $0.active() }
                 var rules = (settings.autoSend ?? []).filter { $0.bundleID != bundleID && $0.active() }
-                if !remove { rules.append(AutoSendRule(bundleID: bundleID, name: name, until: until, confirmed: confirmed ? true : nil)) }
+                if !remove {
+                    rules.append(AutoSendRule(bundleID: bundleID, name: name, until: until,
+                                              confirmed: (confirmed || previous?.confirmed == true) ? true : nil,
+                                              relaunch: relaunch ?? previous?.relaunch))
+                }
                 settings.autoSend = rules
             }
         } catch { log("couldn't save the auto-send rule: \(error)"); return }
@@ -191,4 +346,17 @@ extension Daemon {
         let summary = (settings.autoSend ?? []).filter { $0.active() }.map { "\($0.name) (\($0.describedUntil))" }
         log("auto-send: " + (summary.isEmpty ? "no rules" : summary.joined(separator: ", ")))
     }
+}
+
+/// An app an auto-send rule is relaunching hidden.
+struct AutoRelaunch {
+    let app: NSRunningApplication
+    let rule: AutoSendRule
+    let seen: Double
+    var finishedAt: Double?
+    var windowsAt: Double?
+    var quitAt: Double?
+    var documents: [String] = []
+    var arguments: [String] = []
+    var environment: [String: String] = [:]
 }

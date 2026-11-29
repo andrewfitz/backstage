@@ -252,6 +252,7 @@ private func launchResolved(_ url: URL, bareExecutable: URL?, args: Args, info: 
 
     let clock = ProcessInfo.processInfo
     var reportedPID: pid_t?
+    let documents = try launchDocuments(args.multi("open"))
     var launchedAt = clock.systemUptime
     var hidden = hideFromDock
     let request: LaunchServices.OpenRequest
@@ -262,14 +263,14 @@ private func launchResolved(_ url: URL, bareExecutable: URL?, args: Args, info: 
         // the private option that starts the app as a UIElement: no Dock tile, not in ⌘-Tab.
         hidden = hideFromDock && LaunchServices.canHideFromDock
         request = try LaunchServices.openApplication(url, .init(hideFromDock: hidden, environment: environment,
-                                                                arguments: args.passthrough, log: logURL))
+                                                                arguments: args.passthrough, documents: documents, log: logURL))
         openTool = nil
     } else {
         // -g: don't bring to foreground, -j: launch hidden, -n: fresh instance (never touch the user's copy)
         hidden = false
         var openArgs = ["-g", "-j", "-n", "--stdout", logURL.path, "--stderr", logURL.path]
         for (key, value) in environment.sorted(by: { $0.key < $1.key }) { openArgs += ["--env", "\(key)=\(value)"] }
-        openArgs.append(url.path)
+        if documents.isEmpty { openArgs.append(url.path) } else { openArgs += ["-a", url.path] + documents.map { $0.isFileURL ? $0.path : $0.absoluteString } }
         if !args.passthrough.isEmpty { openArgs += ["--args"] + args.passthrough }
         (request, openTool) = try LaunchServices.openThroughTool(URL(fileURLWithPath: "/usr/bin/open"), arguments: openArgs)
     }
@@ -514,4 +515,15 @@ func launchingAgent() -> (name: String, pid: Int32)? {
     let chain = Session.ancestors()
     if let a = chain.first(where: { $0.agent != nil }), let name = a.agent { return (name, a.pid) }
     return chain.first(where: { !$0.skipped }).map { (name: $0.name, pid: $0.pid) }
+}
+
+/// `launch --open`: files (relative to the working directory; they must exist) or URLs.
+func launchDocuments(_ items: [String]) throws -> [URL] {
+    try items.map { item in
+        if let url = URL(string: item), let scheme = url.scheme, scheme.count > 1, scheme != "file" { return url }
+        let path = item.hasPrefix("file://") ? (URL(string: item)?.path ?? item) : item
+        let url = URL(fileURLWithPath: path, relativeTo: URL(fileURLWithPath: FileManager.default.currentDirectoryPath)).standardizedFileURL
+        guard FileManager.default.fileExists(atPath: url.path) else { throw CLIError("--open: no such file: \(url.path)") }
+        return url
+    }
 }

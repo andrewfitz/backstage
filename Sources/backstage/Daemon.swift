@@ -1048,6 +1048,13 @@ final class Daemon {
     var nextStandInCheck = 0.0
     /// Apps queued by auto-send rules, with when to give up (AutoSend.swift).
     var autoSendPending: [pid_t: Double] = [:]
+    /// Apps an auto-send rule is relaunching hidden (AutoSend.swift), and the timer stepping them.
+    var autoRelaunchPending: [pid_t: AutoRelaunch] = [:]
+    var autoRelaunchTimer: Timer?
+    /// Apps (bundle ids) the daemon is relaunching, until when: their new copy isn't caught again.
+    var autoRelaunching: [String: Double] = [:]
+    /// Apps whose hidden relaunch failed this run: sent as is from then on.
+    var relaunchFallback: Set<String> = []
     var nextAutoSend = 0.0
     let appDelegate = DaemonAppDelegate()
     /// The app was asked to quit (an update, logout): apps the user sent come back to their screen,

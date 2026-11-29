@@ -69,11 +69,11 @@ struct Args {
 
     init(_ raw: [String], command: String) throws {
         let flags: Set<String> = ["help", "json", "force", "double", "right", "raw", "gone", "full", "claude", "codex", "grok", "cursor", "opencode", "hooks", "all", "sound", "dock",
-                                "audio", "inaudible", "dry-run", "confirmed", "confirm"]
+                                "audio", "inaudible", "dry-run", "confirmed", "confirm", "as-is"]
         let values: Set<String> = ["pid", "app", "env", "timeout", "lines", "scale", "o", "out",
                                    "window", "depth", "role", "text", "ref", "steps", "dx", "dy", "since", "min-db", "seconds",
                                    "focus-to", "bundle-id", "name", "path", "display", "displays", "page", "appearance",
-                                   "id", "width", "height", "choice", "for", "until"]
+                                   "id", "width", "height", "choice", "for", "until", "open"]
         var i = 0
         while i < raw.count {
             let token = raw[i]
@@ -107,7 +107,7 @@ struct Args {
                 value = raw[i]
                 i += 1
             }
-            guard name == "env" || options[name] == nil else { throw CLIError("repeated option --\(name)") }
+            guard name == "env" || name == "open" || options[name] == nil else { throw CLIError("repeated option --\(name)") }
             options[name, default: []].append(value)
         }
         if has("help") { return }
@@ -116,7 +116,7 @@ struct Args {
         let arity: ClosedRange<Int>
         switch command {
         case "launch", "open":
-            allowed = ["env", "timeout", "dock", "audio", "inaudible", "display"]; arity = 1...1
+            allowed = ["env", "timeout", "dock", "audio", "inaudible", "display", "open"]; arity = 1...1
             if has("audio") && has("inaudible") { throw CLIError("--audio and --inaudible exclude each other") }
             if let d = opt("display"), d != "new", !(Int(d).map { displaySlots.contains($0) } ?? false) {
                 throw CLIError("--display takes a display number (1-8) or new")
@@ -200,7 +200,7 @@ struct Args {
         case "cleanup-displays": allowed = []; arity = 0...0
         case "recover": allowed = ["dry-run"]; arity = 0...0
         case "close-display": allowed = ["force"]; arity = 1...1
-        case "settings": allowed = ["for", "until", "confirm"]; arity = 0...3
+        case "settings": allowed = ["for", "until", "confirm", "as-is"]; arity = 0...3
         case "__send-backstage": allowed = ["pid", "focus-to", "display", "confirmed"]; arity = 0...0
         case "__send-refusal": allowed = ["bundle-id", "name", "path"]; arity = 0...0
         case "__guard-selftest": allowed = ["pid"]; arity = 0...0

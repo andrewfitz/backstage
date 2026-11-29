@@ -210,14 +210,18 @@ Add App…** for one that isn't running. From a terminal:
 ```bash
 backstage settings auto-send add UTM                 # always
 backstage settings auto-send add UTM --for 2h        # or --until 18:00, --until tomorrow
+backstage settings auto-send add UTM --as-is         # send it as it is, not relaunched
 backstage settings auto-send remove UTM
 backstage settings auto-send list
 ```
 
-Once it has an ordinary window, the app is sent like one you sent yourself, and a running app goes
-as soon as you add its rule. Its first window can show on your screen for a moment, since you
-opened it normally. Apps an agent is launching and apps opened with `backstage show` are left
-alone. A rule for a terminal or agent host is confirmed once, when you create it (`--confirm`
+When the app starts, Backstage hides it at once, quits it and opens it again backstage, passing on
+what it was opened with (the documents, arguments and environment), so it runs like an app an
+agent launched: no Dock icon, nothing on your screen. A rule can instead send the app as it is
+(uncheck **Relaunch Hidden** in its submenu, or `--as-is`): nothing is relaunched, but its Dock
+icon stays and its first window can show for a moment. An app that's already running when you add
+its rule is sent as it is, so nothing you're working on is quit. Apps an agent is launching and
+apps opened with `backstage show` are left alone. A rule for a terminal or agent host is confirmed once, when you create it (`--confirm`
 from a terminal). Rules apply while Backstage runs, so turn on **Start at Login** for them to
 apply from the moment you log in.
 
