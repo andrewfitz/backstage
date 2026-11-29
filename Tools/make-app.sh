@@ -10,7 +10,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="${1:-$ROOT/dist}"
 BIN_DIR="$(cd "$ROOT" && swift build -c release --show-bin-path)"
 VERSION="$(sed -n 's/^let backstageVersion = "\(.*\)"/\1/p' "$ROOT/Sources/backstage/Version.swift")"
-BUILD="$(cd "$ROOT" && git rev-list --count HEAD 2>/dev/null || echo 1)"
+BUILD="${BUILD_NUMBER:-$(cd "$ROOT" && git rev-list --count HEAD 2>/dev/null || echo 1)}"
 APP="$OUT/Backstage.app"
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/backstage-app.XXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
