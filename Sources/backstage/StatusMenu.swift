@@ -1127,7 +1127,12 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         choice("Off", nil, remove: true, on: current == nil)
         item.submenu = sub
         item.toolTip = "Send \(name) backstage whenever it starts, however you open it"
-        if current != nil { item.badge = NSMenuItemBadge(string: "✓") }
+        // The rule as a second line ("Always", "Until 10:18 PM"), not a checkmark badge, which
+        // crowds the submenu arrow.
+        if let rule = current {
+            let text = rule.until == nil ? "Always" : rule.describedUntil.prefix(1).uppercased() + rule.describedUntil.dropFirst()
+            if #available(macOS 14.4, *) { item.subtitle = text } else { item.title += " (\(text))" }
+        }
         return item
     }
 
