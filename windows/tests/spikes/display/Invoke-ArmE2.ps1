@@ -216,7 +216,7 @@ function Invoke-ConsolePhase([string]$Phase) {
         if ((Test-Path -LiteralPath $resultPath -PathType Leaf) -and
             (Get-ScheduledTask -TaskName $taskName).State -eq 'Ready') {
             $taskInfo = Get-ScheduledTaskInfo -TaskName $taskName
-            if ($taskInfo.LastRunTime -eq $lastRunBeforeStart) {
+            if ($taskInfo.LastRunTime -le $lastRunBeforeStart) {
                 Start-Sleep -Milliseconds 250
                 continue
             }
@@ -226,16 +226,20 @@ function Invoke-ConsolePhase([string]$Phase) {
             }
             $result = Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-Json
             $report.console[$Phase] = $result
+            $report.consoleTaskExit[$Phase] = $taskInfo.LastTaskResult
             if ($result.phase -ne $Phase -or $result.inputEvidence.archiveSha256 -ine $ArchiveSha256 -or
-                $result.childrenJoined -isnot [bool] -or -not $result.childrenJoined) {
+                $result.ok -isnot [bool] -or $result.childrenJoined -isnot [bool] -or -not $result.childrenJoined) {
                 throw "Console phase $Phase did not confirm its authenticated inputs and process-tree exit."
+            }
+            # Only the protected worker can return these codes after publishing
+            # its final result. A file in the console user's output is insufficient.
+            $joinedExit = if ($result.ok) { 0x2E21 } else { 0x2E22 }
+            if ($taskInfo.LastTaskResult -ne $joinedExit) {
+                throw "Console phase $Phase has no matching joined exit code. Task result $($taskInfo.LastTaskResult)."
             }
             if ($Phase -eq 'Exercise') { $report.exerciseProcessExit = 'verified' }
             Save-Report
             if (-not $result.ok) { throw "Console phase $Phase failed. $($result.error)" }
-            if ($taskInfo.LastTaskResult -ne 0) {
-                throw "Console phase $Phase returned a nonzero task result."
-            }
             return $result
         }
         Start-Sleep -Milliseconds 250
@@ -330,7 +334,8 @@ $report = [ordered]@{
     signToolSha256 = $ExpectedSignToolSha256; inf2CatSha256 = $ExpectedInf2CatSha256
     infSha256 = $expectedInfSha256; unsignedDllSha256 = $expectedDllSha256; catalogSha256 = $null
     signedDllSha256 = $null; certificate = $null; publishedInf = $null; instance = $instance
-    plannedTasks = @(); console = [ordered]@{}; baselinePnp = @(); restoredPnp = @()
+    plannedTasks = @(); console = [ordered]@{}; consoleTaskExit = [ordered]@{}
+    baselinePnp = @(); restoredPnp = @()
     error = $null; cleanupErrors = @(); exerciseProcessExit = 'not-started'
 }
 $stageAttempted = $false

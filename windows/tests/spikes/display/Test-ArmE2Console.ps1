@@ -79,7 +79,11 @@ function New-ScheduledTaskPrincipal { }
 function New-ScheduledTaskSettingsSet { }
 function Register-ScheduledTask { }
 function Save-Report { }
-function Get-ScheduledTaskInfo { [pscustomobject]@{ LastRunTime = 0; LastTaskResult = 0 } }
+function Get-ScheduledTaskInfo {
+    $scheduler.reads++
+    $lastRun = if ($scheduler.reads -eq 1) { 0 } else { $scheduler.lastRun }
+    [pscustomobject]@{ LastRunTime = $lastRun; LastTaskResult = $scheduler.exitCode }
+}
 function Get-ScheduledTask { $task }
 function Start-ScheduledTask {
     if ($report.exerciseProcessExit -ne 'unverified') {
@@ -102,7 +106,11 @@ $taskPrefix = 'trial'
 $consoleSid = [pscustomobject]@{ Value = 'sid' }
 $TaskWaitSeconds = 1
 $plannedTasks = [Collections.Generic.List[string]]::new()
-$report = @{ exerciseProcessExit = 'not-started'; plannedTasks = @(); cleanupErrors = @() }
+$report = @{
+    exerciseProcessExit = 'not-started'; plannedTasks = @(); cleanupErrors = @()
+    console = @{}; consoleTaskExit = @{}
+}
+$scheduler = @{ reads = 0; lastRun = 0; exitCode = 0 }
 $task = [pscustomobject]@{
     State = 'Ready'; TaskPath = '\'
     Actions = @([pscustomobject]@{ Execute = $powerShell; Arguments = '"config.json"' })
@@ -132,3 +140,35 @@ if (($calls -join ',') -ne 'remove' -or $report.cleanupErrors.Count) {
     throw 'Verified process exit did not permit teardown.'
 }
 Write-Output 'ARM E2 retains privileged resources after an ambiguous timeout or stop.'
+
+function Get-Item { [pscustomobject]@{ Attributes = [IO.FileAttributes]::Normal; Length = 250 } }
+function Get-Content { $completion | ConvertTo-Json -Compress }
+$ArchiveSha256 = 'pinned-archive'
+$completion = @{
+    phase = 'Exercise'; ok = $true; childrenJoined = $true; error = 'injected worker failure'
+    inputEvidence = @{ archiveSha256 = $ArchiveSha256 }
+}
+
+foreach ($case in @(
+    @{ ok = $true;  exitCode = 0x41306; authorized = $false } # SCHED_S_TASK_TERMINATED
+    @{ ok = $false; exitCode = 0x2E21; authorized = $false } # mismatched result
+    @{ ok = $true;  exitCode = 0x2E21; authorized = $true }
+    @{ ok = $false; exitCode = 0x2E22; authorized = $true }
+)) {
+    $scheduler = @{ reads = 0; lastRun = 1; exitCode = $case.exitCode }
+    $completion.ok = $case.ok
+    $report.exerciseProcessExit = 'not-started'
+    $report.cleanupErrors = @()
+    $calls = [Collections.Generic.List[string]]::new()
+    $message = $null
+    try { $null = Invoke-ConsolePhase 'Exercise' }
+    catch { $message = $_.Exception.Message }
+    Invoke-ProtectedTeardown { $calls.Add('remove') }
+    if (($report.exerciseProcessExit -eq 'verified') -ne $case.authorized -or
+        ($calls.Count -eq 1) -ne $case.authorized -or
+        ($null -eq $message) -ne ($case.authorized -and $case.ok) -or
+        (-not $case.authorized -and $message -notlike '*no matching joined exit code*')) {
+        throw "Worker record and scheduler code were not correctly bound: $($case.exitCode), $message."
+    }
+}
+Write-Output 'ARM E2 requires the matching scheduler exit code even with a completed result file.'
