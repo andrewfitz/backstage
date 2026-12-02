@@ -78,17 +78,19 @@ internal static class ChildSessionProbe
 
             if (args[0] != "Inspect" && args[0] != "Diagnose" && args[0] != "Connect" && args[0] != "EnableTemporarily")
                 return Fail("invalid_arguments", null);
+            bool nativeHost = args[args.Length - 1] == "--native-host";
+            int argumentCount = args.Length - (nativeHost ? 1 : 0);
             bool mutating = args[0] == "Connect" || args[0] == "EnableTemporarily";
             GuestPins expected = null;
             if (mutating)
             {
-                if (args.Length != 4 || (expected = GuestPins.Parse(args[1], args[2], args[3])) == null)
+                if (argumentCount != 4 || (expected = GuestPins.Parse(args[1], args[2], args[3])) == null)
                     return Fail("guest_identity_pins_required", null);
                 string mismatch = GuestIdentityMismatch(expected);
                 if (mismatch != null)
                     return Fail(mismatch, null);
             }
-            else if (args.Length != 1)
+            else if (argumentCount != 1 || (nativeHost && args[0] == "Inspect"))
                 return Fail("invalid_arguments", null);
 
             // All instances of this probe share the lock, including launches from a task.
@@ -105,7 +107,7 @@ internal static class ChildSessionProbe
                     return Fail("previous_probe_interrupted", null);
                 }
 
-                try { return RunProbe(args[0], expected); }
+                try { return RunProbe(args[0], expected, nativeHost); }
                 finally { gate.ReleaseMutex(); }
             }
         }
@@ -153,7 +155,28 @@ internal static class ChildSessionProbe
         return Path.Combine(local, "BackstageTests", "ChildSessionRecovery");
     }
 
-    private static int RunProbe(string mode, GuestPins pins)
+    private static int PrepareConnection(GuestPins pins, uint parent, Dictionary<uint, int> baseline,
+                                         bool wasEnabled, Action markEnabled)
+    {
+        string mismatch = GuestIdentityMismatch(pins);
+        if (mismatch != null)
+            return Fail(mismatch, null);
+        if (AssessCleanup(parent, baseline, null) != ChildCleanup.Clear)
+            return Fail("preexisting_child_session", null);
+        if (ChildSessionsEnabled() != wasEnabled)
+            return Fail("child_sessions_setting_changed", null);
+        if (!wasEnabled)
+        {
+            EnableChildSessions(true);
+            markEnabled();
+            Trace("temporarily_enabled", null);
+            if (!ChildSessionsEnabled())
+                return Fail("temporary_enable_unverified", null);
+        }
+        return 0;
+    }
+
+    private static int RunProbe(string mode, GuestPins pins, bool nativeHost)
     {
         uint parent = ParentSession();
         bool wasEnabled = ChildSessionsEnabled();
@@ -221,24 +244,21 @@ internal static class ChildSessionProbe
                 }
                 viewerPermit = permit;
             }
-            if (!wasEnabled && !diagnose)
+            if (!diagnose && !nativeHost)
             {
-                string mismatch = GuestIdentityMismatch(pins);
-                if (mismatch != null)
-                    return Fail(mismatch, null);
-                if (AssessCleanup(parent, baseline, null) != ChildCleanup.Clear)
-                    return Fail("preexisting_child_session", null);
-                if (ChildSessionsEnabled())
-                    return Fail("child_sessions_setting_changed", null);
-                EnableChildSessions(true);
-                enabledByProbe = true;
-                Trace("temporarily_enabled", null);
+                int prepared = PrepareConnection(pins, parent, baseline, wasEnabled, () => enabledByProbe = true);
+                if (prepared != 0)
+                    return prepared;
             }
 
-            if (!diagnose && !ChildSessionsEnabled())
-                return Fail("temporary_enable_unverified", null);
-
-            var start = new ProcessStartInfo(Assembly.GetExecutingAssembly().Location, diagnose ? "--viewer-diagnose" : "--viewer")
+            string executable = Assembly.GetExecutingAssembly().Location;
+            string arguments = diagnose ? "--viewer-diagnose" : "--viewer";
+            if (nativeHost)
+            {
+                executable = Path.Combine(Path.GetDirectoryName(executable), "RdpNativeHost.exe");
+                arguments = diagnose ? "--supervised-diagnose" : "--supervised-connect";
+            }
+            var start = new ProcessStartInfo(executable, arguments)
             {
                 UseShellExecute = false,
                 CreateNoWindow = true,
@@ -251,7 +271,7 @@ internal static class ChildSessionProbe
                 viewerStarted = true;
                 try
                 {
-                    if (!diagnose)
+                    if (!diagnose && !nativeHost)
                     {
                         using (StreamWriter input = viewer.StandardInput)
                         {
@@ -261,7 +281,14 @@ internal static class ChildSessionProbe
                             input.WriteLine(pins.MacAddress);
                         }
                     }
-                    result = WatchViewer(viewer, Path.Combine(scratch, WorkerStageFile));
+                    string checkpoint = Path.Combine(scratch, WorkerStageFile);
+                    if (nativeHost && !diagnose)
+                    {
+                        result = WatchNativeConnection(viewer, checkpoint, Path.Combine(journal, ChildIdFile),
+                            parent, baseline, () => PrepareConnection(pins, parent, baseline, wasEnabled, () => enabledByProbe = true));
+                    }
+                    else
+                        result = WatchViewer(viewer, checkpoint);
                 }
                 finally
                 {
@@ -370,7 +397,52 @@ internal static class ChildSessionProbe
         }
     }
 
-    private static int WatchViewer(Process viewer, string checkpoint)
+    private static int WatchNativeConnection(Process viewer, string checkpoint, string ownershipPath,
+                                              uint parent, Dictionary<uint, int> baseline, Func<int> prepare)
+    {
+        bool authorized = false;
+        bool confirmed = false;
+        uint ownedChild = NoSession;
+        Stream pipe = viewer.StandardInput.BaseStream;
+        int result = WatchViewer(viewer, checkpoint, stage =>
+        {
+            if (stage == "native_waiting_for_authorization" && !authorized)
+            {
+                if (viewer.HasExited)
+                    return Fail("native_viewer_exited_before_authorization", null);
+                int prepared = prepare();
+                if (prepared != 0)
+                    return prepared;
+                pipe.WriteByte((byte)'C');
+                pipe.Flush();
+                authorized = true;
+                Trace("native_connect_authorized", null);
+            }
+            if (!authorized || confirmed ||
+                (stage != "native_transport_live" && stage != "native_login_live"))
+                return null;
+
+            uint child = ChildId();
+            if (child == NoSession || child == 0 || child == parent || baseline.ContainsKey(child) || viewer.HasExited)
+                return null;
+            if (ownedChild == NoSession)
+                ownedChild = RecordActiveChild(child, ownershipPath);
+            if (stage == "native_login_live" && ownedChild == child)
+            {
+                ChildOwnership owner = ChildOwnership.Read(ownershipPath);
+                if (owner == null || AssessCleanup(parent, baseline, owner) != ChildCleanup.LogoffOwned)
+                    return Fail("native_connection_ownership_unverified", null);
+                pipe.WriteByte((byte)'D');
+                pipe.Flush();
+                confirmed = true;
+                Trace("connected", "\"child_session_id\":" + child);
+            }
+            return null;
+        });
+        return result == 0 && !confirmed ? Fail("native_connection_unverified", null) : result;
+    }
+
+    private static int WatchViewer(Process viewer, string checkpoint, Func<string, int?> poll = null)
     {
         var overall = Stopwatch.StartNew();
         var stageClock = Stopwatch.StartNew();
@@ -400,7 +472,12 @@ internal static class ChildSessionProbe
             }
 
             if (overall.ElapsedMilliseconds < OverallBudgetMs && stageClock.ElapsedMilliseconds < budgetMs)
+            {
+                int? stop = poll == null ? null : poll(stage);
+                if (stop.HasValue)
+                    return stop.Value;
                 continue;
+            }
 
             bool overallLimit = overall.ElapsedMilliseconds >= OverallBudgetMs;
             Trace("error", "\"stage\":\"viewer_watchdog_timeout\",\"viewer_stage\":\"" + stage +
