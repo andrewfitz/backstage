@@ -103,7 +103,7 @@ impl Daemon {
         } else {
             None
         };
-        self.update_settings(|settings| {
+        let mut response = self.update_settings(|settings| {
             settings.auto_send.retain(|rule| {
                 let raw_match = match &rule.target {
                     AutoSendTarget::Exe(path) => {
@@ -128,7 +128,12 @@ impl Daemon {
                     relaunch: !args.has("as-is"),
                 });
             }
-        })
+        })?;
+        if add && !args.has("as-is") {
+            response["note"] =
+                json!("Windows auto-send moves the existing window and keeps its process running.");
+        }
+        Ok(response)
     }
 }
 

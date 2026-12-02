@@ -153,6 +153,39 @@ fn dispatch(daemon: &Daemon, home: &Path, args: &[&str]) -> BackendResult<Value>
 }
 
 #[test]
+fn auto_send_settings_describe_the_in_place_windows_behavior() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = Daemon::new(
+        home.path().into(),
+        false,
+        None,
+        None,
+        Arc::new(TestPlatform),
+        || {},
+    )
+    .unwrap();
+    let response = dispatch(
+        &daemon,
+        home.path(),
+        &["settings", "auto-send", "add", "editor.exe"],
+    )
+    .unwrap();
+    assert_eq!(response["autoSend"][0]["relaunch"], true);
+    assert_eq!(
+        response["note"],
+        "Windows auto-send moves the existing window and keeps its process running."
+    );
+    let response = dispatch(
+        &daemon,
+        home.path(),
+        &["settings", "auto-send", "add", "editor.exe", "--as-is"],
+    )
+    .unwrap();
+    assert_eq!(response["autoSend"][0]["relaunch"], false);
+    assert!(response.get("note").is_none());
+}
+
+#[test]
 fn a_known_forwarder_starts_once_in_isolated_and_display_mode_never_starts_it() {
     let home = tempfile::tempdir().unwrap();
     let display = Fixture::new(BackendMode::Display, None);
