@@ -23,6 +23,7 @@ mod engine {
 
     use super::Session;
     use crate::protocol::{Lease, check_slot};
+    use crate::request::RequestPending;
     use crate::{DisplayMode, DriverState, MAX_SLOTS, SlotState};
 
     #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -54,6 +55,7 @@ mod engine {
         pub driver: SlotState,
         pub journaled: bool,
         pub cleanup_pending: bool,
+        pub request_uncertain: bool,
     }
 
     pub(crate) struct Engine<D, J> {
@@ -61,6 +63,7 @@ mod engine {
         pub journal: J,
         records: Records,
         cleanup: BTreeSet<u32>,
+        ambiguous: BTreeSet<u32>,
         default_home: bool,
     }
 
@@ -71,6 +74,7 @@ mod engine {
                 journal,
                 records,
                 cleanup: BTreeSet::new(),
+                ambiguous: BTreeSet::new(),
                 default_home,
             }
         }
@@ -88,6 +92,7 @@ mod engine {
                         driver,
                         journaled: self.records.contains_key(&slot),
                         cleanup_pending: self.cleanup.contains(&slot),
+                        request_uncertain: self.ambiguous.contains(&slot),
                     }
                 })
                 .collect()
@@ -140,6 +145,9 @@ mod engine {
                 match self.ensure(slot, mode) {
                     Ok(()) => return Ok(slot),
                     Err(error) => {
+                        if error.is::<RequestPending>() {
+                            return Err(error);
+                        }
                         let current = self.device.state()?.slot(slot)?;
                         if self.cleanup.contains(&slot) || current.is_owned() || current.is_free() {
                             return Err(error);
@@ -209,6 +217,12 @@ mod engine {
                 "Backstage displays require the unlocked local console"
             );
             let mut driver = state.slot(slot)?;
+            if self.ambiguous.contains(&slot) {
+                self.unplug(slot)?;
+                bail!(
+                    "Display {slot} ownership reconciled after an uncertain driver request; retry explicitly"
+                );
+            }
             if self.cleanup.contains(&slot) {
                 self.unplug(slot)?;
                 driver = self.device.state()?.slot(slot)?;
@@ -235,6 +249,9 @@ mod engine {
             {
                 match self.device.claim(slot, record.lease) {
                     Ok(lease) => acquired = Some(lease),
+                    Err(error) if error.is::<RequestPending>() => {
+                        return Err(self.mark_ambiguous(slot, error));
+                    }
                     Err(error) => {
                         driver = match self.device.state().and_then(|state| state.slot(slot)) {
                             Ok(driver) if driver.is_free() => driver,
@@ -301,7 +318,18 @@ mod engine {
             Ok(())
         }
 
+        fn mark_ambiguous(&mut self, slot: u32, error: anyhow::Error) -> anyhow::Error {
+            self.cleanup.insert(slot);
+            self.ambiguous.insert(slot);
+            error.context(format!(
+                "Display {slot} quarantined until driver ownership can be reconciled"
+            ))
+        }
+
         fn rollback(&mut self, slot: u32, error: anyhow::Error) -> anyhow::Error {
+            if error.is::<RequestPending>() {
+                return self.mark_ambiguous(slot, error);
+            }
             self.cleanup.insert(slot);
             // Use the same handle to clear linger and remove the slot. A failed or
             // malformed reply may follow an IOCTL that changed kernel state.
@@ -321,6 +349,9 @@ mod engine {
             match cleanup {
                 Ok(()) => error,
                 Err(cleanup_error) => {
+                    if cleanup_error.is::<RequestPending>() {
+                        self.ambiguous.insert(slot);
+                    }
                     error.context(format!("display {slot} rollback failed: {cleanup_error:#}"))
                 }
             }
@@ -329,7 +360,11 @@ mod engine {
         fn remove_owned(&self, slot: u32) -> Result<()> {
             // UNPLUG is authoritative. Also clear linger so a close during a
             // failed explicit removal will not leave an unmanaged monitor.
-            let _ = self.device.set_linger(slot, 0);
+            if let Err(error) = self.device.set_linger(slot, 0)
+                && error.is::<RequestPending>()
+            {
+                return Err(error);
+            }
             self.device.unplug(slot)
         }
 
@@ -340,12 +375,20 @@ mod engine {
                 // The current handle authorizes cleanup. Quarantine the slot
                 // until removal succeeds if the driver rejects this attempt.
                 self.cleanup.insert(slot);
-                self.remove_owned(slot)?;
+                if let Err(error) = self.remove_owned(slot) {
+                    return Err(if error.is::<RequestPending>() {
+                        self.mark_ambiguous(slot, error)
+                    } else {
+                        error
+                    });
+                }
             } else if driver.is_lingering() && self.records.contains_key(&slot) {
                 bail!("display {slot} is lingering without an owned handle");
             }
+            self.save(slot, None)?;
             self.cleanup.remove(&slot);
-            self.save(slot, None)
+            self.ambiguous.remove(&slot);
+            Ok(())
         }
     }
 }
@@ -457,6 +500,7 @@ mod tests {
     use super::Session;
     use super::engine::{Engine, Records, Store, Transport};
     use crate::protocol::Lease;
+    use crate::request::RequestPending;
     use crate::{DisplayMode, DriverState, SlotState};
 
     const MODE: DisplayMode = DisplayMode {
@@ -480,6 +524,8 @@ mod tests {
         fail_unplug: Cell<bool>,
         fail_linger: Cell<bool>,
         fail_plug_reply: Cell<bool>,
+        ambiguous_claim: Cell<Option<bool>>,
+        pending: Cell<bool>,
         slot_raced: Cell<bool>,
         locked_desktop: Cell<bool>,
     }
@@ -528,6 +574,9 @@ mod tests {
         }
 
         fn state(&self) -> Result<DriverState> {
+            if self.0.pending.get() {
+                return Err(RequestPending.into());
+            }
             let state = self.0.state.borrow().clone();
             state.check()?;
             Ok(state)
@@ -549,6 +598,14 @@ mod tests {
         fn claim(&self, slot: u32, lease: Lease) -> Result<Lease> {
             self.0.called("claim");
             ensure!(lease.0 == OLD.0, "wrong lease");
+            if let Some(completed) = self.0.ambiguous_claim.take() {
+                if completed {
+                    self.0.state.borrow_mut().slots[(slot - 1) as usize] =
+                        SlotState::occupied(MODE, SESSION, true, false);
+                }
+                self.0.pending.set(true);
+                return Err(RequestPending.into());
+            }
             self.0.state.borrow_mut().slots[(slot - 1) as usize] =
                 SlotState::occupied(MODE, SESSION, true, false);
             Ok(NEW)
@@ -703,6 +760,35 @@ mod tests {
         assert!(leases.ensure(1, MODE).is_err());
         assert!(fixture.state.borrow().slot(1).unwrap().is_lingering());
         assert_eq!(*fixture.calls.borrow(), ["claim"]);
+    }
+
+    #[test]
+    fn timed_out_claim_retains_token_and_reconciles_without_replay() {
+        for completed in [false, true] {
+            let fixture = Fixture::new();
+            fixture.linger(1, SESSION, OLD);
+            fixture.ambiguous_claim.set(Some(completed));
+            let mut leases = fixture.engine(true);
+            assert!(leases.ensure(1, MODE).unwrap_err().is::<RequestPending>());
+            assert!(leases.ensure(1, MODE).unwrap_err().is::<RequestPending>());
+            assert_eq!(*fixture.calls.borrow(), ["claim"]);
+            assert_eq!(fixture.saved.borrow()[&1].lease.0, OLD.0);
+
+            fixture.pending.set(false);
+            assert_eq!(leases.owned_mode(1).unwrap(), None);
+            if !completed {
+                assert!(leases.ensure(1, MODE).is_err());
+                assert_eq!(*fixture.calls.borrow(), ["claim"]);
+                assert_eq!(fixture.saved.borrow()[&1].lease.0, OLD.0);
+                fixture.state.borrow_mut().slots[0] = SlotState::default();
+            }
+            assert!(leases.ensure(1, MODE).is_err());
+            assert!(fixture.state.borrow().slot(1).unwrap().is_free());
+            assert!(fixture.saved.borrow().is_empty());
+            assert!(!fixture.calls.borrow().contains(&"plug"));
+            leases.ensure(1, MODE).unwrap();
+            assert_eq!(leases.owned_mode(1).unwrap(), Some(MODE));
+        }
     }
 
     #[test]

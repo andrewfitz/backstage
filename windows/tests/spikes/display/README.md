@@ -50,3 +50,27 @@ console. It holds a console-level experiment lock and expects all eight slots
 to be free at startup. It emits JSON lines and returns a failing exit code
 when any required lifecycle, placement or cleanup check fails. The initial
 owner hands its lease to the orchestrator over a private pipe.
+
+The setup and production-client probes use the same guest pins. On the elevated
+side, first stage the verified test package and prepare an administrator-owned
+run directory. `node-create` creates the fixed product node, checks its bound
+OEM INF and start state, then repeats installation to verify idempotent repair.
+`node-remove` checks the run's ownership record before removing the node.
+An unconfirmed registration retains a pending record for inspection.
+
+```powershell
+& $probe node-create $guestName $machineGuid $guestMac $protectedRunDirectory $publishedInf
+& $probe node-remove $guestName $machineGuid $guestMac $protectedRunDirectory $publishedInf
+```
+
+Between creation and removal, run the following in the ordinary signed-in
+console session. `discover` resolves the active Backstage PnP interface and
+reports the arguments used by the independent E2 collector. `production-e2`
+checks the production client's private per-home leases, compares live CCD/GDI
+dimensions and effective monitor scale with the request, and verifies physical
+layout restoration. Give it a private, writable directory for its test homes.
+
+```powershell
+& $probe discover $guestName $machineGuid $guestMac
+& $probe production-e2 $guestName $machineGuid $guestMac $devicePath $instanceId $interfaceGuid 1 1920 1080 100 $privateHome
+```

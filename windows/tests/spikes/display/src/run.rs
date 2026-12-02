@@ -469,8 +469,39 @@ pub fn execute() -> Result<()> {
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)? };
     match args.as_slice() {
         [mode] if mode == "owner-worker" => owner_worker(),
+        [mode, name, guid, mac, directory, package]
+            if matches!(mode.as_str(), "node-create" | "node-remove") =>
+        {
+            let guest = GuestPin {
+                name: name.clone(),
+                machine_guid: guid.clone(),
+                mac: mac.clone(),
+            };
+            crate::root_node::exercise(mode, &guest, directory.as_ref(), package)
+        }
+        [mode, name, guid, mac] if mode == "discover" => {
+            let guest = GuestPin {
+                name: name.clone(),
+                machine_guid: guid.clone(),
+                mac: mac.clone(),
+            };
+            guest.verify()?;
+            Session::read()?.require_console()?;
+            let device = backstage_display::DriverDevice::probe(None)?;
+            emit(
+                "interface",
+                json!({
+                    "devicePath": device.identity().interface_path(),
+                    "instanceId": device.identity().instance_id(),
+                    "interfaceGuid": "{75af3b33-656e-4d8b-b70a-2b58b93ebb38}"
+                }),
+            )
+        }
         [mode, device @ ..] if mode == "inspect" && device.len() == 3 => inspect(&pin(device)),
-        [mode, rest @ ..] if mode == "e2" && rest.len() == 10 => {
+        [mode, rest @ ..]
+            if (mode == "e2" && rest.len() == 10)
+                || (mode == "production-e2" && rest.len() == 11) =>
+        {
             let device = pin(&rest[3..6]);
             let guest = GuestPin {
                 name: rest[0].clone(),
@@ -488,6 +519,9 @@ pub fn execute() -> Result<()> {
             let session = Session::read()?;
             session.require_console()?;
             let _lock = ExperimentLock::acquire()?;
+            if mode == "production-e2" {
+                return crate::production::execute(&guest, &device, rest[10].as_ref(), plug);
+            }
             let inspector = Device::open(&device, false)?;
             require_console_driver(&inspector)?;
             ensure!(

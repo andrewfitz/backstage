@@ -1,6 +1,7 @@
 #include "../Edid.h"
 
 #include <cassert>
+#include <cmath>
 #include <numeric>
 
 using namespace backstage;
@@ -35,8 +36,13 @@ void CheckEdid(uint32_t slot, Mode mode, uint32_t scale)
 
     const uint32_t widthMm = timing[12] | ((timing[14] & 0xf0u) << 4);
     const uint32_t heightMm = timing[13] | ((timing[14] & 0x0fu) << 8);
-    assert(widthMm == (mode.width * 2540 + 480 * scale) / (960 * scale));
-    assert(heightMm == (mode.height * 2540 + 480 * scale) / (960 * scale));
+    const double physicalPpi = 96.0 * (scale / 100.0);
+    assert(std::abs(widthMm - (mode.width / physicalPpi) * 25.4) <= 0.500001);
+    assert(std::abs(heightMm - (mode.height / physicalPpi) * 25.4) <= 0.500001);
+    if (mode.width == 1920 && mode.height == 1080) {
+        assert(widthMm == (scale == 100 ? 508u : 254u));
+        assert(heightMm == (scale == 100 ? 286u : 143u));
+    }
     assert(edid[21] == (widthMm + 5) / 10);
     assert(edid[22] == (heightMm + 5) / 10);
 }

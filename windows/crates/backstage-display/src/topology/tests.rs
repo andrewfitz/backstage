@@ -189,3 +189,62 @@ fn sibling_home_is_an_immutable_obstacle_and_does_not_block_recovery() {
     shifted.paths[1].bounds.y += 1;
     assert!(guard.applicable("driver", &shifted).unwrap().is_empty());
 }
+
+#[test]
+fn saved_physical_and_sibling_changes_prevent_persistent_apply() {
+    let physical = path("user", 9, 9, rect(1920, 0));
+    let sibling = path("driver", 2, 2, rect(2020, 0));
+    let leased = path("driver", 1, 1, rect(2120, 0));
+    let leased_targets = BTreeSet::from([leased.target]);
+    let active = Snapshot {
+        paths: vec![physical, sibling, leased],
+    };
+    let mut desired = active.clone();
+    desired.paths[2].bounds.y = 79;
+
+    let mut saved = active.clone();
+    saved.paths[2].bounds.x = 2200;
+    let persist = active.same_protected_paths(&saved, &leased_targets);
+    assert!(persist);
+    assert_eq!(expected_saved(&saved, &desired, persist), &desired);
+
+    saved.paths[0].bounds.x = 1600;
+    let persist = active.same_protected_paths(&saved, &leased_targets);
+    assert!(!persist);
+    assert_eq!(expected_saved(&saved, &desired, persist), &saved);
+    assert_eq!(
+        expected_saved(&saved, &desired, persist).paths[0].bounds.x,
+        1600
+    );
+
+    saved.paths[0].bounds.x = 1920;
+    saved.paths[1].mode = serde_json::json!({"refresh": [120, 1]});
+    let persist = active.same_protected_paths(&saved, &leased_targets);
+    assert!(!persist);
+    assert_eq!(expected_saved(&saved, &desired, persist), &saved);
+
+    saved.paths[1].mode = active.paths[1].mode.clone();
+    saved.paths[1].bounds.x = 1670;
+    assert!(!active.same_protected_paths(&saved, &leased_targets));
+}
+
+#[test]
+fn controlled_unplug_validates_identity_and_modes_of_every_remaining_path() {
+    let physical = path("user", 9, 9, rect(0, 0));
+    let sibling = path("driver", 2, 2, rect(100, 0));
+    let leased = path("driver", 1, 1, rect(-100, 0));
+    let mut current = VerifiedLayout {
+        snapshot: Snapshot {
+            paths: vec![physical, sibling],
+        },
+        slots: BTreeMap::new(),
+    };
+    let mut previous = current.clone();
+    previous.slots.insert(1, (leased.target, leased.bounds));
+    previous.snapshot.paths.insert(1, leased);
+    assert!(current.agrees_after_unplug(&previous, 1));
+    assert!(!current.agrees_after_unplug(&previous, 3));
+    assert!(!previous.agrees_after_unplug(&previous, 1));
+    current.snapshot.paths[1].mode = serde_json::json!({"refresh": [120, 1]});
+    assert!(!current.agrees_after_unplug(&previous, 1));
+}
