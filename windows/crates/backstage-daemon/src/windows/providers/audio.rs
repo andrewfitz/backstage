@@ -148,14 +148,14 @@ impl Request {
                         .restore(Some(process), authorized)
                         .map_err(audio_error);
                     let error = match result {
-                        Err(error) => Some(error),
+                        Err(error) if authorized(process) => Some(error),
                         Ok(report) if report.pending > 0 && authorized(process) => {
                             Some(BackendError::new(format!(
                                 "could not restore all WASAPI sessions for process {}",
                                 process.pid
                             )))
                         }
-                        Ok(_) => None,
+                        Ok(_) | Err(_) => None,
                     };
                     if first_error.is_none() {
                         first_error = error;

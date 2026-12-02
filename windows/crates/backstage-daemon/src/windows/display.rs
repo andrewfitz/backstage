@@ -521,10 +521,9 @@ impl DisplayBackend {
         };
         cancellation.check()?;
         let result = self.host.execute(request, &scene, cancellation)?;
-        if matches!(
-            request.command.as_str(),
-            "screenshot" | "tree" | "find" | "wait"
-        ) {
+        // Senses checks capture authority immediately before committing the
+        // file. The following check covers read results still in memory.
+        if matches!(request.command.as_str(), "tree" | "find" | "wait") {
             operation.check_snapshot()?;
         }
         Ok(result)
@@ -816,11 +815,11 @@ impl DisplayApp {
                 .map_err(launch_error)?;
             }
             NativeApp::User(window) => {
-                if let Some(audio) = self.audio.as_mut() {
-                    if let Err(failure) = audio.release() {
-                        audio.restore().map_err(launch_error)?;
-                        return Err(launch_error(failure));
-                    }
+                if let Some(audio) = self.audio.as_mut()
+                    && let Err(failure) = audio.release()
+                {
+                    audio.restore().map_err(launch_error)?;
+                    return Err(launch_error(failure));
                 }
                 if let Err(failure) = window.show() {
                     if let Some(audio) = self.audio.as_mut() {
