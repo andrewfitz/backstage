@@ -20,6 +20,9 @@ use windows::Win32::System::Threading::*;
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, PWSTR, w};
 
@@ -346,6 +349,8 @@ pub fn window_rect(window: HWND) -> Result<RECT> {
 
 pub const FOREIGN_RGB: u32 = 0x24c78f;
 
+const CONTROL_TITLE: &str = "Senses foreground control";
+
 pub struct TestWindow(pub HWND);
 
 impl TestWindow {
@@ -415,16 +420,83 @@ impl TestWindow {
                 )?;
                 let _ = ShowWindow(window.0, SW_SHOW);
             }
-            emit(
-                json!({"event":"foreground-control", "instruction":"activate only the Senses foreground control if needed"}),
-            )?;
-            wait(Duration::from_secs(15), || {
-                Ok((unsafe { GetForegroundWindow() } == window.0).then_some(()))
-            })?
-            .context("test window did not acquire foreground before fixture launch")?;
         }
         pump();
         Ok(window)
+    }
+
+    fn control_target(&self) -> Result<(RECT, POINT, u32)> {
+        let pid = unsafe { GetCurrentProcessId() };
+        ensure!(
+            window_pid(self.0) == pid
+                && window_title(self.0) == CONTROL_TITLE
+                && unsafe { IsWindowVisible(self.0) }.as_bool(),
+            "owned foreground control is unavailable"
+        );
+        let rect = window_rect(self.0)?;
+        let mut client = RECT::default();
+        unsafe { GetClientRect(self.0, &mut client)? };
+        let mut point = POINT {
+            x: client.left.midpoint(client.right),
+            y: client.top.midpoint(client.bottom),
+        };
+        ensure!(
+            client.right > client.left
+                && client.bottom > client.top
+                && unsafe { ClientToScreen(self.0, &mut point) }.as_bool(),
+            "foreground control has no physical client click point"
+        );
+        ensure!(
+            rect.left <= point.x
+                && point.x < rect.right
+                && rect.top <= point.y
+                && point.y < rect.bottom
+                && !unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONULL) }.is_invalid()
+                && unsafe { WindowFromPoint(point) } == self.0,
+            "foreground control click point is not visible on the owned window"
+        );
+        Ok((rect, point, pid))
+    }
+
+    pub fn acquire_control(&self, limit: Duration) -> Result<()> {
+        let (rect, point, pid) = self.control_target()?;
+        emit(json!({
+            "event": "foreground-control", "controlHwnd": self.0.0.addr(), "controlPid": pid,
+            "controlTitle": CONTROL_TITLE, "controlRect": [rect.left, rect.top, rect.right, rect.bottom],
+            "activationPoint": [point.x, point.y], "activationWaitMs": limit.as_millis(),
+            "foregroundHwnd": unsafe { GetForegroundWindow() }.0.addr()
+        }))?;
+        let mut quiet = None;
+        wait(limit, || {
+            if unsafe { GetForegroundWindow() } != self.0
+                || [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
+                    .iter()
+                    .any(|button| unsafe { GetAsyncKeyState(i32::from(button.0)) } < 0)
+            {
+                quiet = None;
+                return Ok(None);
+            }
+            let mut cursor = POINT::default();
+            unsafe { GetCursorPos(&mut cursor)? };
+            let (position, since) = quiet.get_or_insert_with(|| (cursor, Instant::now()));
+            if cursor != *position {
+                *position = cursor;
+                *since = Instant::now();
+            }
+            Ok((since.elapsed() >= Duration::from_millis(175)).then_some(()))
+        })?
+        .context("test window did not acquire quiet foreground before fixture launch")?;
+        let (current_rect, current_point, _) = self.control_target()?;
+        ensure!(
+            rect == current_rect
+                && point == current_point
+                && unsafe { GetForegroundWindow() } == self.0,
+            "foreground control changed during acquisition"
+        );
+        emit(json!({
+            "event": "foreground-control-acquired", "controlHwnd": self.0.0.addr(), "controlPid": pid,
+            "controlRect": [rect.left, rect.top, rect.right, rect.bottom], "activationPoint": [point.x, point.y]
+        }))
     }
 }
 

@@ -11,6 +11,7 @@ use crate::{capture, desktop, input};
 const USAGE: &str = "\
 senses-probe capture <wgc|printwindow> <uncovered|covered|locked|uac> <fixture> <absolute.exe> [fixture args...]
 senses-probe input <operation> <plain|pretend> <cold|warm> <fixture> <absolute.exe> [fixture args...]
+senses-probe input-guided <uia-invoke|posted-click> plain cold win32 <absolute.exe>
 senses-probe list";
 
 pub fn run(arguments: Vec<OsString>) -> Result<u8> {
@@ -62,7 +63,8 @@ pub fn run(arguments: Vec<OsString>) -> Result<u8> {
                 desktop::Fixture::launch(arg(3)?, Path::new(arg(4)?), &arguments[5..], true)?;
             capture::run(source, scenario, &fixture, gate.as_deref())
         }
-        "input" => {
+        "input" | "input-guided" => {
+            let guided = command == "input-guided";
             let done = evidence_gate("BACKSTAGE_SENSES_DONE")?;
             ensure!(
                 done.is_none() || (gate.is_some() && done != gate),
@@ -71,9 +73,27 @@ pub fn run(arguments: Vec<OsString>) -> Result<u8> {
             let operation = arg(1)?;
             let activation = arg(2)?;
             let history = arg(3)?;
+            let profile = arg(4)?;
+            let executable = Path::new(arg(5)?);
             ensure!(input::OPERATIONS.contains(&operation), "{USAGE}");
             ensure!(matches!(activation, "plain" | "pretend"), "{USAGE}");
             ensure!(matches!(history, "cold" | "warm"), "{USAGE}");
+            if guided {
+                ensure!(
+                    matches!(operation, "uia-invoke" | "posted-click")
+                        && activation == "plain"
+                        && history == "cold"
+                        && profile == "win32"
+                        && arguments.len() == 6
+                        && gate.is_some()
+                        && done.is_some(),
+                    "guided input requires one plain cold Win32 click or invoke and both evidence gates"
+                );
+                ensure!(
+                    executable.is_absolute() && executable.is_file(),
+                    "supply the absolute fixture executable path"
+                );
+            }
             let control = desktop::TestWindow::create(
                 RECT {
                     left: 10,
@@ -83,6 +103,7 @@ pub fn run(arguments: Vec<OsString>) -> Result<u8> {
                 },
                 false,
             )?;
+            control.acquire_control(Duration::from_secs(if guided { 90 } else { 15 }))?;
             let cold_watch = if history == "cold" {
                 Some(desktop::ForegroundWatch::start(control.0)?)
             } else {
@@ -92,12 +113,7 @@ pub fn run(arguments: Vec<OsString>) -> Result<u8> {
                 watch.unchanged()?;
             }
             let fixture = input::trace("fixture-launch", control.0, || {
-                desktop::Fixture::launch(
-                    arg(4)?,
-                    Path::new(arg(5)?),
-                    &arguments[6..],
-                    history == "warm",
-                )
+                desktop::Fixture::launch(profile, executable, &arguments[6..], history == "warm")
             })?;
             let window = input::trace("fixture-window-discovery", control.0, || {
                 // Check the prelaunch foreground watch while waiting, including if no window appears.
