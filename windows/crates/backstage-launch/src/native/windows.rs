@@ -155,6 +155,116 @@ fn window_owner(hwnd: HWND, job: Option<&Handle>) -> Option<WindowOwner> {
     })
 }
 
+/// A revalidation handle that can be cloned without keeping the app or its job alive.
+#[derive(Clone)]
+pub struct AppOwnership {
+    scope: OwnershipScope,
+    lifetime: Weak<()>,
+}
+
+#[derive(Clone)]
+enum OwnershipScope {
+    Job(Weak<Handle>),
+    Adopted { hwnd: usize, owner: WindowOwner },
+}
+
+impl AppOwnership {
+    pub(super) fn job(job: Weak<Handle>, lifetime: Weak<()>) -> Self {
+        Self {
+            scope: OwnershipScope::Job(job),
+            lifetime,
+        }
+    }
+
+    /// Enumerate current candidates. Revalidate an identity at the point of use.
+    pub fn members(&self) -> Result<Vec<ProcessIdentity>, LaunchError> {
+        if self.lifetime.strong_count() == 0 {
+            return Ok(Vec::new());
+        }
+        match &self.scope {
+            OwnershipScope::Job(job) => {
+                let Some(job) = job.upgrade() else {
+                    return Ok(Vec::new());
+                };
+                let mut members = Vec::new();
+                for pid in job_pids(&job)? {
+                    if let Some(process) = job_process_identity(&job, pid)? {
+                        members.push(process);
+                    }
+                }
+                Ok(members)
+            }
+            OwnershipScope::Adopted { hwnd, owner } => Ok(self
+                .owns_window(*hwnd, owner.process)?
+                .then_some(owner.process)
+                .into_iter()
+                .collect()),
+        }
+    }
+
+    /// Enumerate current candidates. Revalidate an identity at the point of use.
+    pub fn windows(&self) -> Result<Vec<Window>, LaunchError> {
+        if self.lifetime.strong_count() == 0 {
+            return Ok(Vec::new());
+        }
+        match &self.scope {
+            OwnershipScope::Job(job) => match job.upgrade() {
+                Some(job) => job_windows(&job),
+                None => Ok(Vec::new()),
+            },
+            OwnershipScope::Adopted { hwnd, owner } => {
+                if !self.owns_window(*hwnd, owner.process)? {
+                    return Ok(Vec::new());
+                }
+                let window = WindowInfo::read(*hwnd as HWND, *owner)?.window;
+                Ok(self
+                    .owns_window(*hwnd, owner.process)?
+                    .then_some(window)
+                    .into_iter()
+                    .collect())
+            }
+        }
+    }
+
+    pub fn owns_process(&self, process: ProcessIdentity) -> Result<bool, LaunchError> {
+        if self.lifetime.strong_count() == 0 {
+            return Ok(false);
+        }
+        let owned = match &self.scope {
+            OwnershipScope::Job(job) => match job.upgrade() {
+                Some(job) => job_process_identity(&job, process.pid)? == Some(process),
+                None => false,
+            },
+            OwnershipScope::Adopted { hwnd, .. } => return self.owns_window(*hwnd, process),
+        };
+        Ok(owned && self.lifetime.strong_count() != 0)
+    }
+
+    pub fn owns_window(&self, hwnd: usize, process: ProcessIdentity) -> Result<bool, LaunchError> {
+        if self.lifetime.strong_count() == 0 {
+            return Ok(false);
+        }
+        let owned = match &self.scope {
+            OwnershipScope::Job(job) => {
+                let Some(job) = job.upgrade() else {
+                    return Ok(false);
+                };
+                window_owner(hwnd as HWND, Some(&job)).is_some_and(|owner| owner.process == process)
+            }
+            OwnershipScope::Adopted {
+                hwnd: adopted,
+                owner,
+            } => {
+                hwnd == *adopted
+                    && owner.process == process
+                    && unsafe { GetAncestor(hwnd as HWND, GA_ROOT) } == hwnd as HWND
+                    && window_owner(hwnd as HWND, None) == Some(*owner)
+            }
+        };
+        Ok(owned && self.lifetime.strong_count() != 0)
+    }
+}
+
 struct WindowInfo {
     window: Window,
     owner: WindowOwner,
@@ -228,6 +338,38 @@ fn window_handles() -> Result<Vec<usize>, LaunchError> {
     Ok(handles)
 }
 
+/// Filter stale identities and order top-level windows from front to back across apps.
+pub fn order_windows(windows: &mut Vec<Window>) -> Result<(), LaunchError> {
+    if windows.is_empty() {
+        return Ok(());
+    }
+    let mut candidates: HashSet<_> = windows.iter().map(|window| window.hwnd).collect();
+    let mut visited = HashSet::new();
+    let mut ranks = HashMap::new();
+    let mut hwnd = unsafe { GetTopWindow(null_mut()) };
+    while !hwnd.is_null() && !candidates.is_empty() {
+        let handle = hwnd as usize;
+        if !visited.insert(handle) {
+            return Err(LaunchError::Refused(
+                "the desktop window order changed during enumeration",
+            ));
+        }
+        if candidates.remove(&handle) {
+            ranks.insert(handle, ranks.len());
+        }
+        hwnd = unsafe { GetWindow(hwnd, GW_HWNDNEXT) };
+    }
+
+    windows.retain(|window| {
+        ranks.contains_key(&window.hwnd)
+            && window_owner(window.hwnd as HWND, None).is_some_and(|owner| {
+                owner.process.pid == window.pid && owner.process.created_at == window.birth
+            })
+    });
+    windows.sort_by_key(|window| ranks[&window.hwnd]);
+    Ok(())
+}
+
 fn enumerate(job: &Handle) -> Result<Vec<WindowInfo>, LaunchError> {
     let mut windows = Vec::new();
     for handle in window_handles()? {
@@ -236,7 +378,7 @@ fn enumerate(job: &Handle) -> Result<Vec<WindowInfo>, LaunchError> {
             && eligible(hwnd)
         {
             match WindowInfo::read(hwnd, owner) {
-                Ok(window) => windows.push(window),
+                Ok(window) if window_owner(hwnd, Some(job)) == Some(owner) => windows.push(window),
                 Err(error) if window_owner(hwnd, Some(job)) == Some(owner) => return Err(error),
                 _ => {}
             }
@@ -514,6 +656,7 @@ pub fn foreground_window() -> Option<usize> {
 
 pub struct AdoptedWindow {
     original: WindowInfo,
+    ownership_lifetime: Arc<()>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -610,7 +753,10 @@ impl AdoptedWindow {
                 "send requires a visible, restored top-level window",
             ));
         }
-        Ok(Self { original })
+        Ok(Self {
+            original,
+            ownership_lifetime: Arc::new(()),
+        })
     }
 
     pub fn journal_record(&self) -> WindowRestore {
@@ -668,6 +814,16 @@ impl AdoptedWindow {
 
     pub fn identity(&self) -> ProcessIdentity {
         self.original.owner.process
+    }
+
+    pub fn ownership(&self) -> AppOwnership {
+        AppOwnership {
+            scope: OwnershipScope::Adopted {
+                hwnd: self.original.window.hwnd,
+                owner: self.original.owner,
+            },
+            lifetime: Arc::downgrade(&self.ownership_lifetime),
+        }
     }
 
     pub fn is_live(&self) -> Result<bool, LaunchError> {
