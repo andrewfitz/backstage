@@ -42,8 +42,12 @@ function Add-Evidence([string]$Name, [scriptblock]$Test) {
     }
 }
 
-function Find-Control($Root, [string]$Name) {
+function Find-Control($Root, [string]$Name, $ControlType) {
     $condition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, $Name)
+    if ($ControlType) {
+        $kind = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty, $ControlType)
+        $condition = [Windows.Automation.AndCondition]::new($condition, $kind)
+    }
     $Root.FindFirst([Windows.Automation.TreeScope]::Descendants, $condition)
 }
 
@@ -63,6 +67,47 @@ function Find-Window([string]$Title, [int]$ProcessId) {
 function Get-ControlPattern($Root, [string]$Name, $Pattern) {
     $element = Wait-Evidence { Find-Control $Root $Name } "control '$Name'"
     $element.GetCurrentPattern($Pattern)
+}
+
+function Wait-FixtureMenuAction($Root, [long]$Deadline) {
+    $menuItem = [Windows.Automation.ControlType]::MenuItem
+    $expandPattern = [Windows.Automation.ExpandCollapsePattern]::Pattern
+    $invokePattern = [Windows.Automation.InvokePattern]::Pattern
+    $lastState = 'unobserved'
+    $lastError = $null
+    $expandSucceeded = $false
+    while ([Diagnostics.Stopwatch]::GetTimestamp() -lt $Deadline) {
+        try {
+            $menu = Find-Control $Root 'Fixture menu' $menuItem
+            $expand = $null
+            if ($menu -and $menu.TryGetCurrentPattern($expandPattern, [ref]$expand)) {
+                $lastState = $expand.Current.ExpandCollapseState
+                if ([Diagnostics.Stopwatch]::GetTimestamp() -ge $Deadline) { break }
+                if ($lastState -eq 'Expanded') {
+                    $item = Find-Control $Root 'Run fixture action' $menuItem
+                    $invoke = $null
+                    if ($item -and $item.Current.IsEnabled -and $item.TryGetCurrentPattern($invokePattern, [ref]$invoke) -and
+                        [Diagnostics.Stopwatch]::GetTimestamp() -lt $Deadline) {
+                        return $invoke
+                    }
+                } elseif (-not $expandSucceeded -and $lastState -in 'Collapsed', 'PartiallyExpanded') {
+                    # A retry requires a fresh menu element that still reports it can expand.
+                    try {
+                        $expand.Expand()
+                        $expandSucceeded = $true
+                    } catch [InvalidOperationException] {
+                        $lastError = $_.Exception.Message
+                    }
+                }
+            }
+        } catch [Windows.Automation.ElementNotAvailableException] {
+            $lastError = $_.Exception.Message
+        }
+        Start-Sleep -Milliseconds 50
+    }
+    $message = "Timed out waiting for the expanded fixture menu and its action. Last menu state: $lastState."
+    if ($lastError) { $message += " Last UI Automation error: $lastError" }
+    throw $message
 }
 
 function Invoke-FixtureWalk {
@@ -149,9 +194,9 @@ function Invoke-FixtureWalk {
             'On'
         }
         Add-Evidence 'invoke-menu' {
-            $expand = [Windows.Automation.ExpandCollapsePattern]::Pattern
-            (Get-ControlPattern $mainWindow 'Fixture menu' $expand).Expand()
-            (Get-ControlPattern $mainWindow 'Run fixture action' $invoke).Invoke()
+            $menuDeadline = [Math]::Min([Diagnostics.Stopwatch]::GetTimestamp() + 5 * $frequency, $DeadlineTimestamp)
+            $action = Wait-FixtureMenuAction $mainWindow $menuDeadline
+            $action.Invoke()
             $null = Wait-Evidence { Find-Control $mainWindow 'Menu invoked' } 'the menu action'
             'Menu invoked'
         }
