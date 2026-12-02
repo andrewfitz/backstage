@@ -1,16 +1,14 @@
 //! Verify externally provisioned E11 guest pins before launching a tone fixture.
 use crate::Result;
-use std::ptr::{addr_of, null_mut};
-use windows::Win32::{
-    NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_ROW2},
-    System::{
-        Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY, RegGetValueW},
-        SystemInformation::{
-            IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_UNKNOWN,
-        },
-        Threading::{GetCurrentProcess, IsWow64Process2},
-        WindowsProgramming::GetComputerNameW,
+use std::sync::mpsc;
+use std::time::Duration;
+use windows::Win32::System::{
+    Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY, RegGetValueW},
+    SystemInformation::{
+        IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_UNKNOWN,
     },
+    Threading::{GetCurrentProcess, IsWow64Process2},
+    WindowsProgramming::GetComputerNameW,
 };
 use windows::core::{GUID, PWSTR, w};
 
@@ -31,14 +29,7 @@ fn guid(value: &str) -> Result<GUID> {
 
 pub fn verify(name: &str, expected_guid: &str, mac: &str) -> Result<()> {
     let expected_guid = guid(expected_guid)?;
-    let mac = mac.replace([':', '-'], "");
-    if mac.len() != 12 || !mac.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err("expected a guest NIC MAC address".into());
-    }
-    let mut expected = [0; 6];
-    for (index, byte) in expected.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&mac[2 * index..2 * index + 2], 16)?;
-    }
+    let expected = crate::mac_address::parse_mac(mac).ok_or("expected a guest NIC MAC address")?;
     if expected == [0; 6] || expected[0] & 1 != 0 {
         return Err("expected a nonzero unicast NIC MAC address".into());
     }
@@ -71,26 +62,6 @@ pub fn verify(name: &str, expected_guid: &str, mac: &str) -> Result<()> {
         return Err("E11 guest MachineGuid mismatch".into());
     }
 
-    let mut table = null_mut();
-    unsafe { GetIfTable2(&mut table).ok()? };
-    if table.is_null() {
-        return Err("guest interface inventory is missing".into());
-    }
-    let matches = unsafe {
-        let interfaces = std::slice::from_raw_parts(
-            addr_of!((*table).Table).cast::<MIB_IF_ROW2>(),
-            (*table).NumEntries as usize,
-        );
-        let matches = interfaces
-            .iter()
-            .filter(|row| row.PhysicalAddressLength == 6 && row.PhysicalAddress[..6] == expected)
-            .count();
-        FreeMibTable(table.cast());
-        matches
-    };
-    if matches != 1 {
-        return Err("E11 guest NIC pin is missing or ambiguous".into());
-    }
     let mut process = IMAGE_FILE_MACHINE_UNKNOWN;
     let mut native = IMAGE_FILE_MACHINE_UNKNOWN;
     unsafe { IsWow64Process2(GetCurrentProcess(), &mut process, Some(&mut native))? };
@@ -98,6 +69,24 @@ pub fn verify(name: &str, expected_guid: &str, mac: &str) -> Result<()> {
         || !matches!(native, IMAGE_FILE_MACHINE_ARM64 | IMAGE_FILE_MACHINE_AMD64)
     {
         return Err("use the native E11 probe for this guest architecture".into());
+    }
+    // Match the protected runner's local physical adapter inventory. IP
+    // Helper can list the same adapter's current MAC on multiple interfaces.
+    let (send, receive) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("e11-nic-proof".into())
+        .spawn(move || {
+            let _ = send.send(crate::guest_adapter::wmi_counts(&expected));
+        })?;
+    let counts = receive
+        .recv_timeout(Duration::from_secs(7))
+        .map_err(|error| format!("E11 local adapter verification did not complete: {error}"))??;
+    if counts.matches != 1 {
+        return Err(format!(
+            "E11 requires exactly one local WMI adapter matching the guest MAC (found {})",
+            counts.matches
+        )
+        .into());
     }
     Ok(())
 }
