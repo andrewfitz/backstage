@@ -96,6 +96,22 @@ class SuspendedEvidenceTests(unittest.TestCase):
             with self.subTest(scenario=scenario):
                 self.assertTrue(verify_bundle(evidence(scenario))["ok"])
 
+    def test_backstage_devnode_cannot_be_the_adapter_loss_trigger(self):
+        bundle = evidence("adapter-loss")
+        bundle["console_adapter_instance"] = TEST_INSTANCE
+        for record in bundle["independent"]:
+            record["adapter"]["instance"] = TEST_INSTANCE
+        with self.assertRaisesRegex(EvidenceError, "separately pinned original adapter"):
+            verify_bundle(bundle)
+
+    def test_original_adapter_loss_still_requires_backstage_control_interface(self):
+        bundle = evidence("adapter-loss")
+        driver = bundle["samples"][1]["observe"]["data"]["driver"]
+        driver.clear()
+        driver.update(ok=False, error="Backstage control interface unavailable")
+        with self.assertRaisesRegex(EvidenceError, "No pinned driver GET_STATE evidence"):
+            verify_bundle(bundle)
+
     def test_rejects_early_resume_and_sample_gaps(self):
         bundle = evidence("adapter-loss")
         for field in ("observe", "ownership"):
