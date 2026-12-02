@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Reflection;
+using System.Runtime.InteropServices;
 
 public static class ChildSessionSafetyTests
 {
@@ -15,9 +17,21 @@ public static class ChildSessionSafetyTests
     {
         GuestIdentity();
         UnprotectedMutationRequiresUnelevatedConnect();
+        MissingTaskLookupUsesHResult();
         CleanupFailurePreservesOwnership();
         VerifiedCleanupRestoresSetting();
         Console.WriteLine("Child-session safety checks passed");
+    }
+
+    private static void MissingTaskLookupUsesHResult()
+    {
+        const int missing = unchecked((int)0x80070002);
+        Exception mapped = Marshal.GetExceptionForHR(missing);
+        Check(ChildSessionSafety.TaskSchedulerReportsMissingTask(mapped), "recognize the CLR's mapped missing-task error");
+        Check(ChildSessionSafety.TaskSchedulerReportsMissingTask(new COMException(null, missing)), "recognize the raw COM missing-task error");
+        Check(ChildSessionSafety.TaskSchedulerReportsMissingTask(new TargetInvocationException(mapped)), "recognize a reflected missing-task error");
+        Check(!ChildSessionSafety.TaskSchedulerReportsMissingTask(new UnauthorizedAccessException()), "an access denial never proves absence");
+        Check(!ChildSessionSafety.TaskSchedulerReportsMissingTask(new DirectoryNotFoundException()), "a missing task folder never proves absence");
     }
 
     private static void UnprotectedMutationRequiresUnelevatedConnect()
