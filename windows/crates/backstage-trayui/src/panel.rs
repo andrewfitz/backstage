@@ -4,7 +4,10 @@ use std::{
     ptr::{null, null_mut},
 };
 
-use backstage_backend::{RequestedMode, tray::TrayAction};
+use backstage_backend::{
+    RequestedMode,
+    tray::{TrayAction, TrayWindow},
+};
 use windows::{
     Win32::Foundation::HWND as AutomationWindow,
     Win32::UI::Accessibility::{
@@ -27,9 +30,11 @@ use windows_sys::Win32::{
     },
 };
 
-use crate::{AppMenu, MenuItem, MenuModel, SettingsMenu, native::wide, preview::Preview};
+use crate::{
+    AppMenu, MenuItem, MenuModel, PreviewKind, SettingsMenu, native::wide, preview::Preview,
+};
 
-pub(crate) const PANEL_STYLE: u32 = WS_POPUPWINDOW | WS_CAPTION | WS_CLIPCHILDREN;
+pub(crate) const PANEL_STYLE: u32 = WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
 pub(crate) const PANEL_EX_STYLE: u32 = WS_EX_TOOLWINDOW;
 pub(crate) const SEND: usize = 100;
 pub(crate) const SETTINGS: usize = 101;
@@ -194,7 +199,7 @@ impl Panel {
     }
 
     pub(crate) fn hide(&mut self) {
-        self.preview.clear();
+        self.preview = Preview::default();
         unsafe { ShowWindow(self.hwnd, SW_HIDE) };
     }
 
@@ -319,6 +324,18 @@ impl Panel {
         }
     }
 
+    pub(crate) fn preview_target(&self, model: Option<&MenuModel>) -> Option<(u32, u64)> {
+        let app = self.selected_app(model?)?;
+        (app.preview == PreviewKind::Live
+            && self.visible()
+            && self.preview_area.bottom > self.preview_area.top)
+            .then_some((app.pid, app.birth))
+    }
+
+    pub(crate) fn set_preview_windows(&mut self, target: (u32, u64), windows: Vec<TrayWindow>) {
+        self.preview.set_windows(target, windows);
+    }
+
     pub(crate) fn status(&self, status: &str) {
         set_text(self.status, status);
     }
@@ -417,10 +434,10 @@ impl Panel {
             place(self.status, inset, unit(108), body, unit(38));
             return;
         }
-        let list_height = (client.bottom / 4).clamp(unit(48), unit(106));
+        let list_height = ((client.bottom - unit(240)) / 2 + unit(24)).clamp(unit(44), unit(106));
         let action_width = (body - gap * 2).max(3) / 3;
         let action_top = unit(100) + list_height + gap;
-        let status_top = (client.bottom - unit(46)).max(action_top + row_height);
+        let status_top = (client.bottom - unit(36)).max(action_top + row_height);
         place(self.apps, inset, unit(100), body, list_height);
         for (index, control) in [self.show, self.quit, self.force_quit]
             .into_iter()
@@ -449,7 +466,7 @@ impl Panel {
             body,
             unit(26),
         );
-        place(self.status, inset, status_top, body, unit(38));
+        place(self.status, inset, status_top, body, unit(32));
         let preview_fits = self.preview_area.bottom > self.preview_area.top + unit(25);
         for control in [self.preview_label, self.placeholder] {
             unsafe { ShowWindow(control, if preview_fits { SW_SHOWNA } else { SW_HIDE }) };

@@ -2,7 +2,7 @@ use std::mem::size_of;
 
 use backstage_backend::tray::TrayWindow;
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, FILETIME, HWND, LPARAM, RECT, WAIT_TIMEOUT},
+    Foundation::{CloseHandle, FILETIME, HWND, RECT, WAIT_TIMEOUT},
     Graphics::{
         Dwm::{
             DWM_THUMBNAIL_PROPERTIES, DWM_TNP_RECTDESTINATION, DWM_TNP_VISIBLE, DWMWA_CLOAKED,
@@ -15,19 +15,18 @@ use windows_sys::Win32::{
         GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
         WaitForSingleObject,
     },
-    UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    },
+    UI::WindowsAndMessaging::{GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible},
 };
 
 use crate::{AppMenu, PreviewKind};
 
-const MAX_THUMBNAILS: usize = 12;
+pub(crate) const MAX_THUMBNAILS: usize = 12;
 
 #[derive(Default)]
 pub(crate) struct Preview {
     thumbnails: Vec<isize>,
     last_render: Option<Render>,
+    authorized: Option<((u32, u64), Vec<TrayWindow>)>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -41,10 +40,16 @@ struct Render {
 #[derive(PartialEq, Eq)]
 struct Source {
     hwnd: HWND,
+    pid: u32,
+    birth: u64,
     rect: [i32; 4],
 }
 
 impl Preview {
+    pub(crate) fn set_windows(&mut self, app: (u32, u64), windows: Vec<TrayWindow>) {
+        self.authorized = Some((app, windows));
+    }
+
     pub(crate) fn update(
         &mut self,
         destination: HWND,
@@ -62,19 +67,16 @@ impl Preview {
                 _ => "No preview available.",
             };
         }
-        let mut sources = Vec::new();
-        if process_birth(app.pid) == Some(app.birth) {
-            let mut query = Sources {
-                pid: app.pid,
-                sources: &mut sources,
-            };
-            unsafe {
-                EnumWindows(
-                    Some(collect_window),
-                    (&mut query as *mut Sources).cast::<()>() as LPARAM,
-                )
-            };
-        }
+        let app = (app.pid, app.birth);
+        let Some((_, windows)) = self
+            .authorized
+            .as_ref()
+            .filter(|(identity, _)| *identity == app)
+        else {
+            self.clear();
+            return "Loading preview…";
+        };
+        let sources: Vec<_> = windows.iter().filter_map(source).collect();
         let Some(front) = sources.first() else {
             self.clear();
             return "No preview available.";
@@ -90,7 +92,7 @@ impl Preview {
         }
         let screen = monitor_info.rcMonitor;
         let render = Render {
-            identity: (app.pid, app.birth),
+            identity: app,
             area: coordinates(area),
             monitor: coordinates(screen),
             sources,
@@ -100,14 +102,9 @@ impl Preview {
         }
         self.clear();
 
-        // Register back-to-front. Each surface originates from the selected
-        // process, and its destination stays inside the preview area.
+        // Register back-to-front using only windows the backend verified for
+        // this app, including windows from its managed child processes.
         for source in render.sources.iter().rev() {
-            if !identity(source.hwnd)
-                .is_some_and(|window| window.pid == app.pid && window.birth == app.birth)
-            {
-                continue;
-            }
             let Some(rect) = map_rect(source.rect, screen, area) else {
                 continue;
             };
@@ -121,7 +118,11 @@ impl Preview {
                 fVisible: 1,
                 ..Default::default()
             };
-            if unsafe { DwmUpdateThumbnailProperties(thumbnail, &props) } >= 0 {
+            // Registration does not present any pixels before this check.
+            if identity(source.hwnd)
+                .is_some_and(|window| window.pid == source.pid && window.birth == source.birth)
+                && unsafe { DwmUpdateThumbnailProperties(thumbnail, &props) } >= 0
+            {
                 self.thumbnails.push(thumbnail);
             } else {
                 unsafe { DwmUnregisterThumbnail(thumbnail) };
@@ -159,6 +160,12 @@ pub(crate) fn identity(hwnd: HWND) -> Option<TrayWindow> {
     })
 }
 
+pub(crate) fn window_matches(window: &TrayWindow) -> bool {
+    let hwnd = window.hwnd as HWND;
+    (unsafe { IsWindowVisible(hwnd) }) != 0
+        && identity(hwnd).is_some_and(|live| live.pid == window.pid && live.birth == window.birth)
+}
+
 pub(crate) fn window_pid(hwnd: HWND) -> Option<u32> {
     let mut pid = 0;
     let thread = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
@@ -188,18 +195,10 @@ fn process_birth(pid: u32) -> Option<u64> {
         .then_some((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
 }
 
-struct Sources<'a> {
-    pid: u32,
-    sources: &'a mut Vec<Source>,
-}
-
-unsafe extern "system" fn collect_window(hwnd: HWND, lparam: LPARAM) -> i32 {
-    let query = unsafe { &mut *(lparam as *mut Sources) };
-    if window_pid(hwnd) != Some(query.pid)
-        || unsafe { IsWindowVisible(hwnd) } == 0
-        || unsafe { IsIconic(hwnd) } != 0
-    {
-        return 1;
+fn source(window: &TrayWindow) -> Option<Source> {
+    let hwnd = window.hwnd as HWND;
+    if !window_matches(window) || unsafe { IsIconic(hwnd) } != 0 {
+        return None;
     }
     let mut cloaked = 0u32;
     if unsafe {
@@ -212,19 +211,18 @@ unsafe extern "system" fn collect_window(hwnd: HWND, lparam: LPARAM) -> i32 {
     } < 0
         || cloaked != 0
     {
-        return 1;
+        return None;
     }
     let mut rect = RECT::default();
-    if unsafe { GetWindowRect(hwnd, &mut rect) } != 0
+    (unsafe { GetWindowRect(hwnd, &mut rect) } != 0
         && rect.right > rect.left
-        && rect.bottom > rect.top
-    {
-        query.sources.push(Source {
+        && rect.bottom > rect.top)
+        .then_some(Source {
             hwnd,
+            pid: window.pid,
+            birth: window.birth,
             rect: coordinates(rect),
-        });
-    }
-    i32::from(query.sources.len() < MAX_THUMBNAILS)
+        })
 }
 
 fn coordinates(rect: RECT) -> [i32; 4] {

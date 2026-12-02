@@ -23,7 +23,10 @@ use windows_sys::Win32::{
         ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
     },
     Graphics::Gdi::{COLOR_BTNFACE, GetSysColorBrush},
-    System::LibraryLoader::GetModuleHandleW,
+    System::{
+        Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
+        LibraryLoader::GetModuleHandleW,
+    },
     UI::{
         Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
         HiDpi::{
@@ -41,7 +44,7 @@ use crate::{
     icon::{ICON_ID, TrayIcon},
     menu_model,
     panel::{APPS, FORCE_QUIT, PANEL_EX_STYLE, PANEL_STYLE, Panel, QUIT, SEND, SETTINGS, SHOW},
-    preview::{identity, window_pid},
+    preview::{MAX_THUMBNAILS, identity, window_matches, window_pid},
 };
 
 const TRAY_MESSAGE: u32 = WM_APP + 1;
@@ -54,9 +57,10 @@ const CUE_DURATION: Duration = Duration::from_secs(6);
 const HOTKEY_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Pump the tray on an interactive UI thread until the controller stops.
-/// Controller mutations and snapshots run on a single bounded worker.
+/// Controller mutations, snapshots, and preview queries run on a bounded worker.
 pub fn run(controller: Arc<dyn TrayController>) -> io::Result<()> {
     let _dpi = ThreadDpi::per_monitor();
+    let _com = UiApartment::initialize();
     let _runtime = RuntimeController::install(Arc::clone(&controller));
     let hwnd = create_window()?;
     let panel = match Panel::new(hwnd) {
@@ -120,6 +124,7 @@ struct NativeTray {
     next_snapshot: Instant,
     next_preview: Instant,
     snapshot_pending: bool,
+    preview_pending: bool,
     action_pending: bool,
     worker_stopped: bool,
     stopped: bool,
@@ -145,6 +150,7 @@ impl NativeTray {
             next_snapshot: Instant::now(),
             next_preview: Instant::now(),
             snapshot_pending: false,
+            preview_pending: false,
             action_pending: false,
             worker_stopped: false,
             stopped: false,
@@ -193,12 +199,16 @@ impl NativeTray {
         loop {
             match self.worker.replies.try_recv() {
                 Ok(Reply::Snapshot(result)) => self.received_snapshot(result),
+                Ok(Reply::Preview(target, windows)) => self.received_preview(target, windows),
                 Ok(Reply::Action(action, result)) => self.received_action(action, result),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     if !self.worker_stopped {
                         self.worker_stopped = true;
                         self.snapshot_pending = false;
+                        if let Some(target) = self.panel.preview_target(self.model.as_ref()) {
+                            self.received_preview(target, Vec::new());
+                        }
                         self.action_pending = false;
                         self.report("Backstage controls are unavailable.", false);
                         self.sync_panel(false);
@@ -215,9 +225,8 @@ impl NativeTray {
             self.panel.status("");
         }
         self.sync_icon();
-        if now >= self.next_preview && self.panel.visible() {
-            self.next_preview = now + PREVIEW_INTERVAL;
-            self.panel.render_preview(self.model.as_ref());
+        if now >= self.next_preview {
+            self.refresh_preview();
         }
     }
 
@@ -242,10 +251,14 @@ impl NativeTray {
                 return;
             }
         };
-        self.hotkey.update(HotkeySetting::parse(
-            snapshot.settings.hotkey.as_deref(),
-            snapshot.default_home,
-        ));
+        let hotkey = if snapshot.tray_enabled {
+            HotkeySetting::parse(snapshot.settings.hotkey.as_deref(), snapshot.default_home)
+        } else {
+            self.close_panel(false);
+            self.cue = None;
+            Ok(HotkeySetting::Off)
+        };
+        self.hotkey.update(hotkey);
         let bound = self.hotkey.bound.map(|hotkey| hotkey.to_string());
         let model = menu_model(&snapshot, bound.as_deref());
         let reload_apps = self.model.as_ref().is_none_or(|old| old.apps != model.apps);
@@ -259,7 +272,32 @@ impl NativeTray {
         }
     }
 
+    fn refresh_preview(&mut self) {
+        if self.busy() || self.preview_pending {
+            return;
+        }
+        if let Some(target) = self.panel.preview_target(self.model.as_ref())
+            && self.worker.requests.try_send(Work::Preview(target)).is_ok()
+        {
+            self.preview_pending = true;
+            self.next_preview = Instant::now() + PREVIEW_INTERVAL;
+        }
+    }
+
+    fn received_preview(&mut self, target: (u32, u64), windows: Vec<TrayWindow>) {
+        self.preview_pending = false;
+        if self.panel.preview_target(self.model.as_ref()) == Some(target) {
+            self.panel.set_preview_windows(target, windows);
+            self.panel.render_preview(self.model.as_ref());
+        } else {
+            self.next_preview = Instant::now();
+        }
+    }
+
     fn open_panel(&mut self, point: POINT) {
+        if !self.model.as_ref().is_some_and(|model| model.tray_enabled) {
+            return;
+        }
         if self.panel.visible() && unsafe { GetForegroundWindow() } == self.hwnd {
             return;
         }
@@ -278,6 +316,7 @@ impl NativeTray {
             self.hotkey.error.as_deref(),
         );
         self.refresh_snapshot();
+        self.refresh_preview();
     }
 
     fn close_panel(&mut self, return_focus: bool) {
@@ -299,6 +338,7 @@ impl NativeTray {
             if let Some(model) = &self.model {
                 self.panel.select(model, busy);
                 self.panel.render_preview(Some(model));
+                self.refresh_preview();
             }
             return;
         }
@@ -462,17 +502,17 @@ impl NativeTray {
     }
 
     fn sync_icon(&mut self) {
-        let (visible, count, tooltip) =
-            self.model.as_ref().map_or((true, 0, "Backstage"), |model| {
-                (model.icon_visible, model.app_count, model.tooltip.as_str())
-            });
+        let Some(model) = self.model.as_ref().filter(|model| model.tray_enabled) else {
+            self.icon.set(false, 0, "");
+            return;
+        };
         let tip = self.cue.as_ref().map_or_else(
-            || tooltip.to_owned(),
-            |cue| format!("{tooltip}\n{}", cue.text),
+            || model.tooltip.clone(),
+            |cue| format!("{}\n{}", model.tooltip, cue.text),
         );
         self.icon.set(
-            visible || self.cue.is_some() || self.panel.visible(),
-            count,
+            model.icon_visible || self.cue.is_some() || self.panel.visible(),
+            model.app_count,
             &tip,
         );
     }
@@ -503,18 +543,20 @@ struct Worker {
 
 enum Work {
     Snapshot,
+    Preview((u32, u64)),
     Action(TrayAction),
 }
 
 enum Reply {
     Snapshot(BackendResult<TraySnapshot>),
+    Preview((u32, u64), Vec<TrayWindow>),
     Action(TrayAction, BackendResult<Value>),
 }
 
 impl Worker {
     fn start(controller: Arc<dyn TrayController>) -> io::Result<Self> {
-        let (requests, work) = mpsc::sync_channel(2);
-        let (response, replies) = mpsc::sync_channel(2);
+        let (requests, work) = mpsc::sync_channel(3);
+        let (response, replies) = mpsc::sync_channel(3);
         thread::Builder::new()
             .name("Backstage tray controller".into())
             .spawn(move || {
@@ -524,6 +566,12 @@ impl Worker {
                     }
                     let reply = match request {
                         Work::Snapshot => Reply::Snapshot(controller.snapshot()),
+                        Work::Preview(target @ (pid, birth)) => {
+                            let mut windows =
+                                controller.preview_windows(pid, birth).unwrap_or_default();
+                            windows.truncate(MAX_THUMBNAILS);
+                            Reply::Preview(target, windows)
+                        }
                         Work::Action(action) => {
                             let result = controller.perform(action.clone());
                             Reply::Action(action, result)
@@ -680,12 +728,6 @@ fn is_shell(hwnd: HWND) -> bool {
     )
 }
 
-fn window_matches(window: &TrayWindow) -> bool {
-    let hwnd = window.hwnd as HWND;
-    (unsafe { IsWindowVisible(hwnd) }) != 0
-        && identity(hwnd).is_some_and(|live| live.pid == window.pid && live.birth == window.birth)
-}
-
 struct ForegroundHook(HWINEVENTHOOK);
 
 impl ForegroundHook {
@@ -722,6 +764,22 @@ unsafe extern "system" fn foreground_changed(
     _: u32,
 ) {
     enqueue(Event::ForegroundChanged);
+}
+
+struct UiApartment(bool);
+
+impl UiApartment {
+    fn initialize() -> Self {
+        Self(unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) } >= 0)
+    }
+}
+
+impl Drop for UiApartment {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
 }
 
 struct ThreadDpi(DPI_AWARENESS_CONTEXT);

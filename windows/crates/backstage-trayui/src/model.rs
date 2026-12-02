@@ -6,6 +6,7 @@ use serde::Serialize;
 #[serde(rename_all = "camelCase")]
 pub struct MenuModel {
     pub app_count: usize,
+    pub tray_enabled: bool,
     pub icon_visible: bool,
     pub tooltip: String,
     pub send: MenuItem,
@@ -163,10 +164,13 @@ pub fn menu_model(snapshot: &TraySnapshot, shortcut: Option<&str>) -> MenuModel 
     let mode = snapshot.settings.mode;
     MenuModel {
         app_count,
-        icon_visible: snapshot.keep_in_tray || app_count != 0,
+        tray_enabled: snapshot.tray_enabled,
+        icon_visible: snapshot.tray_enabled && (snapshot.keep_in_tray || app_count != 0),
         tooltip,
         send: MenuItem::new("Send Front Window Backstage").availability(&snapshot.display),
-        shortcut: shortcut.map(str::to_owned),
+        shortcut: shortcut
+            .filter(|_| snapshot.tray_enabled)
+            .map(str::to_owned),
         apps,
         settings: SettingsMenu {
             automatic: MenuItem::new("Automatic").checked(mode == RequestedMode::Automatic),
@@ -203,6 +207,7 @@ mod tests {
             display: Availability::suspended("No active physical display"),
             isolated: Availability::ready(),
             default_home: true,
+            tray_enabled: true,
             keep_in_tray: false,
             can_install_display_driver: false,
         }
@@ -271,5 +276,18 @@ mod tests {
         assert!(model.settings.isolated.checked);
         assert!(model.settings.start_at_login.checked);
         assert!(model.settings.install_driver.enabled);
+    }
+
+    #[test]
+    fn disabled_tray_hides_the_icon_and_shortcut_with_running_apps() {
+        let mut snapshot = snapshot();
+        snapshot.tray_enabled = false;
+        snapshot.keep_in_tray = true;
+        snapshot.apps.push(app(7, false, BackendMode::Display));
+        let model = menu_model(&snapshot, Some("ctrl+alt+win+b"));
+        assert_eq!(model.app_count, 1);
+        assert!(!model.tray_enabled);
+        assert!(!model.icon_visible);
+        assert_eq!(model.shortcut, None);
     }
 }
