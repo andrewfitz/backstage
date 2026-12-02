@@ -13,7 +13,11 @@ mod capture_worker;
 #[cfg(windows)]
 mod desktop;
 #[cfg(windows)]
+mod guest_adapter;
+#[cfg(windows)]
 mod input;
+#[cfg(any(windows, test))]
+mod mac_address;
 #[cfg(windows)]
 mod run;
 

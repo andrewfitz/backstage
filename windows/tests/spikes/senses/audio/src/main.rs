@@ -1,5 +1,9 @@
 mod coverage;
 mod guest;
+#[path = "../../src/guest_adapter.rs"]
+mod guest_adapter;
+#[path = "../../src/mac_address.rs"]
+mod mac_address;
 mod sessions;
 mod windows_test;
 
