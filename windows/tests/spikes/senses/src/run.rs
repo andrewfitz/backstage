@@ -60,13 +60,7 @@ pub fn run(arguments: Vec<OsString>) -> Result<u8> {
             );
             let fixture =
                 desktop::Fixture::launch(arg(3)?, Path::new(arg(4)?), &arguments[5..], true)?;
-            capture::run(
-                source,
-                scenario,
-                &fixture,
-                fixture.window()?,
-                gate.as_deref(),
-            )
+            capture::run(source, scenario, &fixture, gate.as_deref())
         }
         "input" => {
             let done = evidence_gate("BACKSTAGE_SENSES_DONE")?;

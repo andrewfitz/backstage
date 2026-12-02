@@ -283,41 +283,48 @@ impl Fixture {
     }
 
     pub fn window(&self) -> Result<HWND> {
-        wait(Duration::from_secs(12), || {
-            ensure!(
-                unsafe { WaitForSingleObject(self.process.0, 0) } == WAIT_TIMEOUT,
-                "fixture process exited before creating its expected window"
-            );
-            let mut found = WindowSearch {
-                pid: self.pid,
-                title: self.title,
-                window: HWND::default(),
-            };
-            unsafe {
-                EnumWindows(
-                    Some(find_window),
-                    LPARAM((&mut found as *mut WindowSearch).expose_provenance() as isize),
-                )?
-            };
-            Ok((!found.window.is_invalid()).then_some(found.window))
-        })?
-        .context("expected fixture window did not appear in the launched process")
+        wait(Duration::from_secs(12), || self.find_window(true))?
+            .context("expected fixture window did not appear in the launched process")
+    }
+
+    pub fn find_window(&self, visible_only: bool) -> Result<Option<HWND>> {
+        ensure!(
+            unsafe { WaitForSingleObject(self.process.0, 0) } == WAIT_TIMEOUT,
+            "fixture process exited before creating its expected window"
+        );
+        let mut found = WindowSearch {
+            pid: self.pid,
+            title: self.title,
+            visible_only,
+            found_visible: false,
+            window: HWND::default(),
+        };
+        unsafe {
+            EnumWindows(
+                Some(find_window),
+                LPARAM((&mut found as *mut WindowSearch).expose_provenance() as isize),
+            )?
+        };
+        Ok((!found.window.is_invalid()).then_some(found.window))
     }
 }
 
 struct WindowSearch<'a> {
     pid: u32,
     title: &'a str,
+    visible_only: bool,
+    found_visible: bool,
     window: HWND,
 }
 
 unsafe extern "system" fn find_window(window: HWND, argument: LPARAM) -> windows::core::BOOL {
     let search = unsafe { &mut *(argument.0 as *mut WindowSearch) };
-    if window_pid(window) == search.pid
-        && window_title(window) == search.title
-        && unsafe { IsWindowVisible(window) }.as_bool()
-    {
-        search.window = window;
+    if window_pid(window) == search.pid && window_title(window) == search.title {
+        let visible = unsafe { IsWindowVisible(window) }.as_bool();
+        if visible || (!search.visible_only && !search.found_visible) {
+            search.window = window;
+            search.found_visible = visible;
+        }
     }
     true.into()
 }

@@ -2,14 +2,14 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Graphics::Capture::*;
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::Dwm::DwmFlush;
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmFlush, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
@@ -22,6 +22,7 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, factory};
 
+use crate::capture_baseline::{Sample, Stability};
 use crate::desktop::{self, FOREIGN_RGB, emit, wait};
 
 const FIXTURE_RGB: u32 = 0xea34b9;
@@ -241,30 +242,194 @@ fn collect(source: &str, window: HWND, fixture: &desktop::Fixture) -> Result<Val
     Ok(serde_json::from_slice(&result.stdout)?)
 }
 
+struct BaselineObservation {
+    window: HWND,
+    owned: bool,
+    visible: bool,
+    iconic: bool,
+    cloaked: Option<u32>,
+    bounds: Option<RECT>,
+    center: Option<POINT>,
+    center_on_monitor: bool,
+    center_hit: HWND,
+    center_pid: u32,
+    foreground: HWND,
+}
+
+impl BaselineObservation {
+    fn read(fixture: &desktop::Fixture, window: HWND) -> Self {
+        let bounds = desktop::window_rect(window).ok();
+        let center = bounds
+            .filter(|rect| rect.right > rect.left && rect.bottom > rect.top)
+            .map(|rect| POINT {
+                x: rect.left.midpoint(rect.right),
+                y: rect.top.midpoint(rect.bottom),
+            });
+        let center_on_monitor = center.is_some_and(|point| {
+            !unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONULL) }.is_invalid()
+        });
+        let center_hit = center
+            .map(|point| unsafe { WindowFromPoint(point) })
+            .unwrap_or_default();
+        let mut cloaked = 0_u32;
+        let cloak_known = unsafe {
+            DwmGetWindowAttribute(
+                window,
+                DWMWA_CLOAKED,
+                (&mut cloaked as *mut u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        }
+        .is_ok();
+        Self {
+            window,
+            owned: desktop::window_pid(window) == fixture.pid
+                && desktop::window_title(window) == fixture.title,
+            visible: unsafe { IsWindowVisible(window) }.as_bool(),
+            iconic: unsafe { IsIconic(window) }.as_bool(),
+            cloaked: cloak_known.then_some(cloaked),
+            bounds,
+            center,
+            center_on_monitor,
+            center_hit,
+            center_pid: desktop::window_pid(center_hit),
+            foreground: unsafe { GetForegroundWindow() },
+        }
+    }
+
+    fn drawable(&self) -> bool {
+        self.owned
+            && self.visible
+            && !self.iconic
+            && self.cloaked == Some(0)
+            && self.center_on_monitor
+    }
+
+    fn positive(&self, fixture: &desktop::Fixture) -> Option<Sample> {
+        let rect = self.bounds?;
+        (self.drawable() && self.center_pid == fixture.pid).then_some(Sample {
+            window: self.window.0.addr(),
+            bounds: [rect.left, rect.top, rect.right, rect.bottom],
+            center_hit: self.center_hit.0.addr(),
+        })
+    }
+
+    fn diagnostic(&self) -> Value {
+        json!({
+            "hwnd": self.window.0.addr(),
+            "owned": self.owned,
+            "visible": self.visible,
+            "minimized": self.iconic,
+            "cloakFlags": self.cloaked,
+            "bounds": self.bounds.map(|rect| [rect.left, rect.top, rect.right, rect.bottom]),
+            "center": self.center.map(|point| [point.x, point.y]),
+            "centerOnMonitor": self.center_on_monitor,
+            "centerHit": self.center_hit.0.addr(),
+            "centerPid": self.center_pid,
+            "foreground": self.foreground.0.addr(),
+            "foregroundPid": desktop::window_pid(self.foreground),
+        })
+    }
+}
+
+fn capture_baseline(fixture: &desktop::Fixture) -> Result<(BaselineObservation, Option<String>)> {
+    let started = Instant::now();
+    let mut stable = Stability::default();
+    let mut last = None;
+    let mut raise = None;
+    let baseline = wait(Duration::from_secs(12), || {
+        let Some(window) = fixture.find_window(false)? else {
+            stable.observe(started.elapsed(), None);
+            last = None;
+            return Ok(None);
+        };
+        let observation = BaselineObservation::read(fixture, window);
+        let positive = observation.positive(fixture);
+        if stable.observe(started.elapsed(), positive) {
+            return Ok(Some(observation));
+        }
+        if raise.is_none()
+            && started.elapsed() >= Duration::from_millis(300)
+            && positive.is_none()
+            && observation.drawable()
+            && desktop::window_pid(window) == fixture.pid
+            && desktop::window_title(window) == fixture.title
+        {
+            // Bring the owned fixture forward within its existing z-order band.
+            // Do this once, before evidence starts, without moving or activating it.
+            let result = unsafe {
+                SetWindowPos(
+                    window,
+                    Some(HWND_TOP),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE
+                        | SWP_NOSIZE
+                        | SWP_NOACTIVATE
+                        | SWP_NOOWNERZORDER
+                        | SWP_ASYNCWINDOWPOS,
+                )
+            };
+            raise = Some(match result {
+                Ok(()) => "requested".into(),
+                Err(error) => error.to_string(),
+            });
+        }
+        last = Some(observation);
+        Ok(None)
+    })
+    .with_context(|| {
+        format!(
+            "probe fixture baseline; last observation: {}",
+            baseline_diagnostic(&last, &raise)
+        )
+    })?;
+    let baseline = baseline.with_context(|| {
+        format!(
+            "fixture did not reach a stable visible center hit within 12 s; last observation: {}",
+            baseline_diagnostic(&last, &raise)
+        )
+    })?;
+    Ok((baseline, raise))
+}
+
+fn baseline_diagnostic(last: &Option<BaselineObservation>, raise: &Option<String>) -> Value {
+    json!({
+        "fixture": last.as_ref().map(BaselineObservation::diagnostic),
+        "ownedRaise": raise,
+    })
+}
+
 pub fn run(
     source: &str,
     scenario: &str,
     fixture: &desktop::Fixture,
-    window: HWND,
     gate: Option<&Path>,
 ) -> Result<u8> {
-    let bounds = desktop::window_rect(window)?;
-    let center = POINT {
-        x: (bounds.left + bounds.right) / 2,
-        y: (bounds.top + bounds.bottom) / 2,
-    };
-    unsafe { DwmFlush()? };
-    ensure!(
-        desktop::window_pid(unsafe { WindowFromPoint(center) }) == fixture.pid,
-        "the fixture must start visibly in front at its center point"
-    );
+    let (baseline, raise) = capture_baseline(fixture)?;
+    let window = baseline.window;
+    let bounds = baseline
+        .bounds
+        .context("stable fixture baseline has no bounds")?;
+    let center = baseline
+        .center
+        .context("stable fixture baseline has no center")?;
     emit(json!({
         "event":"ready","fixturePid":fixture.pid,"title":fixture.title,"source":source,"scenario":scenario,
-        "dpi":unsafe { GetDpiForWindow(window) }
+        "dpi":unsafe { GetDpiForWindow(window) },
+        "baseline":baseline.diagnostic(),"ownedRaise":raise
     }))?;
 
     desktop::wait_for_evidence(gate)?;
     let _swatch = if scenario == "covered" {
+        let current = BaselineObservation::read(fixture, window);
+        ensure!(
+            current.positive(fixture) == baseline.positive(fixture),
+            "fixture changed before foreign overlap: {}",
+            current.diagnostic()
+        );
         let swatch = desktop::TestWindow::create(bounds, true)?;
         unsafe { DwmFlush()? };
         ensure!(
