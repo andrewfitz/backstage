@@ -4,6 +4,8 @@ param(
     [ValidateSet('x64', 'ARM64')]
     [string]$Architecture,
     [switch]$BuildOnly,
+    [switch]$BuildDriver,
+    [string]$DriverOutputDirectory,
     [switch]$Conformance,
     [string]$Python = 'python'
 )
@@ -11,50 +13,16 @@ param(
 $ErrorActionPreference = 'Stop'
 if ($env:OS -ne 'Windows_NT') { throw 'This check requires Windows.' }
 if ($BuildOnly -and $Conformance) { throw 'Select either BuildOnly or Conformance.' }
+if ($DriverOutputDirectory -and -not $BuildDriver) { throw 'DriverOutputDirectory requires BuildDriver.' }
 
-function Test-ElevatedSession {
-    if (-not ('BackstageBuildTestToken' -as [type])) {
-        Add-Type -TypeDefinition @'
-using Microsoft.Win32.SafeHandles;
-using System;
-using System.ComponentModel;
-using System.Runtime.InteropServices;
-
-public static class BackstageBuildTestToken
-{
-    [DllImport("kernel32.dll")]
-    private static extern IntPtr GetCurrentProcess();
-
-    [DllImport("advapi32.dll", SetLastError = true)]
-    private static extern bool OpenProcessToken(IntPtr process, uint access, out SafeAccessTokenHandle token);
-
-    [DllImport("advapi32.dll", SetLastError = true)]
-    private static extern bool GetTokenInformation(SafeAccessTokenHandle token, int informationClass,
-        out uint elevation, uint bufferLength, out uint returnedLength);
-
-    public static bool IsElevated()
-    {
-        const uint tokenQuery = 0x8;
-        const int tokenElevation = 20;
-        SafeAccessTokenHandle token;
-        if (!OpenProcessToken(GetCurrentProcess(), tokenQuery, out token))
-            throw new Win32Exception(Marshal.GetLastWin32Error());
-        using (token)
-        {
-            uint elevation, returnedLength;
-            if (!GetTokenInformation(token, tokenElevation, out elevation, sizeof(uint), out returnedLength))
-                throw new Win32Exception(Marshal.GetLastWin32Error());
-            return elevation != 0;
-        }
-    }
-}
-'@
-    }
-    return [BackstageBuildTestToken]::IsElevated()
-}
-
+. (Join-Path $PSScriptRoot 'WindowsTestContext.ps1')
+$platform = Get-BackstageTestTarget $Architecture
+$Architecture = $platform.Architecture
 if (-not $BuildOnly -and (Test-ElevatedSession)) {
     throw 'Run Backstage tests from an unelevated Windows PowerShell session. Use -BuildOnly in an elevated session.'
+}
+if ($BuildDriver -and ($env:EnterpriseWDK -ne 'True' -or $env:Platform -ne $Architecture)) {
+    throw "BuildDriver requires the matching $Architecture EWDK environment."
 }
 if ($env:EnterpriseWDK -eq 'True') {
     . (Join-Path $PSScriptRoot 'EwdkEnvironment.ps1')
@@ -63,25 +31,37 @@ if ($env:EnterpriseWDK -eq 'True') {
 
 $windowsRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $repo = (Resolve-Path (Join-Path $windowsRoot '..')).Path
-$manifest = Join-Path $windowsRoot 'Cargo.toml'
 $targetDirectory = Join-Path $windowsRoot 'target'
-$target = if ($Architecture -eq 'ARM64') { 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }
+$target = $platform.Rust
 $cargo = (Get-Command cargo.exe -CommandType Application | Select-Object -First 1).Source
 $rustup = (Get-Command rustup.exe -CommandType Application | Select-Object -First 1).Source
 
 & $rustup toolchain install stable --profile minimal --component rustfmt --target $target
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-& $cargo +stable fmt --manifest-path $manifest --all -- --check
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-$workspace = @('--manifest-path', $manifest, '--workspace', '--locked', '--target-dir', $targetDirectory, '--target', $target)
-& $cargo +stable build @workspace
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-if (-not $BuildOnly) {
-    & $cargo +stable test @workspace
+$projects = @(
+    @{ Manifest = (Join-Path $windowsRoot 'Cargo.toml'); Output = $targetDirectory },
+    @{ Manifest = (Join-Path $windowsRoot 'hook\Cargo.toml'); Output = (Join-Path $targetDirectory 'hook') }
+)
+foreach ($project in $projects) {
+    & $cargo +stable fmt --manifest-path $project.Manifest --all -- --check
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $workspace = @('--manifest-path', $project.Manifest, '--workspace', '--locked', '--target-dir', $project.Output, '--target', $target)
+    & $cargo +stable build @workspace
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    if (-not $BuildOnly) {
+        & $cargo +stable test @workspace
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }
+}
+
+if ($BuildDriver) {
+    if (-not $DriverOutputDirectory) { $DriverOutputDirectory = Join-Path $targetDirectory 'driver' }
+    $output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DriverOutputDirectory)
+    $build = Join-Path $windowsRoot 'driver\Build-BackstageDisplay.ps1'
+    & $build -Architecture $Architecture -OutputDirectory $output
+    $package = Join-Path $output "$Architecture\package"
+    Assert-BackstageTestImage -Path (Join-Path $package 'BackstageDisplay.dll') -Machine $platform.Machine -Dll
 }
 
 if ($Conformance) {
