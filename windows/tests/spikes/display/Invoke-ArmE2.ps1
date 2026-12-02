@@ -101,13 +101,19 @@ function Invoke-LoggedNative([string]$Name, [string]$Program, [string[]]$NativeA
         FilePath = $Program
         ArgumentList = $arguments
         NoNewWindow = $true
-        Wait = $true
         PassThru = $true
         RedirectStandardOutput = Join-Path $protected "$Name.stdout.txt"
         RedirectStandardError = Join-Path $protected "$Name.stderr.txt"
     }
     $process = Start-Process @launch
     try {
+        if (-not $process.WaitForExit($TaskWaitSeconds * 1000)) {
+            $report.timedOutNative = [ordered]@{ name = $Name; pid = $process.Id; phase = $report.phase }
+            Save-Report
+            try { $process.Kill() } catch { if (-not $process.HasExited) { throw } }
+            if (-not $process.WaitForExit(10000)) { throw "$Name remains active after its deadline. Inspect the protected journal." }
+            throw "$Name exceeded its deadline. Inspect the recorded device and package state."
+        }
         if ($process.ExitCode -ne 0) { throw "$Name exited with $($process.ExitCode). See protected evidence." }
     } finally { $process.Dispose() }
 }
