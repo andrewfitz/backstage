@@ -1,5 +1,6 @@
 //! Native startup, task registration and command transport.
 
+pub mod console;
 pub mod display;
 mod platform;
 mod scheduled_task;
