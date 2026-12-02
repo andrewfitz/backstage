@@ -46,6 +46,48 @@ inconclusive evidence, and 130 indicates interruption.
 - [E9 launch visibility](../../../docs/spikes/E9.md)
 - [E10 taskbar and Alt-Tab visibility](../../../docs/spikes/E10.md)
 
+## Phase 2d launch ownership and caller environment
+
+Use the same binaries and pinned disposable-guest arguments. The probe starts
+the sibling `backstage-tray.exe` against a fresh alternate home with the tray
+disabled. It checks the authenticated home and daemon PID and proceeds only
+when the production display backend reports that it is available and not
+suspended. An unavailable backend returns exit 3 before any fixture launch or
+user-output observation.
+
+```powershell
+python "$probe\run.py" phase2 $cli --native-dir $native --disposable-guest @guest
+```
+
+The runner submits a fictional packaged identifier and a private copy of the
+fixture named `chrome.exe`. It checks the target-specific refusals, empty
+registry, absence of launch logs and absence of the alias's fixture receipt.
+No installed package, real browser or arbitrary executable is selected.
+
+The runner launches two fresh copies of the document fixture on one hidden
+slot. It binds each fixture's receipt and wait handle to the PID, creation time,
+executable, session and slot recorded in the alternate registry. One launch
+sends a generated caller-only API key to the CLI environment. Its fixture
+reports the key's absence and the presence of the separate explicit `--env`
+control. The checker searches the alternate state, product launch logs and
+daemon stdout and stderr for UTF-8 and UTF-16LE copies of the sentinel.
+Fixture receipts contain only booleans for the environment checks.
+
+`show` moves one test document window onto the guest's original primary
+desktop. The fixture samples its own HWND, monitor, in-memory unsaved edit and
+unchanged on-disk document before handoff, after handoff and after the original
+daemon crashes. The runner terminates only the daemon it started, through its
+original Windows process handle. It checks that the managed fixture exits,
+the handed-off fixture survives with the same unsaved edit and window, and a
+new daemon can open the same home and leave neither fixture in its inventory.
+Cleanup closes surviving fixtures through their private stop markers and
+removes only the alternate home's verified task.
+
+These samples cover placement at handoff and survival after the crash. Use
+[E9](../../../docs/spikes/E9.md) for continuous pixel-recorder launch exposure.
+This run deliberately displays its own handed-off document in the guest.
+Keep the dedicated console free of other trials during the run.
+
 ## E13 fixture matrix
 
 Once WS5 supplies the hook loader, run a row with the local fixture builds for both

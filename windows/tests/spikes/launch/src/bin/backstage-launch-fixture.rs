@@ -18,6 +18,7 @@ fn main() {
 mod fixture {
     use std::{
         env, fs,
+        io::Write,
         path::{Path, PathBuf},
         process::Command,
         thread,
@@ -30,8 +31,8 @@ mod fixture {
         Win32::{
             Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
             Graphics::Gdi::{
-                BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, PAINTSTRUCT,
-                UpdateWindow,
+                BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetMonitorInfoW,
+                MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow, PAINTSTRUCT, UpdateWindow,
             },
             System::{
                 LibraryLoader::GetModuleHandleW, SystemInformation::GetTickCount64,
@@ -60,7 +61,7 @@ mod fixture {
             unsafe {
                 let mut paint = PAINTSTRUCT::default();
                 let dc = BeginPaint(hwnd, &mut paint);
-                let pixel = if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 1 {
+                let pixel = if GetWindowLongPtrW(hwnd, GWLP_USERDATA) != 0 {
                     MARKER
                 } else {
                     NEUTRAL
@@ -127,6 +128,16 @@ mod fixture {
         }
 
         fn report(&self, role: &str, event: &str, hwnd: Option<HWND>) -> ProbeResult {
+            self.report_with(role, event, hwnd, |_| Ok(()))
+        }
+
+        fn report_with(
+            &self,
+            role: &str,
+            event: &str,
+            hwnd: Option<HWND>,
+            enrich: impl FnOnce(&mut serde_json::Value) -> ProbeResult,
+        ) -> ProbeResult {
             let mut record = json!({
                 "role": role, "event": event, "pid": std::process::id(), "birth": self.birth,
                 "qpc": qpc()?, "tick64_ms": unsafe { GetTickCount64() },
@@ -138,6 +149,7 @@ mod fixture {
                 record["rect"] = json!([rect.left, rect.top, rect.right, rect.bottom]);
                 record["visible"] = json!(unsafe { IsWindowVisible(hwnd) }.as_bool());
             }
+            enrich(&mut record)?;
             let base = format!("{role}-{event}");
             let temporary = self.output.join(format!("{base}.tmp"));
             fs::write(&temporary, serde_json::to_vec(&record)?)?;
@@ -177,7 +189,7 @@ mod fixture {
                     owner,
                     None,
                     Some(self.module),
-                    marker.then_some(1 as *const std::ffi::c_void),
+                    marker.then(std::ptr::dangling),
                 )?;
                 Ok(hwnd)
             }
@@ -226,6 +238,93 @@ mod fixture {
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             }
             self.report(role, "shown", Some(hwnd))?;
+            wait_until(|| {
+                self.output.join("stop").is_file() || !unsafe { IsWindow(Some(hwnd)) }.as_bool()
+            })?;
+            if unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+                unsafe { DestroyWindow(hwnd)? };
+            }
+            Ok(())
+        }
+
+        fn phase2_document(&self) -> ProbeResult {
+            const ROLE: &str = "phase2";
+            const ORIGINAL: &str = "original fixture document";
+            const UNSAVED: &str = "unsaved fixture edit";
+            self.report_with(ROLE, "entry", None, |row| {
+                row["callerSecretPresent"] =
+                    json!(env::var_os("PHASE2_DISPOSABLE_API_KEY").is_some());
+                row["explicitEnvPresent"] = json!(
+                    env::var_os("BACKSTAGE_PHASE2_CONTROL").as_deref() == Some("control".as_ref())
+                );
+                Ok(())
+            })?;
+            let document = self.output.join("document.txt");
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&document)?
+                .write_all(ORIGINAL.as_bytes())?;
+
+            // Let the product tracker position and reveal this initially hidden window.
+            let hwnd = self.create(
+                "Backstage Phase 2 document",
+                (CW_USEDEFAULT, CW_USEDEFAULT),
+                WS_OVERLAPPEDWINDOW,
+                None,
+                false,
+            )?;
+            let edit_class = wide("EDIT");
+            let initial_text = wide(ORIGINAL);
+            let edit = unsafe {
+                CreateWindowExW(
+                    WS_EX_CLIENTEDGE,
+                    PCWSTR(edit_class.as_ptr()),
+                    PCWSTR(initial_text.as_ptr()),
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                    12,
+                    12,
+                    260,
+                    32,
+                    Some(hwnd),
+                    None,
+                    Some(self.module),
+                    None,
+                )?
+            };
+            let edit_text = wide(UNSAVED);
+            unsafe { SetWindowTextW(edit, PCWSTR(edit_text.as_ptr()))? };
+
+            for event in ["before-handoff", "after-handoff", "after-crash"] {
+                wait_until(|| {
+                    self.output.join(event).is_file()
+                        || self.output.join("stop").is_file()
+                        || !unsafe { IsWindow(Some(hwnd)) }.as_bool()
+                })?;
+                if self.output.join("stop").is_file() || !unsafe { IsWindow(Some(hwnd)) }.as_bool()
+                {
+                    break;
+                }
+                self.report_with(ROLE, event, Some(hwnd), |row| {
+                    let mut actual_text = [0; 64];
+                    let len = unsafe { GetWindowTextW(edit, &mut actual_text) } as usize;
+                    row["unsavedEditPresent"] =
+                        json!(actual_text[..len] == edit_text[..edit_text.len() - 1]);
+                    row["diskDocumentUnchanged"] =
+                        json!(fs::read(&document)? == ORIGINAL.as_bytes());
+                    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) };
+                    let mut info = MONITORINFO {
+                        cbSize: size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+                        let rect = info.rcMonitor;
+                        row["monitor"] = json!([rect.left, rect.top, rect.right, rect.bottom]);
+                        row["primary"] = json!(info.dwFlags & MONITORINFOF_PRIMARY != 0);
+                    }
+                    Ok(())
+                })?;
+            }
             wait_until(|| {
                 self.output.join("stop").is_file() || !unsafe { IsWindow(Some(hwnd)) }.as_bool()
             })?;
@@ -285,6 +384,7 @@ mod fixture {
         }
         let fixture = Fixture::new(output)?;
         match role.to_str() {
+            Some("phase2") if args.next().is_none() => fixture.phase2_document(),
             Some("idle") => fixture.persistent("idle", "Backstage E9 neutral", (0, 0)),
             Some("shell") => {
                 let token = args.next().ok_or("shell fixture token is required")?;
