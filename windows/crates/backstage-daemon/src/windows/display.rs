@@ -766,11 +766,7 @@ impl Backend for DisplayBackend {
         for id in ids {
             let mut transfer = self.transfer_app(id)?;
             let app = transfer.app();
-            if app.owner == AppOwner::User && app.native.live() {
-                app.show(self.host.as_ref())?;
-            } else {
-                app.finished()?;
-            }
+            app.restore_for_shutdown()?;
             transfer.discard();
         }
         let slots = self.state()?.slots.keys().copied().collect::<Vec<_>>();
@@ -834,6 +830,24 @@ impl DisplayApp {
             }
         }
         Ok(())
+    }
+
+    fn restore_for_shutdown(&mut self) -> BackendResult<()> {
+        let audio = self
+            .audio
+            .as_mut()
+            .map_or(Ok(()), |audio| audio.release().map_err(launch_error));
+        let window = match &mut self.native {
+            NativeApp::User(window) => window.restore_owned(),
+            NativeApp::Job(_) => Ok(()),
+        };
+        match (audio, window) {
+            (Err(audio), Err(window)) => Err(BackendError::new(format!(
+                "Could not restore the adopted window ({}). Could not release audio ({}).",
+                window.error, audio.error
+            ))),
+            (audio, window) => audio.and(window),
+        }
     }
 
     fn finished(&mut self) -> BackendResult<()> {

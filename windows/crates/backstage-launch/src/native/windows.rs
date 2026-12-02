@@ -722,6 +722,23 @@ pub struct WindowRestore {
     pub ex_style: u32,
 }
 
+fn restore_owner_matches(hwnd: HWND, owner: WindowOwner) -> Result<bool, LaunchError> {
+    let same_thread = || {
+        let mut pid = 0;
+        let thread = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        thread == owner.thread && thread != 0 && pid == owner.process.pid
+    };
+    if !same_thread() {
+        return Ok(false);
+    }
+    let process = match query_process(owner.process.pid) {
+        Ok(process) => process,
+        Err(_) if !same_thread() => return Ok(false),
+        Err(failure) => return Err(failure),
+    };
+    Ok(process_identity(process.raw(), owner.process.pid)? == owner.process && same_thread())
+}
+
 impl WindowRestore {
     /// Restore only the window and owner recorded before sending it backstage.
     pub fn restore(self) -> Result<(), LaunchError> {
@@ -747,7 +764,7 @@ impl WindowRestore {
             process: self.process,
             thread: self.thread,
         };
-        if window_owner(hwnd, None) != Some(owner) {
+        if !restore_owner_matches(hwnd, owner)? {
             return Ok(());
         }
         let current = WindowInfo::read(hwnd, owner)?;
@@ -761,7 +778,34 @@ impl WindowRestore {
         } else {
             current.window.bounds
         };
-        change_window(&current, style, bounds, 0)
+        if bounds != current.window.bounds {
+            return change_window(&current, style, bounds, 0);
+        }
+        if style != current.ex_style {
+            set_style(&current, style)?;
+            let hwnd = current.verify()?;
+            checked(
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        null_mut(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_ASYNCWINDOWPOS
+                            | SWP_NOZORDER
+                            | SWP_NOOWNERZORDER
+                            | SWP_NOACTIVATE
+                            | SWP_NOMOVE
+                            | SWP_NOSIZE
+                            | SWP_FRAMECHANGED,
+                    )
+                },
+                "refresh restored window styles",
+            )?;
+        }
+        Ok(())
     }
 
     pub fn show_if_hidden(self) -> Result<(), LaunchError> {
@@ -770,7 +814,7 @@ impl WindowRestore {
             process: self.process,
             thread: self.thread,
         };
-        if window_owner(hwnd, None) == Some(owner) && unsafe { IsWindowVisible(hwnd) } == 0 {
+        if restore_owner_matches(hwnd, owner)? && unsafe { IsWindowVisible(hwnd) } == 0 {
             change_visibility(hwnd, owner, true)?;
         }
         Ok(())
