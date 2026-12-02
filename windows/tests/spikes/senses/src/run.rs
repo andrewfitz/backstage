@@ -73,8 +73,28 @@ pub fn run(arguments: Vec<OsString>) -> Result<u8> {
                 !refresh || (source == "wgc" && scenario == "uncovered" && profile == "win32"),
                 "the refresh tile is only for the uncovered Win32 WGC diagnostic"
             );
+            let durable = std::env::var_os("BACKSTAGE_SENSES_WGC_TRACE");
+            let trace = match durable.as_deref() {
+                None => None,
+                Some(flag) => {
+                    ensure!(
+                        flag == "1"
+                            && source == "wgc"
+                            && scenario == "uncovered"
+                            && profile == "win32"
+                            && (fixture_args.is_empty() || (refresh && fixture_args.len() == 1)),
+                        "durable worker traces are only for the protected uncovered Win32 WGC cases"
+                    );
+                    Some(capture::LiveTrace::prove(
+                        executable,
+                        gate.as_deref()
+                            .context("durable trace requires the case start gate")?,
+                        refresh,
+                    )?)
+                }
+            };
             let fixture = desktop::Fixture::launch(profile, executable, fixture_args, true)?;
-            capture::run(source, scenario, &fixture, gate.as_deref(), refresh)
+            capture::run(source, scenario, &fixture, gate.as_deref(), refresh, trace)
         }
         "input" | "input-guided" => {
             let guided = command == "input-guided";

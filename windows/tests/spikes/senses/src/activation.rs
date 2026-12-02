@@ -1,9 +1,8 @@
 use crate::activation_policy::{Receipt, parse_mac, scoped_case};
-use crate::desktop::{self, emit, wait};
+use crate::desktop::{self, emit, ordinary_path, same_path, wait};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::cell::Cell;
-use std::os::windows::fs::MetadataExt;
 use std::path::Path;
 use std::time::Duration;
 use windows::Win32::Foundation::*;
@@ -28,24 +27,6 @@ const RESULTS: &str = r"C:\BackstageE0\senses-native-nic-proof-results";
 
 pub(crate) struct Permit(());
 type ControlProof = (RECT, POINT, u32);
-
-fn same_path(actual: &Path, expected: &Path) -> bool {
-    actual
-        .to_str()
-        .zip(expected.to_str())
-        .is_some_and(|(actual, expected)| actual.eq_ignore_ascii_case(expected))
-}
-
-fn ordinary_path(path: &Path) -> Result<()> {
-    for part in path.ancestors().filter(|part| !part.as_os_str().is_empty()) {
-        let metadata = std::fs::symlink_metadata(part)?;
-        ensure!(
-            metadata.file_attributes() & 0x400 == 0,
-            "activation path has a reparse point"
-        );
-    }
-    Ok(())
-}
 
 impl Permit {
     pub fn prove(fixture: &Path, go: &Path, done: &Path, operation: &str) -> Result<Self> {

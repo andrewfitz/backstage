@@ -1,7 +1,9 @@
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use std::io::Read;
-use std::path::Path;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek};
+use std::os::windows::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use windows::Graphics::Capture::*;
@@ -11,8 +13,9 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmFlush, DwmGetWindowAttribute};
-use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice};
+use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_WAS_STILL_DRAWING, IDXGIAdapter, IDXGIDevice};
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Storage::FileSystem::{FILE_FLAG_WRITE_THROUGH, FILE_SHARE_READ};
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::WinRT::Direct3D11::{
@@ -24,13 +27,58 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, factory};
 
 use crate::capture_baseline::{Sample, Stability};
-use crate::capture_worker::Transcript;
+use crate::capture_worker::{Transcript, approved_case_shape};
 use crate::desktop::{self, FOREIGN_RGB, emit, wait};
 
 const FIXTURE_RGB: u32 = 0xea34b9;
 const REFRESH_BLUE: u32 = 0x245adc;
 const REFRESH_AMBER: u32 = 0xc58f19;
 const WGC_FRAME_WAIT_MS: u64 = 1700;
+const MAX_WORKER_TRACE_BYTES: u64 = 16 * 1024;
+const TRACE_KIT: &str = r"C:\Program Files\BackstageSensesWgcTrace";
+const TRACE_RESULTS: &str = r"C:\BackstageE0\senses-wgc-trace-results";
+
+pub struct LiveTrace(PathBuf);
+
+impl LiveTrace {
+    pub fn prove(fixture: &Path, gate: &Path, refresh: bool) -> Result<Self> {
+        let kit = Path::new(TRACE_KIT);
+        let running = std::env::current_exe()?;
+        ensure!(
+            desktop::same_path(&running, &kit.join("senses-probe.exe"))
+                && desktop::same_path(fixture, &kit.join("BackstageWin32Fixture.exe")),
+            "durable trace requires the fixed protected probe and fixture"
+        );
+        let case = gate
+            .parent()
+            .context("durable trace requires a case directory")?;
+        ensure!(
+            approved_case_shape(gate, refresh)
+                && case
+                    .parent()
+                    .and_then(Path::parent)
+                    .is_some_and(|root| desktop::same_path(root, Path::new(TRACE_RESULTS))),
+            "durable trace requires the fixed matching WGC evidence case"
+        );
+        for path in [&running, fixture, case] {
+            desktop::ordinary_path(path)?;
+        }
+        Ok(Self(gate.to_path_buf()))
+    }
+
+    fn create(&self) -> Result<File> {
+        desktop::ordinary_path(&self.0)?;
+        ensure!(self.0.is_file(), "durable trace gate is not a file");
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .custom_flags(FILE_FLAG_WRITE_THROUGH.0)
+            .open(self.0.with_file_name("wgc-worker.jsonl"))
+            .context("create the fresh write-through WGC worker trace")
+    }
+}
 
 pub fn stage(name: &str, detail: Value) -> Result<()> {
     emit(json!({"event":"capture-stage","stage":name,"detail":detail}))
@@ -200,6 +248,9 @@ fn wgc(window: HWND) -> Result<Value> {
         let captured = frame.SystemRelativeTime()?.Duration;
         if captured < started {
             stale_frames += 1;
+            if stale_frames == 1 {
+                stage("wgc-stale-frame-close", json!({"frame100ns":captured}))?;
+            }
             frame.Close()?;
             if stale_frames == 1 {
                 stage("wgc-frame-wait-after-stale", json!({"frame100ns":captured}))?;
@@ -212,6 +263,7 @@ fn wgc(window: HWND) -> Result<Value> {
         )?;
         let size = frame.ContentSize()?;
         let (width, height) = dimensions(size.Width, size.Height)?;
+        stage("wgc-frame-surface", Value::Null)?;
         let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
         let texture: ID3D11Texture2D = unsafe { access.GetInterface()? };
         let mut layout = D3D11_TEXTURE2D_DESC::default();
@@ -231,9 +283,45 @@ fn wgc(window: HWND) -> Result<Value> {
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         stage("wgc-frame-copy", Value::Null)?;
         unsafe { immediate.CopyResource(&staging, &texture) };
+        stage("wgc-frame-flush", Value::Null)?;
+        unsafe { immediate.Flush() };
         stage("wgc-frame-map", Value::Null)?;
+        let mut busy_polls = 0;
+        let ready = wait(
+            frame_deadline.saturating_duration_since(Instant::now()),
+            || {
+                if Instant::now() >= frame_deadline {
+                    return Ok(None);
+                }
+                match unsafe {
+                    immediate.Map(
+                        &staging,
+                        0,
+                        D3D11_MAP_READ,
+                        D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
+                        Some(&mut mapped),
+                    )
+                } {
+                    Ok(()) => Ok(Some(())),
+                    Err(error) if error.code() == DXGI_ERROR_WAS_STILL_DRAWING => {
+                        busy_polls += 1;
+                        if busy_polls == 1 {
+                            stage(
+                                "wgc-frame-map-still-drawing",
+                                json!({"hresult":format!("0x{:08X}", error.code().0 as u32)}),
+                            )?;
+                        }
+                        Ok(None)
+                    }
+                    Err(error) => Err(error).context("map WGC staging texture"),
+                }
+            },
+        )?;
+        if ready.is_none() {
+            stage("wgc-frame-map-expired", json!({"busyPolls":busy_polls}))?;
+            anyhow::bail!("WGC readback did not complete before the frame deadline");
+        }
         let counts = unsafe {
-            immediate.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
             let stride = mapped.RowPitch as usize;
             let counts = if mapped.pData.is_null() || stride < width * 4 {
                 None
@@ -244,7 +332,7 @@ fn wgc(window: HWND) -> Result<Value> {
             immediate.Unmap(&staging, 0);
             counts.context("invalid mapped frame")?
         };
-        stage("wgc-frame-close", Value::Null)?;
+        stage("wgc-frame-close", json!({"mapBusyPolls":busy_polls}))?;
         frame.Close()?;
         Ok(Some(json!({
             "width":width,"height":height,"fixturePixels":counts.fixture,"foreignPixels":counts.foreign,
@@ -282,7 +370,17 @@ pub fn sample(source: &str, window: HWND) -> Result<()> {
     emit(result)
 }
 
-fn collect(source: &str, window: HWND, fixture: &desktop::Fixture) -> Result<Value> {
+fn collect(
+    source: &str,
+    window: HWND,
+    fixture: &desktop::Fixture,
+    trace: Option<&LiveTrace>,
+) -> Result<Value> {
+    let mut trace_file = trace.map(LiveTrace::create).transpose()?;
+    let stdout = match &trace_file {
+        Some(file) => Stdio::from(file.try_clone()?),
+        None => Stdio::piped(),
+    };
     let mut worker = Command::new(std::env::current_exe()?)
         .args([
             "sample",
@@ -292,17 +390,18 @@ fn collect(source: &str, window: HWND, fixture: &desktop::Fixture) -> Result<Val
             fixture.title,
         ])
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(stdout)
         .spawn()?;
-    let stdout = worker
-        .stdout
-        .take()
-        .context("capture worker stdout is absent")?;
-    // Drain flushed milestones while the worker is alive so the deadline also covers a blocked GPU call.
-    let stream = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stdout.take(16 * 1024).read_to_end(&mut bytes)?;
-        Ok::<_, std::io::Error>(bytes)
+    // Ordinary uses keep the pipe bounded. The protected WGC diagnostic goes
+    // straight to one guest file, even when this parent cannot observe an exit.
+    let stream = worker.stdout.take().map(|stdout| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            stdout
+                .take(MAX_WORKER_TRACE_BYTES)
+                .read_to_end(&mut bytes)?;
+            Ok::<_, std::io::Error>(bytes)
+        })
     });
     let limit = if source == "printwindow" { 2000 } else { 4500 };
     let observed = wait(Duration::from_millis(limit), || Ok(worker.try_wait()?))?;
@@ -318,9 +417,22 @@ fn collect(source: &str, window: HWND, fixture: &desktop::Fixture) -> Result<Val
             worker.wait()?
         }
     };
-    let raw = stream
-        .join()
-        .map_err(|_| anyhow::anyhow!("capture worker reader panicked"))??;
+    let raw = if let Some(file) = &mut trace_file {
+        file.rewind()?;
+        let mut bytes = Vec::new();
+        file.take(MAX_WORKER_TRACE_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() as u64 <= MAX_WORKER_TRACE_BYTES,
+            "WGC worker trace exceeded its evidence limit"
+        );
+        bytes
+    } else {
+        stream
+            .context("capture worker stdout is absent")?
+            .join()
+            .map_err(|_| anyhow::anyhow!("capture worker reader panicked"))??
+    };
     let mut transcript = Transcript::read(&raw, interrupted || !exit.success())?;
     let mut reading = if interrupted {
         json!({"event":"sample","outcome":"timeout","workerLimitMs":limit})
@@ -503,6 +615,7 @@ pub fn run(
     fixture: &desktop::Fixture,
     gate: Option<&Path>,
     refresh: bool,
+    trace: Option<LiveTrace>,
 ) -> Result<u8> {
     let stimulus = if refresh {
         "fixture-refresh-tile"
@@ -552,7 +665,7 @@ pub fn run(
         })?
         .context("input desktop never left Default")?;
     }
-    let mut sample = collect(source, window, fixture)?;
+    let mut sample = collect(source, window, fixture, trace.as_ref())?;
     let stayed_secure = secure && desktop::input_desktop().ok().as_deref() != Some("Default");
     let reading = &sample["reading"];
     let enough_marker = reading["fixturePixels"]

@@ -4,6 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::MetadataExt;
 use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -35,6 +36,24 @@ pub const FIXTURES: &[(&str, &str)] = &[
     ("qt-quick", "Backstage Qt Quick"),
     ("flutter", "Backstage Flutter"),
 ];
+
+pub(crate) fn same_path(actual: &Path, expected: &Path) -> bool {
+    actual
+        .to_str()
+        .zip(expected.to_str())
+        .is_some_and(|(actual, expected)| actual.eq_ignore_ascii_case(expected))
+}
+
+pub(crate) fn ordinary_path(path: &Path) -> Result<()> {
+    for part in path.ancestors().filter(|part| !part.as_os_str().is_empty()) {
+        let metadata = std::fs::symlink_metadata(part)?;
+        ensure!(
+            metadata.file_attributes() & 0x400 == 0,
+            "test path has a reparse point"
+        );
+    }
+    Ok(())
+}
 
 pub fn emit(record: Value) -> Result<()> {
     let mut output = io::stdout().lock();
