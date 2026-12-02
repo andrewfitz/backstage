@@ -1,0 +1,41 @@
+# Microsoft IddCx sample in the ARM64 guest
+
+E0 checks whether Windows in a disposable ARM64 VM can deliver changing desktop frames to Microsoft's stock Indirect Display Driver sample. The probe uses the sample's original driver and INF. It creates one software devnode and lets the driver expose its built-in monitors. The same build can produce an x64 package for E1.
+
+## Build
+
+Use the [26H2 Enterprise WDK](https://learn.microsoft.com/en-us/windows-hardware/drivers/other-wdk-downloads) for Windows build 28000. The sample is pinned to [Windows-driver-samples revision 39e0588](https://github.com/microsoft/Windows-driver-samples/tree/39e0588ea6fed6b58ae127f3ffed33c9ef7d0b98/video/IndirectDisplay) under the [Microsoft Public License](Microsoft-Sample-LICENSE.txt).
+
+Create the source archive with Git, then copy it and this directory's scripts to the guest.
+
+~~~sh
+git init microsoft-driver-samples
+git -C microsoft-driver-samples fetch --depth 1 https://github.com/microsoft/Windows-driver-samples.git 39e0588ea6fed6b58ae127f3ffed33c9ef7d0b98
+git -C microsoft-driver-samples archive --format=zip --output="../microsoft-sample.zip" FETCH_HEAD LICENSE Directory.Build.props video/IndirectDisplay
+~~~
+
+Mount the ISO and run the following commands from a Windows command prompt. Replace D: with the ISO mount letter. The last command builds both architectures by default. Pass -Platform ARM64 to build only the E0 package.
+
+~~~cmd
+D:\LaunchBuildEnv.cmd x86_arm64
+SetupVSEnv.cmd
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\BackstageE0\Build-IddSample.ps1 -SourceArchive C:\BackstageE0\microsoft-sample.zip -OutputDirectory C:\BackstageE0\build
+~~~
+
+For unattended builds, call BuildEnv\SetupBuildEnv.cmd x86_arm64 and BuildEnv\SetupVSEnv.cmd from your batch file. LaunchBuildEnv.cmd opens a new interactive shell.
+
+The build checks the source hashes, preserves MSBuild binary logs, and puts driver packages under build\ARM64 and build\x64.
+
+## Check frames
+
+Run from elevated, native Windows PowerShell in the signed-in VM console. The ARM64 run requires Secure Boot already off and TESTSIGN active in the current boot. Supply the computer name and MachineGuid recorded for the dedicated UTM guest. Obtain the latter from HKLM:\SOFTWARE\Microsoft\Cryptography while provisioning that guest.
+
+~~~cmd
+powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File C:\BackstageE0\Invoke-IddSample.ps1 -PackageDirectory C:\BackstageE0\build\ARM64 -ExpectedComputerName GUEST-NAME -ExpectedMachineGuid GUEST-GUID
+~~~
+
+The script signs the package using a local test certificate, checks its catalog, stages it, and verifies which INF Windows selected for the new devnode. It matches an extended display path to that devnode. If Windows leaves all sample monitors disconnected or mirrored, extend one of the sample monitors in the guest's Display Settings while the script waits for a path. Use -DisplayWaitSeconds 120 for that run.
+
+The script paints two four-quadrant patterns on the selected output. It checks the colors directly in [the PNGs that IddCx dumps from acquired swap-chain frames](https://learn.microsoft.com/en-us/windows-hardware/drivers/display/indirect-display-debugging#indirect-display-screen-capture-debug-functionality). Both frames must come from that adapter and target, in presentation order. The result JSON records the display path, PnP status, frame numbers and hashes. Keep it and the two selected PNGs from the reported ProgramData directory. If capture fails, the capture subdirectory holds the raw dumps for diagnosis.
+
+The probe removes its software device when its handle closes, removes only the OEM INF it staged after checking its hash, and clears its test certificate and IddCx debug settings. Let the script exit so it can finish that cleanup. After a forced termination, use the recorded OEM INF and certificate thumbprint to identify its residue, or restore the disposable guest's test-mode checkpoint. The probe refuses an existing sample package or IddCx debug configuration.
