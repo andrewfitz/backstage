@@ -102,7 +102,12 @@ impl Daemon {
             }
             _ => return Err(BackendError::new("command cannot run in the daemon")),
         };
-        Ok(Output::Json(result))
+        match result {
+            Value::String(text) if args.command == "tree" && !args.has("json") => {
+                Ok(Output::Text(text))
+            }
+            result => Ok(Output::Json(result)),
+        }
     }
 
     fn status(&self, request: &Request, doctor: bool) -> BackendResult<Value> {
@@ -674,7 +679,7 @@ impl Daemon {
         if matches!(action, TrayAction::QuitBackstage) {
             return match self.stop("user", true, &|| false)? {
                 Output::Json(result) => Ok(result),
-                Output::Log { .. } => unreachable!(),
+                Output::Text(_) | Output::Log { .. } => unreachable!(),
             };
         }
         let _lease = self.lifecycle.read().map_err(lock_error)?;

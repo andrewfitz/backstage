@@ -6,7 +6,7 @@ use std::mem::size_of;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Security::*;
@@ -16,7 +16,7 @@ use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub use target::{classify, resolve};
-pub use windows::{AdoptedWindow, WindowRestore, foreground_window};
+pub use windows::{AdoptedWindow, AppOwnership, WindowRestore, foreground_window, order_windows};
 
 struct Handle(OwnedHandle);
 
@@ -435,6 +435,7 @@ pub fn launch_display(
         identity,
         _process: process,
         job: Some(job),
+        ownership_lifetime: Some(Arc::new(())),
         tracker,
         hooked,
     })
@@ -511,6 +512,42 @@ fn process_identity(process: HANDLE, pid: u32) -> Result<ProcessIdentity, Launch
     })
 }
 
+fn job_process_identity(job: &Handle, pid: u32) -> Result<Option<ProcessIdentity>, LaunchError> {
+    let process = Handle::new(
+        unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            )
+        },
+        "open launch job process",
+    );
+    let process = match process {
+        Ok(process) => process,
+        Err(LaunchError::System { source, .. })
+            if source.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    let mut member = 0;
+    checked(
+        unsafe { IsProcessInJob(process.raw(), job.raw(), &mut member) },
+        "verify process belongs to launch job",
+    )?;
+    if member == 0 {
+        return Ok(None);
+    }
+    let identity = process_identity(process.raw(), pid)?;
+    match unsafe { WaitForSingleObject(process.raw(), 0) } {
+        WAIT_TIMEOUT => Ok(Some(identity)),
+        WAIT_OBJECT_0 => Ok(None),
+        _ => Err(system("verify launch job process is running")),
+    }
+}
+
 fn kill_on_close(job: &Handle, enabled: bool) -> Result<(), LaunchError> {
     let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
     checked(
@@ -559,16 +596,55 @@ fn job_is_running(job: &Handle) -> Result<bool, LaunchError> {
     Ok(accounting.ActiveProcesses != 0)
 }
 
+fn job_pids(job: &Handle) -> Result<Vec<u32>, LaunchError> {
+    let mut capacity = 16;
+    loop {
+        let bytes =
+            size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() + (capacity - 1) * size_of::<usize>();
+        let mut buffer = vec![0usize; bytes.div_ceil(size_of::<usize>())];
+        let success = unsafe {
+            QueryInformationJobObject(
+                job.raw(),
+                JobObjectBasicProcessIdList,
+                buffer.as_mut_ptr().cast(),
+                bytes as u32,
+                null_mut(),
+            )
+        };
+        let list = buffer.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>();
+        if success != 0 {
+            let count = unsafe { (*list).NumberOfProcessIdsInList } as usize;
+            if count > capacity {
+                return Err(LaunchError::Invalid(
+                    "invalid process list returned by the launch job".into(),
+                ));
+            }
+            let start = unsafe { std::ptr::addr_of!((*list).ProcessIdList).cast::<usize>() };
+            let pids = unsafe { std::slice::from_raw_parts(start, count) };
+            return Ok(pids.iter().map(|&pid| pid as u32).collect());
+        }
+        let error = system("enumerate launch job processes");
+        if !matches!(&error, LaunchError::System { source, .. } if source.raw_os_error() == Some(ERROR_MORE_DATA as i32))
+            || capacity >= 1 << 20
+        {
+            return Err(error);
+        }
+        capacity *= 2;
+    }
+}
+
 pub struct ManagedProcess {
     identity: ProcessIdentity,
     _process: Handle,
     job: Option<Arc<Handle>>,
+    ownership_lifetime: Option<Arc<()>>,
     tracker: windows::Tracker,
     hooked: Option<Box<dyn HookSession>>,
 }
 
 impl Drop for ManagedProcess {
     fn drop(&mut self) {
+        self.ownership_lifetime = None;
         if let Some(job) = self.job.as_ref() {
             // Detaching a stalled tracker must not leave its job running.
             unsafe { TerminateJobObject(job.raw(), 1) };
@@ -596,41 +672,16 @@ impl ManagedProcess {
     }
 
     pub fn pids(&self) -> Result<Vec<u32>, LaunchError> {
-        let job = self.job()?;
-        let mut capacity = 16;
-        loop {
-            let bytes =
-                size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() + (capacity - 1) * size_of::<usize>();
-            let mut buffer = vec![0usize; bytes.div_ceil(size_of::<usize>())];
-            let success = unsafe {
-                QueryInformationJobObject(
-                    job.raw(),
-                    JobObjectBasicProcessIdList,
-                    buffer.as_mut_ptr().cast(),
-                    bytes as u32,
-                    null_mut(),
-                )
-            };
-            let list = buffer.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>();
-            if success != 0 {
-                let count = unsafe { (*list).NumberOfProcessIdsInList } as usize;
-                if count > capacity {
-                    return Err(LaunchError::Invalid(
-                        "invalid process list returned by the launch job".into(),
-                    ));
-                }
-                let start = unsafe { std::ptr::addr_of!((*list).ProcessIdList).cast::<usize>() };
-                let pids = unsafe { std::slice::from_raw_parts(start, count) };
-                return Ok(pids.iter().map(|&pid| pid as u32).collect());
-            }
-            let error = system("enumerate launch job processes");
-            if !matches!(&error, LaunchError::System { source, .. } if source.raw_os_error() == Some(ERROR_MORE_DATA as i32))
-                || capacity >= 1 << 20
-            {
-                return Err(error);
-            }
-            capacity *= 2;
-        }
+        job_pids(self.job()?)
+    }
+
+    pub fn ownership(&self) -> AppOwnership {
+        AppOwnership::job(
+            self.job.as_ref().map_or_else(Weak::new, Arc::downgrade),
+            self.ownership_lifetime
+                .as_ref()
+                .map_or_else(Weak::new, Arc::downgrade),
+        )
     }
 
     pub fn quit(&self) -> Result<(), LaunchError> {
@@ -757,6 +808,7 @@ impl ManagedProcess {
             return Err(error);
         }
         drop(tracking);
+        self.ownership_lifetime = None;
         self.tracker.stop();
         self.hooked = None;
         self.job = None;

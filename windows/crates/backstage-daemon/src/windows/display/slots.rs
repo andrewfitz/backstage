@@ -13,9 +13,9 @@ use backstage_core::{
 use backstage_launch::Monitor;
 use serde_json::{Value, json};
 
-use super::{DisplayBackend, State, live_app, suspended};
+use super::{AppTransfer, DisplayBackend, PendingPlacement, State, suspended};
 use crate::{
-    error,
+    error, lock_error,
     parity::{
         DisplayActor, DisplayApp, DisplayClose, DisplayGrant, DisplayPolicy,
         DisplayRequest as SlotRequest, ExtraDisplay, Reservation,
@@ -29,153 +29,42 @@ pub(super) struct OwnedDisplay {
     context: OperationContext,
     reservation: Option<(AppOwner, u64)>,
     last_used: Instant,
-    plugged: bool,
-    bounds: Monitor,
+    pub(super) plugged: bool,
+    pub(super) bounds: Monitor,
+    pub(super) version: Option<(u64, u64)>,
 }
 
-impl DisplayBackend {
-    pub(super) fn reserve(
-        &self,
-        state: &mut State,
-        requested: Option<DisplayRequest>,
-        context: &OperationContext,
-        owner: &AppOwner,
-    ) -> BackendResult<(u32, Monitor)> {
-        let recent = || {
-            state
-                .apps
-                .values()
-                .filter(|app| &app.owner == owner && app.native.live())
-                .max_by_key(|app| app.registered)
-                .map(|app| app.slot)
-                .unwrap_or_else(|| self.host.primary_slot())
-        };
-        let requested = match requested {
-            Some(DisplayRequest::New) => SlotRequest::New,
-            Some(DisplayRequest::Existing(slot)) => SlotRequest::Slot(slot),
-            None => context
-                .settings
-                .get("BACKSTAGE_DISPLAY")
-                .map(|s| s.parse())
-                .transpose()
-                .map_err(error)?
-                .unwrap_or_else(|| SlotRequest::Slot(recent())),
-        };
-        let grant = self.policy(state, context, |policy| {
-            policy.grant(requested, actor(owner))
-        })?;
-        self.apply_grant(state, grant, context)
+struct PolicyInputs {
+    primary: u32,
+    console_version: u64,
+    creatable: Vec<u32>,
+    live: BTreeMap<ProcessIdentity, (Instant, bool)>,
+}
+
+impl PolicyInputs {
+    fn live(&self, id: &ProcessIdentity, registered: Instant) -> bool {
+        self.live
+            .get(id)
+            .filter(|(seen, _)| *seen == registered)
+            .is_none_or(|(_, live)| *live)
     }
 
-    pub(super) fn move_app(
-        &self,
-        id: ProcessIdentity,
-        request: &CommandRequest,
-        args: &Args,
-    ) -> BackendResult<Value> {
-        let requested = args
-            .opt("display")
-            .ok_or_else(|| BackendError::new("move needs --display N or new"))?
-            .parse::<SlotRequest>()
-            .map_err(error)?;
-        let owner = AppOwner::Agent(request.context.session.clone());
-        let mut state = self.state()?;
-        let action = self.policy(&state, &request.context, |policy| {
-            policy.move_app(id.pid, requested, actor(&owner))
-        })?;
-        if !state.apps.contains_key(&id) {
-            return Err(BackendError::new("app is no longer managed"));
-        }
-        let (slot, monitor) = self.apply_grant(&mut state, action.grant, &request.context)?;
-        let app = live_app(&mut state, id)?;
-        let moved = usize::from(app.slot != slot);
-        if app.slot != slot {
-            app.native.move_to(monitor)?;
-            app.slot = slot;
-        }
-        let current = app.native.windows()?;
-        let windows_moved = if moved == 0 {
-            0
-        } else {
-            current.iter().filter(|window| !window.minimized).count()
-        };
-        let windows = super::window_summaries(&current, Some(monitor));
-        if let Some(display) = state.slots.get_mut(&action.from) {
-            display.last_used = Instant::now();
-        }
-        Ok(
-            json!({"ok": true, "pid": id.pid, "from": action.from, "display": slot, "moved": windows_moved, "windows": windows}),
-        )
-    }
-
-    pub(super) fn close_display(
-        &self,
-        request: &CommandRequest,
-        args: &Args,
-    ) -> BackendResult<Value> {
-        let slot = request
-            .display
-            .ok_or_else(|| BackendError::new("close-display requires a display slot"))?;
-        let owner = AppOwner::Agent(request.context.session.clone());
-        let mut state = self.state()?;
-        let action = self.policy(&state, &request.context, |policy| {
-            policy.close(slot, actor(&owner), args.has("force"))
-        })?;
-        let DisplayClose::RehomeThenClose { primary, pids } = action else {
-            return Ok(
-                json!({"ok": true, "display": slot, "closed": true, "moved": [], "movedTo": self.host.primary_slot()}),
-            );
-        };
-        let previous = self.host.monitor(slot)?;
-        let primary_monitor = if pids.is_empty() {
-            None
-        } else {
-            Some(self.host.monitor(primary)?)
-        };
-        let mut moved = Vec::new();
-        let migration = (|| {
-            for (id, app) in state
-                .apps
-                .iter_mut()
-                .filter(|(id, app)| app.slot == slot && pids.contains(&id.pid))
-            {
-                app.native
-                    .move_to(primary_monitor.expect("a rehome has a primary monitor"))?;
-                app.slot = primary;
-                moved.push(*id);
-            }
-            self.host.unplug(slot)
-        })();
-        if let Err(failure) = migration {
-            for id in moved {
-                if let Some(app) = state.apps.get_mut(&id) {
-                    app.native.move_to(previous)?;
-                    app.slot = slot;
-                }
-            }
-            return Err(failure);
-        }
-        state.slots.remove(&slot);
-        Ok(
-            json!({"ok": true, "display": slot, "closed": true, "movedTo": primary,
-            "moved": moved.iter().map(|id| id.pid).collect::<Vec<_>>()}),
-        )
-    }
-
-    fn policy<T>(
+    fn decide<T>(
         &self,
         state: &State,
-        context: &OperationContext,
         decide: impl FnOnce(&DisplayPolicy<'_>) -> Result<T, crate::parity::DisplayError>,
     ) -> BackendResult<T> {
-        if !state.suspension.pixels_available() || !self.host.health()?.allows_pixels() {
+        if !state.pixels_available()
+            || state
+                .console_version
+                .is_some_and(|version| version != self.console_version)
+        {
             return Err(suspended());
         }
-        let primary = self.host.primary_slot();
         let extras = state
             .slots
             .iter()
-            .filter(|(slot, _)| **slot != primary)
+            .filter(|(slot, _)| **slot != self.primary)
             .map(|(&slot, record)| ExtraDisplay {
                 slot,
                 reservation: record
@@ -196,9 +85,203 @@ impl DisplayBackend {
                 owner: &app.owner,
                 mode: BackendMode::Display,
                 slot: Some(app.slot),
-                live: app.native.live(),
+                live: self.live(id, app.registered),
             })
             .collect::<Vec<_>>();
+        let pending = state.pending_launches.iter().copied().collect::<Vec<_>>();
+        decide(&DisplayPolicy {
+            available: true,
+            primary: self.primary,
+            creatable: &self.creatable,
+            extras: &extras,
+            apps: &apps,
+            pending_launches: &pending,
+            now_epoch: wall_epoch(),
+        })
+        .map_err(error)
+    }
+}
+
+impl DisplayBackend {
+    pub(super) fn reserve(
+        &self,
+        requested: Option<DisplayRequest>,
+        context: &OperationContext,
+        owner: &AppOwner,
+    ) -> BackendResult<(PendingPlacement<'_>, Monitor)> {
+        let _transition = self.slot_transitions.lock().map_err(lock_error)?;
+        let inputs = self.policy_inputs(context)?;
+        let mut state = self.state()?;
+        let requested = match requested {
+            Some(DisplayRequest::New) => SlotRequest::New,
+            Some(DisplayRequest::Existing(slot)) => SlotRequest::Slot(slot),
+            None => context
+                .settings
+                .get("BACKSTAGE_DISPLAY")
+                .map(|s| s.parse())
+                .transpose()
+                .map_err(error)?
+                .unwrap_or_else(|| {
+                    let recent = state
+                        .apps
+                        .iter()
+                        .filter(|(id, app)| &app.owner == owner && inputs.live(id, app.registered))
+                        .max_by_key(|(_, app)| app.registered)
+                        .map_or(inputs.primary, |(_, app)| app.slot);
+                    SlotRequest::Slot(recent)
+                }),
+        };
+        let grant = inputs.decide(&state, |policy| policy.grant(requested, actor(owner)))?;
+        let pending = self.hold_placement(&mut state, grant.slot)?;
+        let existing = state.slots.get(&grant.slot).cloned();
+        drop(state);
+        let monitor = self.apply_grant(grant, existing, context, inputs.console_version)?;
+        Ok((pending, monitor))
+    }
+
+    pub(super) fn move_app(
+        &self,
+        id: ProcessIdentity,
+        request: &CommandRequest,
+        args: &Args,
+    ) -> BackendResult<Value> {
+        let requested = args
+            .opt("display")
+            .ok_or_else(|| BackendError::new("move needs --display N or new"))?
+            .parse::<SlotRequest>()
+            .map_err(error)?;
+        let owner = AppOwner::Agent(request.context.session.clone());
+        let _transition = self.slot_transitions.lock().map_err(lock_error)?;
+        let inputs = self.policy_inputs(&request.context)?;
+        let (action, pending, existing, registered) = {
+            let mut state = self.state()?;
+            let action = inputs.decide(&state, |policy| {
+                policy.move_app(id.pid, requested, actor(&owner))
+            })?;
+            let exact = state
+                .apps
+                .get(&id)
+                .ok_or_else(|| BackendError::new("app is no longer managed"))?;
+            if exact.owner != owner || exact.slot != action.from {
+                return Err(BackendError::new("app placement changed before move"));
+            }
+            let registered = exact.registered;
+            let existing = state.slots.get(&action.grant.slot).cloned();
+            let pending = self.hold_placement(&mut state, action.grant.slot)?;
+            (action, pending, existing, registered)
+        };
+
+        let slot = pending.slot;
+        let monitor = self.apply_grant(
+            action.grant,
+            existing,
+            &request.context,
+            inputs.console_version,
+        )?;
+        let mut transfer = self.transfer_app(id)?;
+        let app = transfer.app();
+        if app.registered != registered || app.slot != action.from || !app.native.live() {
+            return Err(BackendError::new("app placement changed before move"));
+        }
+        let moved = app.slot != slot;
+        if moved {
+            app.native.move_to(monitor)?;
+            app.slot = slot;
+            if let Some(display) = self.state()?.slots.get_mut(&action.from) {
+                display.last_used = Instant::now();
+            }
+        }
+        let current = app.native.windows()?;
+        let windows_moved = if moved {
+            current.iter().filter(|window| !window.minimized).count()
+        } else {
+            0
+        };
+        let windows = super::window_summaries(&current, Some(monitor));
+        Ok(
+            json!({"ok": true, "pid": id.pid, "from": action.from, "display": slot, "moved": windows_moved, "windows": windows}),
+        )
+    }
+
+    pub(super) fn close_display(
+        &self,
+        request: &CommandRequest,
+        args: &Args,
+    ) -> BackendResult<Value> {
+        let slot = request
+            .display
+            .ok_or_else(|| BackendError::new("close-display requires a display slot"))?;
+        let owner = AppOwner::Agent(request.context.session.clone());
+        let _transition = self.slot_transitions.lock().map_err(lock_error)?;
+        let inputs = self.policy_inputs(&request.context)?;
+        let (primary, apps, _pending) = {
+            let mut state = self.state()?;
+            let action = inputs.decide(&state, |policy| {
+                policy.close(slot, actor(&owner), args.has("force"))
+            })?;
+            let DisplayClose::RehomeThenClose { primary, pids } = action else {
+                return Ok(
+                    json!({"ok": true, "display": slot, "closed": true, "moved": [], "movedTo": inputs.primary}),
+                );
+            };
+            if !state.busy_apps.is_empty() || state.pending_launches.contains(&primary) {
+                return Err(placement_in_progress());
+            }
+            let apps = state
+                .apps
+                .iter()
+                .filter(|(id, app)| app.slot == slot && pids.contains(&id.pid))
+                .map(|(&id, app)| (id, app.registered))
+                .collect::<Vec<_>>();
+            let pending = self.hold_placement(&mut state, slot)?;
+            (primary, apps, pending)
+        };
+
+        let previous = self.host.monitor(slot)?;
+        let mut moved = Vec::new();
+        let migration = (|| {
+            if !apps.is_empty() {
+                let primary_monitor = self.host.monitor(primary)?;
+                for (id, registered) in apps {
+                    let mut transfer = self.transfer_app(id)?;
+                    let app = transfer.app();
+                    if app.slot != slot || app.registered != registered {
+                        return Err(BackendError::new("app placement changed during close"));
+                    }
+                    if app.native.live() {
+                        app.native.move_to(primary_monitor)?;
+                        app.slot = primary;
+                        moved.push((id, transfer));
+                    }
+                }
+            }
+            if !self.unplug_slot(slot, moved.len(), Some(slot))? {
+                return Err(placement_in_progress());
+            }
+            Ok(())
+        })();
+        if let Err(failure) = migration {
+            let mut rollback = Ok(());
+            for (_, transfer) in &mut moved {
+                let app = transfer.app();
+                let restore = app.native.move_to(previous).map(|()| app.slot = slot);
+                rollback = rollback.and(restore);
+            }
+            return rollback.and(Err(failure));
+        }
+        self.state()?.slots.remove(&slot);
+        Ok(json!({
+            "ok": true, "display": slot, "closed": true, "movedTo": primary,
+            "moved": moved.iter().map(|(id, _)| id.pid).collect::<Vec<_>>()
+        }))
+    }
+
+    fn policy_inputs(&self, context: &OperationContext) -> BackendResult<PolicyInputs> {
+        let console_version = self.host.console_version();
+        if !self.host.health()?.allows_pixels() {
+            return Err(suspended());
+        }
+        let primary = self.host.primary_slot();
         let configured = context
             .settings
             .get("BACKSTAGE_EXTRA_DISPLAYS")
@@ -214,39 +297,80 @@ impl DisplayBackend {
             .available_slots()?
             .into_iter()
             .filter(|slot| configured.contains(slot))
+            .collect();
+        let candidates = self
+            .state()?
+            .apps
+            .iter()
+            .map(|(&id, app)| (id, app.registered, app.native.ownership()))
             .collect::<Vec<_>>();
-        let policy = DisplayPolicy {
-            available: true,
+        let live = candidates
+            .into_iter()
+            .map(|(id, registered, ownership)| {
+                let live = ownership
+                    .members()
+                    .map_or(true, |members| !members.is_empty());
+                (id, (registered, live))
+            })
+            .collect();
+        if self.host.console_version() != console_version {
+            return Err(suspended());
+        }
+        Ok(PolicyInputs {
             primary,
-            creatable: &creatable,
-            extras: &extras,
-            apps: &apps,
-            pending_launches: &[],
-            now_epoch: wall_epoch(),
-        };
-        decide(&policy).map_err(error)
+            console_version,
+            creatable,
+            live,
+        })
     }
 
     fn apply_grant(
         &self,
-        state: &mut State,
         grant: DisplayGrant<'_>,
+        existing: Option<OwnedDisplay>,
         context: &OperationContext,
-    ) -> BackendResult<(u32, Monitor)> {
+        console_version: u64,
+    ) -> BackendResult<Monitor> {
         let slot = grant.slot;
-        let monitor = if grant.create || !state.slots.get(&slot).is_some_and(|slot| slot.plugged) {
-            self.host.plug(slot, context)?
+        let existing = existing.filter(|record| record.plugged && !grant.create);
+        let plugging = existing.is_none();
+        if plugging {
+            let mut state = self.state()?;
+            state.topology_busy = true;
+            advance_epoch(&mut state);
+        }
+        let prepared = if plugging {
+            self.host.plug(slot, context)
         } else {
-            self.host.monitor(slot)?
-        };
+            self.host.monitor(slot)
+        }
+        .map(|monitor| (monitor, self.host.display_version(slot)));
+        let unchanged_console = self.host.console_version() == console_version;
+        let mut state = self.state()?;
+        if plugging {
+            state.topology_busy = false;
+        }
+        let (monitor, version) = prepared?;
+        if let Some(existing) = existing
+            && (monitor != existing.bounds || version.as_ref().ok().copied() != existing.version)
+        {
+            return Err(BackendError::new("hidden display changed before placement"));
+        }
         let record = state.slots.entry(slot).or_insert_with(|| OwnedDisplay {
             context: context.clone(),
             reservation: None,
             last_used: Instant::now(),
             plugged: true,
             bounds: monitor,
+            version: None,
         });
         record.plugged = true;
+        record.bounds = monitor;
+        record.version = version.as_ref().ok().copied();
+        version?;
+        if !unchanged_console {
+            return Err(suspended());
+        }
         if grant.refresh_idle_lease {
             record.last_used = Instant::now();
         }
@@ -260,137 +384,335 @@ impl DisplayBackend {
                 });
             record.reservation = Some((reservation.owner.clone(), until));
         }
-        Ok((slot, monitor))
+        state.console_version.get_or_insert(console_version);
+        Ok(monitor)
     }
 
-    pub(super) fn reap_slots(&self, state: &mut State) -> BackendResult<()> {
-        if !state.suspension.pixels_available() {
-            return Ok(());
-        }
+    pub(super) fn reap_slots(&self) -> BackendResult<()> {
+        let _transition = self.slot_transitions.lock().map_err(lock_error)?;
         let primary = self.host.primary_slot();
         let wall = wall_epoch();
-        let slots = state
-            .slots
-            .iter_mut()
-            .filter_map(|(&slot, record)| {
-                if slot == primary {
-                    return None;
-                }
-                let used = state.apps.values().any(|app| app.slot == slot);
-                if used {
-                    record.last_used = Instant::now();
-                }
-                let reserved = record
-                    .reservation
-                    .as_ref()
-                    .is_some_and(|(_, until)| *until > wall);
-                let grace = record
-                    .context
-                    .settings
-                    .get("BACKSTAGE_EXTRA_DISPLAY_GRACE")
-                    .and_then(|value| value.parse::<u64>().ok())
-                    .map(Duration::from_secs)
-                    .unwrap_or(EXTRA_IDLE_GRACE);
-                (!used && !reserved && record.last_used.elapsed() >= grace).then_some(slot)
-            })
-            .collect::<Vec<_>>();
+        let slots = {
+            let mut state = self.state()?;
+            if !state.pixels_available() {
+                return Ok(());
+            }
+            let used = state.apps.values().map(|app| app.slot).collect::<Vec<_>>();
+            let pending = state.pending_launches.clone();
+            state
+                .slots
+                .iter_mut()
+                .filter_map(|(&slot, record)| {
+                    if slot == primary {
+                        return None;
+                    }
+                    if used.contains(&slot) {
+                        record.last_used = Instant::now();
+                        return None;
+                    }
+                    let reserved = record
+                        .reservation
+                        .as_ref()
+                        .is_some_and(|(_, until)| *until > wall);
+                    let grace = record
+                        .context
+                        .settings
+                        .get("BACKSTAGE_EXTRA_DISPLAY_GRACE")
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .map(Duration::from_secs)
+                        .unwrap_or(EXTRA_IDLE_GRACE);
+                    (!reserved && !pending.contains(&slot) && record.last_used.elapsed() >= grace)
+                        .then_some(slot)
+                })
+                .collect::<Vec<_>>()
+        };
         for slot in slots {
-            self.host.unplug(slot)?;
-            state.slots.remove(&slot);
+            let _pending = {
+                let mut state = self.state()?;
+                if !state.busy_apps.is_empty()
+                    || state.pending_launches.contains(&slot)
+                    || state.apps.values().any(|app| app.slot == slot)
+                {
+                    continue;
+                }
+                self.hold_placement(&mut state, slot)?
+            };
+            if self.unplug_slot(slot, 0, Some(slot))? {
+                self.state()?.slots.remove(&slot);
+            }
         }
         Ok(())
     }
 
-    pub(super) fn update_topology(&self, state: &mut State) -> BackendResult<()> {
-        self.update_topology_at(state, self.started.elapsed())
+    pub(super) fn update_topology(&self) -> BackendResult<()> {
+        self.update_topology_at(self.started.elapsed())
     }
 
-    fn update_topology_at(&self, state: &mut State, now: Duration) -> BackendResult<()> {
-        let health = self.host.health().unwrap_or(DisplayHealth {
+    fn update_topology_at(&self, now: Duration) -> BackendResult<()> {
+        let _transition = self.slot_transitions.lock().map_err(lock_error)?;
+        let before = self.host.console_version();
+        let mut health = self.host.health().unwrap_or(DisplayHealth {
             on_console: false,
             real_display_on: false,
             adapter_ready: false,
             conflicting_layout: false,
         });
-        let transition = state.suspension.observe(now, health);
-        if transition != DisplayTransition::None {
-            state.topology_epoch = state.topology_epoch.wrapping_add(1);
+        let console_version = self.host.console_version();
+        let (transition, available) = {
+            let mut state = self.state()?;
+            let previous = state.console_version.replace(console_version);
+            if before != console_version || previous.is_some_and(|seen| seen != console_version) {
+                // A brief power transition may have happened between health polls.
+                health.real_display_on = false;
+            }
+            let transition = state.suspension.observe(now, health);
+            if transition != DisplayTransition::None {
+                advance_epoch(&mut state);
+            }
+            if transition == DisplayTransition::Resume {
+                if state.busy_apps.is_empty() && state.pending_launches.is_empty() {
+                    state.topology_busy = true;
+                } else {
+                    state.suspension.resume_failed();
+                }
+            }
+            (transition, state.suspension.pixels_available())
+        };
+        if !available {
+            return self.hide_and_unplug();
         }
-        if !state.suspension.pixels_available() {
-            self.hide_and_unplug(state)?;
-        } else if transition == DisplayTransition::Resume {
-            if let Err(failure) = self.resume(state) {
+
+        let result = if transition == DisplayTransition::Resume {
+            self.resume()
+        } else {
+            self.reconcile_slots()
+        }
+        .and_then(|()| {
+            if self.host.console_version() != console_version {
+                return Err(suspended());
+            }
+            Ok(())
+        });
+        {
+            let mut state = self.state()?;
+            state.topology_busy = false;
+            if result.is_err() {
                 state.suspension.resume_failed();
                 state.hidden_for_suspend = false;
-                self.hide_and_unplug(state)?;
-                return Err(failure);
+                advance_epoch(&mut state);
+            } else if transition == DisplayTransition::Resume {
+                state.hidden_for_suspend = false;
             }
-            state.hidden_for_suspend = false;
-        } else if let Err(failure) = self.reconcile_slots(state) {
-            state.suspension.resume_failed();
-            state.topology_epoch = state.topology_epoch.wrapping_add(1);
-            self.hide_and_unplug(state)?;
+        }
+        if let Err(failure) = result {
+            self.hide_and_unplug()?;
             return Err(failure);
         }
         Ok(())
     }
 
-    fn hide_and_unplug(&self, state: &mut State) -> BackendResult<()> {
-        let hides = state
-            .apps
-            .values_mut()
-            .filter(|app| app.native.live())
-            .map(|app| app.native.hide());
-        self.unplug_after_hiding(&mut state.slots, &mut state.hidden_for_suspend, hides)
+    fn hide_and_unplug(&self) -> BackendResult<()> {
+        let (hidden, all_present, apps) = {
+            let state = self.state()?;
+            let apps = state.apps.keys().copied().collect::<Vec<_>>();
+            let all_present = state.busy_apps.is_empty() && state.pending_launches.is_empty();
+            (state.hidden_for_suspend, all_present, apps)
+        };
+        if hidden && all_present {
+            return self.unplug_after_hiding(std::iter::empty());
+        }
+        let hides = apps.into_iter().map(|id| {
+            let Ok(mut transfer) = self.transfer_app(id) else {
+                // A transfer may finish before the next busy check. Retry hiding.
+                return Ok(false);
+            };
+            let app = transfer.app();
+            if app.native.live() {
+                app.native.hide()?;
+            }
+            Ok(true)
+        });
+        self.unplug_after_hiding(std::iter::once(Ok(all_present)).chain(hides))
     }
 
     fn unplug_after_hiding(
         &self,
-        slots: &mut BTreeMap<u32, OwnedDisplay>,
-        hidden: &mut bool,
-        hides: impl Iterator<Item = BackendResult<()>>,
+        hides: impl Iterator<Item = BackendResult<bool>>,
     ) -> BackendResult<()> {
-        if !*hidden {
-            // Keep trying other apps even when one cannot confirm its hide.
-            hides.fold(Ok(()), Result::and)?;
-            *hidden = true;
+        // Keep trying other apps even when one cannot confirm its hide.
+        let mut complete = Ok(true);
+        for hidden in hides {
+            complete = complete.and_then(|all| hidden.map(|hidden| all && hidden));
         }
-        for (slot, record) in slots.iter_mut().filter(|(_, record)| record.plugged) {
-            self.host.unplug(*slot)?;
-            record.plugged = false;
-        }
-        Ok(())
-    }
-
-    fn resume(&self, state: &mut State) -> BackendResult<()> {
-        for (slot, record) in state.slots.iter_mut().filter(|(_, record)| !record.plugged) {
-            record.bounds = self.host.plug(*slot, &record.context)?;
-            record.plugged = true;
-        }
-        for app in state.apps.values_mut().filter(|app| app.native.live()) {
-            let monitor = self.host.monitor(app.slot)?;
-            app.native.resume(monitor)?;
-        }
-        Ok(())
-    }
-
-    fn reconcile_slots(&self, state: &mut State) -> BackendResult<()> {
-        for (&slot, record) in state.slots.iter_mut() {
-            let monitor = self.host.monitor(slot)?;
-            if monitor != record.bounds {
-                state.topology_epoch = state.topology_epoch.wrapping_add(1);
-                for app in state
-                    .apps
-                    .values_mut()
-                    .filter(|app| app.slot == slot && app.native.live())
-                {
-                    app.native.resume(monitor)?;
-                }
-                record.bounds = monitor;
+        let complete = complete?;
+        let slots = {
+            let mut state = self.state()?;
+            if !complete || !state.pending_launches.is_empty() || !state.busy_apps.is_empty() {
+                state.hidden_for_suspend = false;
+                return Ok(());
+            }
+            state.hidden_for_suspend = true;
+            state
+                .slots
+                .iter()
+                .filter_map(|(&slot, record)| record.plugged.then_some(slot))
+                .collect::<Vec<_>>()
+        };
+        for slot in slots {
+            if !self.unplug_slot(slot, 0, None)? {
+                self.state()?.hidden_for_suspend = false;
+                break;
             }
         }
         Ok(())
     }
+
+    fn resume(&self) -> BackendResult<()> {
+        let leases = self.state()?.slots.clone();
+        let mut monitors = BTreeMap::new();
+        for (slot, record) in leases {
+            let monitor = if record.plugged {
+                self.host.monitor(slot)?
+            } else {
+                self.host.plug(slot, &record.context)?
+            };
+            let version = self.host.display_version(slot);
+            {
+                let mut state = self.state()?;
+                if let Some(record) = state.slots.get_mut(&slot) {
+                    record.plugged = true;
+                    record.bounds = monitor;
+                    record.version = version.as_ref().ok().copied();
+                }
+            }
+            version?;
+            monitors.insert(slot, monitor);
+        }
+        self.place_apps(&monitors)?;
+        if !self.host.health()?.allows_pixels() {
+            return Err(suspended());
+        }
+        Ok(())
+    }
+
+    fn reconcile_slots(&self) -> BackendResult<()> {
+        let leases = self.state()?.slots.clone();
+        let mut changed = BTreeMap::new();
+        let mut monitors = BTreeMap::new();
+        for (slot, record) in leases {
+            let monitor = self.host.monitor(slot)?;
+            let version = self.host.display_version(slot)?;
+            if !record.plugged || monitor != record.bounds {
+                monitors.insert(slot, monitor);
+            }
+            if monitors.contains_key(&slot) || Some(version) != record.version {
+                changed.insert(slot, (monitor, version));
+            }
+        }
+        if changed.is_empty() {
+            return Ok(());
+        }
+        if !monitors.is_empty() {
+            {
+                let mut state = self.state()?;
+                if !state.pending_launches.is_empty() || !state.busy_apps.is_empty() {
+                    return Err(placement_in_progress());
+                }
+                state.topology_busy = true;
+                advance_epoch(&mut state);
+            }
+            self.place_apps(&monitors)?;
+        }
+        let mut state = self.state()?;
+        advance_epoch(&mut state);
+        for (slot, (monitor, version)) in changed {
+            if let Some(record) = state.slots.get_mut(&slot) {
+                record.plugged = true;
+                record.bounds = monitor;
+                record.version = Some(version);
+            }
+        }
+        Ok(())
+    }
+
+    fn place_apps(&self, monitors: &BTreeMap<u32, Monitor>) -> BackendResult<()> {
+        let work = {
+            let mut state = self.state()?;
+            if !state.busy_apps.is_empty() || !state.pending_launches.is_empty() {
+                return Err(placement_in_progress());
+            }
+            let apps = state
+                .apps
+                .iter()
+                .filter_map(|(&id, app)| monitors.get(&app.slot).map(|&monitor| (id, monitor)))
+                .collect::<Vec<_>>();
+            apps.into_iter()
+                .map(|(id, monitor)| {
+                    let app = state
+                        .apps
+                        .remove(&id)
+                        .expect("selected app in locked registry");
+                    state.busy_apps.insert(id);
+                    (
+                        AppTransfer {
+                            backend: self,
+                            id,
+                            app: Some(app),
+                        },
+                        monitor,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        for (mut transfer, monitor) in work {
+            let app = transfer.app();
+            if app.native.live() {
+                app.native.resume(monitor)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn unplug_slot(
+        &self,
+        slot: u32,
+        own_transfers: usize,
+        own_placement: Option<u32>,
+    ) -> BackendResult<bool> {
+        {
+            let mut state = self.state()?;
+            if state.busy_apps.len() != own_transfers
+                || state
+                    .pending_launches
+                    .iter()
+                    .any(|&slot| Some(slot) != own_placement)
+            {
+                return Ok(false);
+            }
+            state.unplugging = true;
+            advance_epoch(&mut state);
+            if let Some(record) = state.slots.get_mut(&slot) {
+                record.plugged = false;
+            }
+        }
+        let result = self.host.unplug(slot);
+        let mut state = self.state()?;
+        state.unplugging = false;
+        if result.is_err()
+            && let Some(record) = state.slots.get_mut(&slot)
+        {
+            record.plugged = true;
+        }
+        result.map(|()| true)
+    }
+}
+
+fn advance_epoch(state: &mut State) {
+    state.topology_epoch = state.topology_epoch.wrapping_add(1);
+}
+
+fn placement_in_progress() -> BackendError {
+    BackendError::new("another app placement is in progress")
 }
 
 fn actor(owner: &AppOwner) -> DisplayActor<'_> {
@@ -416,12 +738,14 @@ mod tests {
     use backstage_launch::Window;
     use std::sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     };
 
     #[derive(Default)]
     struct Host {
         console: AtomicBool,
+        version: AtomicU64,
+        lease_version: AtomicU64,
         fail_secondary: AtomicBool,
         slots: Mutex<std::collections::BTreeMap<u32, Monitor>>,
     }
@@ -434,6 +758,17 @@ mod tests {
                 adapter_ready: true,
                 conflicting_layout: false,
             })
+        }
+
+        fn console_version(&self) -> u64 {
+            self.version.load(Ordering::Acquire)
+        }
+
+        fn display_version(&self, _: u32) -> BackendResult<(u64, u64)> {
+            Ok((
+                self.lease_version.load(Ordering::Acquire),
+                self.console_version(),
+            ))
         }
 
         fn available_slots(&self) -> BackendResult<Vec<u32>> {
@@ -492,7 +827,7 @@ mod tests {
         fn execute(
             &self,
             _: &CommandRequest,
-            _: &[Window],
+            _: &crate::windows::display::DisplayScene,
             _: &dyn Cancellation,
         ) -> BackendResult<Value> {
             panic!("this test does not execute desktop commands")
@@ -504,7 +839,10 @@ mod tests {
         fn audio_measurement_available(&self) -> bool {
             false
         }
-        fn mute(&self, _: ProcessIdentity, _: &[u32]) -> BackendResult<Box<dyn ManagedAudio>> {
+        fn mute(
+            &self,
+            _: crate::windows::display::AudioScope,
+        ) -> BackendResult<Box<dyn ManagedAudio>> {
             panic!("this test does not change audio")
         }
     }
@@ -515,7 +853,6 @@ mod tests {
         let host = Arc::new(Host::default());
         host.console.store(true, Ordering::Release);
         let backend = DisplayBackend::new(home.path().into(), host.clone(), None).unwrap();
-        let mut state = backend.state().unwrap();
         let mut context = OperationContext {
             session: "agent".into(),
             ..Default::default()
@@ -524,9 +861,9 @@ mod tests {
             .settings
             .insert("BACKSTAGE_EXTRA_DISPLAYS".into(), "8".into());
         let owner = AppOwner::Agent(context.session.clone());
-        backend.reserve(&mut state, None, &context, &owner).unwrap();
+        backend.reserve(None, &context, &owner).unwrap();
         backend
-            .reserve(&mut state, Some(DisplayRequest::New), &context, &owner)
+            .reserve(Some(DisplayRequest::New), &context, &owner)
             .unwrap();
 
         let mut visible = [true; 2];
@@ -535,35 +872,101 @@ mod tests {
                 return Err(BackendError::new("simulated hide failure"));
             }
             *visible = false;
-            Ok(())
+            Ok(true)
         });
-        let State {
-            slots,
-            hidden_for_suspend,
-            ..
-        } = &mut *state;
-        assert!(
-            backend
-                .unplug_after_hiding(slots, hidden_for_suspend, first_attempt)
-                .is_err()
-        );
+        assert!(backend.unplug_after_hiding(first_attempt).is_err());
         assert_eq!(visible, [true, false]);
-        assert!(!*hidden_for_suspend);
-        assert_eq!(host.slots.lock().unwrap().len(), 2);
-        assert!(slots.values().all(|slot| slot.plugged));
+        {
+            let state = backend.state().unwrap();
+            assert!(!state.hidden_for_suspend);
+            assert_eq!(host.slots.lock().unwrap().len(), 2);
+            assert!(state.slots.values().all(|slot| slot.plugged));
+        }
 
         let retry = visible.iter_mut().map(|visible| {
             *visible = false;
-            Ok(())
+            Ok(true)
         });
-        backend
-            .unplug_after_hiding(slots, hidden_for_suspend, retry)
-            .unwrap();
+        backend.unplug_after_hiding(retry).unwrap();
         assert_eq!(visible, [false, false]);
-        assert!(*hidden_for_suspend);
+        let state = backend.state().unwrap();
+        assert!(state.hidden_for_suspend);
         assert!(host.slots.lock().unwrap().is_empty());
-        assert_eq!(slots.len(), 2);
-        assert!(slots.values().all(|slot| !slot.plugged));
+        assert_eq!(state.slots.len(), 2);
+        assert!(state.slots.values().all(|slot| !slot.plugged));
+    }
+
+    #[test]
+    fn suspension_waits_for_pending_placement_before_unplugging() {
+        let home = tempfile::tempdir().unwrap();
+        let host = Arc::new(Host::default());
+        host.console.store(true, Ordering::Release);
+        let backend = DisplayBackend::new(home.path().into(), host.clone(), None).unwrap();
+        let context = OperationContext {
+            session: "agent".into(),
+            ..Default::default()
+        };
+        let owner = AppOwner::Agent(context.session.clone());
+        let (pending, _) = backend.reserve(None, &context, &owner).unwrap();
+
+        host.console.store(false, Ordering::Release);
+        backend.update_topology_at(Duration::from_secs(1)).unwrap();
+        assert!(!backend.state().unwrap().pixels_available());
+        assert_eq!(host.slots.lock().unwrap().len(), 1);
+
+        drop(pending);
+        backend.update_topology_at(Duration::from_secs(2)).unwrap();
+        assert!(host.slots.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_lease_generation_change_invalidates_the_same_bounds() {
+        let home = tempfile::tempdir().unwrap();
+        let host = Arc::new(Host::default());
+        host.console.store(true, Ordering::Release);
+        let backend = DisplayBackend::new(home.path().into(), host.clone(), None).unwrap();
+        let context = OperationContext {
+            session: "agent".into(),
+            ..Default::default()
+        };
+        let owner = AppOwner::Agent(context.session.clone());
+        let (pending, monitor) = backend.reserve(None, &context, &owner).unwrap();
+        drop(pending);
+        let epoch = backend.state().unwrap().topology_epoch;
+
+        host.lease_version.store(1, Ordering::Release);
+        assert!(backend.reserve(None, &context, &owner).is_err());
+        backend.update_topology_at(Duration::from_secs(1)).unwrap();
+
+        let state = backend.state().unwrap();
+        assert!(state.pixels_available());
+        assert!(state.topology_epoch > epoch);
+        assert_eq!(state.slots.get(&1).unwrap().bounds, monitor);
+        assert_eq!(state.slots.get(&1).unwrap().version, Some((1, 0)));
+    }
+
+    #[test]
+    fn a_short_console_power_change_still_forces_suspension() {
+        let home = tempfile::tempdir().unwrap();
+        let host = Arc::new(Host::default());
+        host.console.store(true, Ordering::Release);
+        let backend = DisplayBackend::new(home.path().into(), host.clone(), None).unwrap();
+        let context = OperationContext {
+            session: "agent".into(),
+            ..Default::default()
+        };
+        let owner = AppOwner::Agent(context.session.clone());
+        backend.reserve(None, &context, &owner).unwrap();
+
+        host.version.store(2, Ordering::Release);
+        backend.update_topology_at(Duration::from_secs(1)).unwrap();
+        assert!(!backend.state().unwrap().pixels_available());
+        assert!(host.slots.lock().unwrap().is_empty());
+
+        backend.update_topology_at(Duration::from_secs(2)).unwrap();
+        backend.update_topology_at(Duration::from_secs(5)).unwrap();
+        assert!(backend.state().unwrap().pixels_available());
+        assert_eq!(host.slots.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -572,7 +975,6 @@ mod tests {
         let host = Arc::new(Host::default());
         host.console.store(true, Ordering::Release);
         let backend = DisplayBackend::new(home.path().into(), host.clone(), None).unwrap();
-        let mut state = backend.state().unwrap();
         let mut context = OperationContext {
             session: "agent".into(),
             ..Default::default()
@@ -581,47 +983,30 @@ mod tests {
             .settings
             .insert("BACKSTAGE_EXTRA_DISPLAYS".into(), "8".into());
         let owner = AppOwner::Agent(context.session.clone());
+        assert_eq!(backend.reserve(None, &context, &owner).unwrap().0.slot, 1);
         assert_eq!(
             backend
-                .reserve(&mut state, None, &context, &owner)
+                .reserve(Some(DisplayRequest::New), &context, &owner)
                 .unwrap()
-                .0,
-            1
-        );
-        assert_eq!(
-            backend
-                .reserve(&mut state, Some(DisplayRequest::New), &context, &owner)
-                .unwrap()
-                .0,
+                .0
+                .slot,
             8
         );
         assert_eq!(host.slots.lock().unwrap().len(), 2);
         host.console.store(false, Ordering::Release);
-        backend
-            .update_topology_at(&mut state, Duration::from_secs(1))
-            .unwrap();
-        assert!(!state.suspension.pixels_available());
+        backend.update_topology_at(Duration::from_secs(1)).unwrap();
+        assert!(!backend.state().unwrap().pixels_available());
         assert!(host.slots.lock().unwrap().is_empty());
         host.console.store(true, Ordering::Release);
         host.fail_secondary.store(true, Ordering::Release);
-        backend
-            .update_topology_at(&mut state, Duration::from_secs(2))
-            .unwrap();
-        assert!(
-            backend
-                .update_topology_at(&mut state, Duration::from_secs(5))
-                .is_err()
-        );
-        assert!(!state.suspension.pixels_available());
+        backend.update_topology_at(Duration::from_secs(2)).unwrap();
+        assert!(backend.update_topology_at(Duration::from_secs(5)).is_err());
+        assert!(!backend.state().unwrap().pixels_available());
         assert!(host.slots.lock().unwrap().is_empty());
         host.fail_secondary.store(false, Ordering::Release);
-        backend
-            .update_topology_at(&mut state, Duration::from_secs(6))
-            .unwrap();
-        backend
-            .update_topology_at(&mut state, Duration::from_secs(9))
-            .unwrap();
-        assert!(state.suspension.pixels_available());
+        backend.update_topology_at(Duration::from_secs(6)).unwrap();
+        backend.update_topology_at(Duration::from_secs(9)).unwrap();
+        assert!(backend.state().unwrap().pixels_available());
         assert_eq!(host.slots.lock().unwrap().len(), 2);
     }
 }

@@ -64,6 +64,7 @@ pub struct Daemon {
 
 pub enum Output {
     Json(Value),
+    Text(String),
     Log { path: PathBuf, lines: u64 },
 }
 

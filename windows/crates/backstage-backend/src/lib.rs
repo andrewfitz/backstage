@@ -5,9 +5,13 @@ use std::{collections::BTreeMap, fmt, path::PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+mod authority;
 mod routing;
 pub mod tray;
 
+pub use authority::{
+    DisplayBounds, OperationAuthority, ProcessAuthority, ProcessIdentity, WindowIdentity,
+};
 pub use backstage_core::settings::{BackendMode, Mode as RequestedMode};
 pub use routing::{LaunchSelection, select_backend};
 

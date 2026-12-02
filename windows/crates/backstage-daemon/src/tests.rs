@@ -124,6 +124,9 @@ impl Backend for Fixture {
             }
             panic!("wait did not receive shutdown cancellation");
         }
+        if request.command == "tree" && !request.argv.iter().any(|arg| arg == "--json") {
+            return Ok(Value::String("[0] Window".into()));
+        }
         Ok(json!({"ok": true, "windows": []}))
     }
 
@@ -148,7 +151,7 @@ fn request(home: &Path, args: &[&str]) -> Request {
 fn dispatch(daemon: &Daemon, home: &Path, args: &[&str]) -> BackendResult<Value> {
     match daemon.dispatch(&request(home, args), &|| false)? {
         Output::Json(value) => Ok(value),
-        Output::Log { .. } => panic!("unexpected log result"),
+        Output::Text(_) | Output::Log { .. } => panic!("unexpected text result"),
     }
 }
 
@@ -183,6 +186,27 @@ fn auto_send_settings_describe_the_in_place_windows_behavior() {
     .unwrap();
     assert_eq!(response["autoSend"][0]["relaunch"], false);
     assert!(response.get("note").is_none());
+}
+
+#[test]
+fn accessibility_tree_preserves_plain_text_and_json_output() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = Daemon::new(
+        home.path().into(),
+        false,
+        Some(Fixture::new(BackendMode::Display, None)),
+        None,
+        Arc::new(TestPlatform),
+        || {},
+    )
+    .unwrap();
+    dispatch(&daemon, home.path(), &["launch", "editor.exe"]).unwrap();
+    let plain = daemon
+        .dispatch(&request(home.path(), &["tree"]), &|| false)
+        .unwrap();
+    assert!(matches!(plain, Output::Text(text) if text == "[0] Window"));
+    let json = dispatch(&daemon, home.path(), &["tree", "--json"]).unwrap();
+    assert!(json.is_object());
 }
 
 #[test]
