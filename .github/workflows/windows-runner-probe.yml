@@ -1,0 +1,29 @@
+name: Windows runner capabilities
+
+on:
+  push:
+    branches: ['win/main']
+    paths:
+      - '.github/workflows/windows-runner-probe.yml'
+      - 'windows/tests/*Probe*'
+      - 'windows/fixtures/winforms/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-latest, windows-11-arm]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Collect E14 evidence
+        shell: pwsh
+        run: ./windows/tests/Invoke-RunnerProbe.ps1
