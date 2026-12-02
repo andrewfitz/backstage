@@ -4,7 +4,7 @@ mod journal;
 
 use crate::{DriverIdentity, Session};
 use anyhow::{Context, Result, bail, ensure};
-use ccd::{Config, status, verify_gdi};
+use ccd::{Config, TopologyLock, status, verify_gdi};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -179,7 +179,7 @@ impl Path {
 }
 
 impl Snapshot {
-    fn owned(&self, instance: &str) -> Result<BTreeMap<u8, &Path>> {
+    fn adapter_slots(&self, instance: &str) -> Result<BTreeMap<u8, &Path>> {
         let mut owned = BTreeMap::new();
         for path in &self.paths {
             if let Some(slot) = path.slot(instance)? {
@@ -204,24 +204,46 @@ impl Snapshot {
         Ok(false)
     }
 
+    fn separate_desktop(&self, path: &Path) -> bool {
+        self.paths.iter().all(|other| {
+            std::ptr::eq(path, other)
+                || (path.source != other.source
+                    && !path.gdi_name.eq_ignore_ascii_case(&other.gdi_name)
+                    && !path.bounds.overlaps(other.bounds)
+                    && (path.clone_group.is_none() || path.clone_group != other.clone_group))
+        })
+    }
+
     fn independent(&self, path: &Path) -> bool {
-        (path.bounds.x, path.bounds.y) != (0, 0)
-            && self.paths.iter().all(|other| {
-                std::ptr::eq(path, other)
-                    || (path.source != other.source
-                        && !path.gdi_name.eq_ignore_ascii_case(&other.gdi_name)
-                        && !path.bounds.overlaps(other.bounds)
-                        && (path.clone_group.is_none() || path.clone_group != other.clone_group))
-            })
+        (path.bounds.x, path.bounds.y) != (0, 0) && self.separate_desktop(path)
+    }
+
+    fn leased_slots(&self, instance: &str, expected: &[u8]) -> Result<BTreeMap<u8, &Path>> {
+        let requested: BTreeSet<u8> = expected.iter().copied().collect();
+        ensure!(
+            requested.len() == expected.len(),
+            "A Backstage lease slot was requested twice"
+        );
+        let selected: BTreeMap<_, _> = self
+            .adapter_slots(instance)?
+            .into_iter()
+            .filter(|(slot, _)| requested.contains(slot))
+            .collect();
+        ensure!(
+            selected.len() == requested.len(),
+            "A leased Backstage slot is inactive"
+        );
+        Ok(selected)
+    }
+
+    fn protected<'a>(&'a self, targets: &'a BTreeSet<Endpoint>) -> impl Iterator<Item = &'a Path> {
+        self.paths
+            .iter()
+            .filter(|path| !targets.contains(&path.target))
     }
 
     fn validate(&self, instance: &str, expected: &[u8]) -> Result<BTreeMap<u8, &Path>> {
-        let owned = self.owned(instance)?;
-        let requested: BTreeSet<u8> = expected.iter().copied().collect();
-        ensure!(
-            requested.len() == expected.len() && owned.keys().copied().eq(requested),
-            "Active Backstage slots differ from the daemon's leases"
-        );
+        let owned = self.leased_slots(instance, expected)?;
         ensure!(
             self.physical_console(instance)?,
             "No verified physical console display"
@@ -291,6 +313,41 @@ impl ResumeGate {
 /// Opaque CCD observation taken immediately before plugging a monitor.
 pub struct Baseline(Snapshot);
 
+impl Baseline {
+    fn repairs(
+        &self,
+        current: &Snapshot,
+        instance: &str,
+        owned: &BTreeMap<u8, &Path>,
+        targets: &BTreeSet<Endpoint>,
+    ) -> Result<Vec<journal::Repair>> {
+        let prior = self.0.adapter_slots(instance)?;
+        let mut new_slots = 0;
+        for (slot, path) in owned {
+            if let Some(previous) = prior.get(slot) {
+                ensure!(
+                    previous.target == path.target && previous.monitor_path == path.monitor_path,
+                    "An existing Backstage slot changed identity during plug"
+                );
+            } else {
+                new_slots += 1;
+            }
+        }
+        ensure!(
+            new_slots > 0,
+            "No new leased Backstage slot appeared during plug"
+        );
+        journal::plug_repairs(&self.0, current, instance, targets)
+    }
+}
+
+/// One independent physical desktop region verified against GDI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PhysicalMonitor {
+    pub bounds: Rect,
+    pub primary: bool,
+}
+
 /// Equality covers the observed CCD identity and mode of all active paths.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedLayout {
@@ -337,6 +394,30 @@ impl Topology {
             .physical_console(driver.instance_id())
     }
 
+    /// Enumerate usable physical targets even when an unrelated owned slot is
+    /// inactive or unsafe. A source shared with any other target is excluded.
+    pub fn physical_monitors(&self, driver: &DriverIdentity) -> Result<Vec<PhysicalMonitor>> {
+        require_console()?;
+        let snapshot = Config::active()?.snapshot()?;
+        let mut monitors = Vec::new();
+        for path in &snapshot.paths {
+            if !path
+                .adapter_instance
+                .eq_ignore_ascii_case(driver.instance_id())
+                && path.physical()
+                && snapshot.separate_desktop(path)
+                && verify_gdi(path)?
+            {
+                monitors.push(PhysicalMonitor {
+                    bounds: path.bounds,
+                    primary: (path.bounds.x, path.bounds.y) == (0, 0),
+                });
+            }
+        }
+        require_console()?;
+        Ok(monitors)
+    }
+
     pub fn verify(&self, driver: &DriverIdentity, expected_slots: &[u8]) -> Result<VerifiedLayout> {
         require_console()?;
         let snapshot = Config::active()?.snapshot()?;
@@ -360,27 +441,17 @@ impl Topology {
             "No leased Backstage slots to place"
         );
         require_console()?;
+        let _ccd_lock = TopologyLock::acquire()?;
+        require_console()?;
         let mut journal = journal::Guard::open(&self.journal_path)?;
         journal.require_clear()?;
         let instance = driver.instance_id();
         let mut config = Config::active()?;
         let initial = config.snapshot()?;
         let owned = initial.validate(instance, expected_slots)?;
+        let targets = owned.values().map(|path| path.target).collect();
         let repairs = match baseline {
-            Some(baseline) => {
-                let prior = baseline.0.owned(instance)?;
-                ensure!(
-                    prior.len() < owned.len()
-                        && prior.iter().all(|(slot, path)| {
-                            owned.get(slot).is_some_and(|current| {
-                                current.target == path.target
-                                    && current.monitor_path == path.monitor_path
-                            })
-                        }),
-                    "Backstage topology does not match the plug transaction"
-                );
-                journal::plug_repairs(&baseline.0, &initial, instance)?
-            }
+            Some(baseline) => baseline.repairs(&initial, instance, &owned, &targets)?,
             None => Vec::new(),
         };
         let mut repaired = initial.clone();
@@ -389,9 +460,7 @@ impl Topology {
             repaired.move_source(repair.source(), repair.destination);
         }
         let obstacles: Vec<Rect> = repaired
-            .paths
-            .iter()
-            .filter(|path| !path.adapter_instance.eq_ignore_ascii_case(instance))
+            .protected(&targets)
             .map(|path| path.bounds)
             .collect();
         let hidden: Vec<&Path> = owned.values().copied().collect();
@@ -439,7 +508,7 @@ impl Topology {
                         continue;
                     }
                     status(validation).context("Validate Backstage placement")?;
-                    journal.prepare(instance, &repairs)?;
+                    journal.prepare(instance, expected_slots, &initial, &repairs)?;
                     require_console()?;
                     ensure!(
                         Config::active()?.snapshot()? == initial,
@@ -457,6 +526,7 @@ impl Topology {
                     Config::saved()?.snapshot()? == desired,
                     "Saved CCD topology differs from placement"
                 );
+                require_console()?;
                 journal.finish()?;
                 return Ok(verified);
             }
@@ -468,14 +538,12 @@ impl Topology {
     /// source group is still active. Call after releasing and unplugging the slots.
     pub fn recover(&self, driver: &DriverIdentity) -> Result<()> {
         require_console()?;
+        let _ccd_lock = TopologyLock::acquire()?;
+        require_console()?;
         let mut journal = journal::Guard::open(&self.journal_path)?;
         let instance = driver.instance_id();
         let mut config = Config::active()?;
         let current = config.snapshot()?;
-        ensure!(
-            current.owned(instance)?.is_empty(),
-            "Unplug Backstage displays before layout recovery"
-        );
         ensure!(
             current.physical_console(instance)?,
             "No verified physical console display"
@@ -507,6 +575,10 @@ impl Topology {
             ensure!(
                 Config::active()?.snapshot()? == desired,
                 "CCD changed during recovery"
+            );
+            ensure!(
+                Config::saved()?.snapshot()? == desired,
+                "Saved CCD topology differs from layout recovery"
             );
         }
         journal.finish()

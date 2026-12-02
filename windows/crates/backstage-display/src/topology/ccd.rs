@@ -6,6 +6,36 @@ use std::mem::size_of;
 use windows::Win32::Devices::Display::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+use windows::core::{Error, w};
+
+// CCD state is shared across all homes in the interactive Windows session.
+pub(super) struct TopologyLock(HANDLE);
+
+impl TopologyLock {
+    pub fn acquire() -> Result<Self> {
+        let name = w!(r"Local\BackstageDisplay-75af3b33-656e-4d8b-b70a-2b58b93ebb38");
+        let handle = unsafe { CreateMutexW(None, false, name) }.context("Open CCD write mutex")?;
+        match unsafe { WaitForSingleObject(handle, 5_000) } {
+            WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Self(handle)),
+            status => {
+                let error = Error::from_thread();
+                let _ = unsafe { CloseHandle(handle) };
+                if status == WAIT_TIMEOUT {
+                    bail!("Timed out waiting for another Backstage home to release CCD");
+                }
+                Err(error).context("Acquire CCD write mutex")
+            }
+        }
+    }
+}
+
+impl Drop for TopologyLock {
+    fn drop(&mut self) {
+        let _ = unsafe { ReleaseMutex(self.0) };
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
 
 const READ_FLAGS: QUERY_DISPLAY_CONFIG_FLAGS =
     QUERY_DISPLAY_CONFIG_FLAGS(QDC_VIRTUAL_MODE_AWARE.0 | QDC_VIRTUAL_REFRESH_RATE_AWARE.0);

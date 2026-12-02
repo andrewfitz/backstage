@@ -36,7 +36,7 @@ fn owned_extended_slots_require_distinct_identity_and_desktop() {
             path("driver", 3, 3, rect(200, 158)),
         ],
     };
-    assert_eq!(snapshot.owned("DRIVER").unwrap().len(), 2);
+    assert_eq!(snapshot.adapter_slots("DRIVER").unwrap().len(), 2);
     assert!(snapshot.independent(&snapshot.paths[2]));
     snapshot.paths[2].bounds = snapshot.paths[1].bounds;
     assert!(!snapshot.independent(&snapshot.paths[2]));
@@ -44,7 +44,7 @@ fn owned_extended_slots_require_distinct_identity_and_desktop() {
     snapshot.paths[2].source = snapshot.paths[0].source;
     assert!(!snapshot.independent(&snapshot.paths[2]));
     snapshot.paths[2].edid = None;
-    assert!(snapshot.owned("driver").is_err());
+    assert!(snapshot.adapter_slots("driver").is_err());
 }
 
 #[test]
@@ -81,7 +81,7 @@ fn repairs_only_positions_and_retries_when_the_observed_group_matches() {
     };
     let mut after = before.clone();
     after.move_source((1, 2), (100, 1));
-    let repairs = journal::plug_repairs(&before, &after, "driver").unwrap();
+    let repairs = journal::plug_repairs(&before, &after, "driver", &BTreeSet::new()).unwrap();
     assert_eq!(repairs.len(), 1);
     assert_eq!(repairs[0].destination, (100, 0));
 
@@ -89,7 +89,7 @@ fn repairs_only_positions_and_retries_when_the_observed_group_matches() {
     let file = temp.path().join("layout.json");
     {
         let mut guard = journal::Guard::open(&file).unwrap();
-        guard.prepare("driver", &repairs).unwrap();
+        guard.prepare("driver", &[3], &after, &repairs).unwrap();
     }
     let mut guard = journal::Guard::open(&file).unwrap();
     assert!(guard.require_clear().is_err());
@@ -97,7 +97,7 @@ fn repairs_only_positions_and_retries_when_the_observed_group_matches() {
     assert!(guard.applicable("driver", &before).unwrap().is_empty());
     after.paths[1].mode = serde_json::json!({"refresh": [120, 1]});
     assert!(guard.applicable("driver", &after).unwrap().is_empty());
-    assert!(journal::plug_repairs(&before, &after, "driver").is_err());
+    assert!(journal::plug_repairs(&before, &after, "driver", &BTreeSet::new()).is_err());
     guard.finish().unwrap();
     assert!(guard.require_clear().is_ok());
 }
@@ -111,7 +111,7 @@ fn never_repairs_shared_physical_and_unowned_virtual_source() {
     };
     let mut after = before.clone();
     after.move_source((1, 1), (100, 0));
-    assert!(journal::plug_repairs(&before, &after, "driver").is_err());
+    assert!(journal::plug_repairs(&before, &after, "driver", &BTreeSet::new()).is_err());
 }
 
 #[test]
@@ -123,4 +123,69 @@ fn console_recovery_requires_three_continuous_seconds() {
     assert!(!gate.observe(start + Duration::from_secs(3), false));
     assert!(!gate.observe(start + Duration::from_secs(4), true));
     assert!(gate.observe(start + Duration::from_secs(7), true));
+}
+
+#[test]
+fn sibling_home_is_an_immutable_obstacle_and_does_not_block_recovery() {
+    let physical = path("user", 9, 9, rect(0, 0));
+    let sibling = path("driver", 2, 2, rect(100, 0));
+    let leased = path("driver", 1, 1, rect(-100, 0));
+    let before = Snapshot {
+        paths: vec![physical, sibling.clone(), path("user", 8, 8, rect(200, 0))],
+    };
+    let baseline = Baseline(before.clone());
+    let mut current = before.clone();
+    current.paths.push(leased);
+    let selected = current.leased_slots("driver", &[1]).unwrap();
+    assert_eq!(selected.keys().copied().collect::<Vec<_>>(), [1]);
+    assert!(current.leased_slots("driver", &[3]).is_err());
+    assert!(current.leased_slots("driver", &[1, 1]).is_err());
+    let targets = selected.values().map(|path| path.target).collect();
+    let obstacles: Vec<_> = current
+        .protected(&targets)
+        .map(|path| path.bounds)
+        .collect();
+    assert!(obstacles.contains(&sibling.bounds));
+    assert!(!candidates(selected[&1].bounds, &obstacles, 1).contains(&(100, 79)));
+    assert!(
+        baseline
+            .repairs(&current, "driver", &selected, &targets)
+            .unwrap()
+            .is_empty()
+    );
+
+    let mut shifted = current.clone();
+    shifted.paths[1].bounds.y += 1;
+    let owned = shifted.leased_slots("driver", &[1]).unwrap();
+    assert!(
+        baseline
+            .repairs(&shifted, "driver", &owned, &targets)
+            .is_err()
+    );
+    shifted.paths[1] = sibling;
+    shifted.paths[1].mode = serde_json::json!({"refresh": [120, 1]});
+    let owned = shifted.leased_slots("driver", &[1]).unwrap();
+    assert!(
+        baseline
+            .repairs(&shifted, "driver", &owned, &targets)
+            .is_err()
+    );
+
+    let mut shifted = current;
+    shifted.move_source((1, 8), (200, 1));
+    let owned = shifted.leased_slots("driver", &[1]).unwrap();
+    let repairs = baseline
+        .repairs(&shifted, "driver", &owned, &targets)
+        .unwrap();
+    assert_eq!(repairs.len(), 1);
+
+    let journal_dir = tempfile::tempdir().unwrap();
+    let file = journal_dir.path().join("layout.json");
+    let mut guard = journal::Guard::open(&file).unwrap();
+    guard.prepare("driver", &[1], &shifted, &repairs).unwrap();
+    assert!(guard.applicable("driver", &shifted).is_err());
+    shifted.paths.pop();
+    assert_eq!(guard.applicable("driver", &shifted).unwrap().len(), 1);
+    shifted.paths[1].bounds.y += 1;
+    assert!(guard.applicable("driver", &shifted).unwrap().is_empty());
 }
