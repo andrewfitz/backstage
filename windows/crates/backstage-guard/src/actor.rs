@@ -1,4 +1,6 @@
 use crate::PauseReason;
+#[cfg(all(windows, feature = "e3-probe"))]
+use crate::WindowIdentity;
 use backstage_launch::{Monitor, ProcessIdentity, Window};
 use std::sync::{
     Arc,
@@ -7,6 +9,16 @@ use std::sync::{
 
 #[cfg(windows)]
 mod native;
+#[cfg(feature = "e3-probe")]
+mod timing;
+#[cfg(feature = "e3-probe")]
+pub use timing::{CursorTrial, CursorTrialError};
+
+#[cfg(all(windows, feature = "e3-probe"))]
+struct ProbeScope {
+    sink: crate::WindowIdentity,
+    timing: CursorTrial,
+}
 
 const MAX_SLOTS: usize = 8;
 const MAX_WINDOWS: usize = 64;
@@ -89,12 +101,33 @@ impl GuardActor {
         validate(&scope)?;
         #[cfg(windows)]
         {
-            native::Actor::start(scope).map(|native| Self { native })
+            native::Actor::start(
+                scope,
+                #[cfg(feature = "e3-probe")]
+                None,
+            )
+            .map(|native| Self { native })
         }
         #[cfg(not(windows))]
         {
             Err(PauseReason::ObservationUnavailable)
         }
+    }
+
+    /// Attach bounded timing for the private E3 commissioning probe.
+    #[cfg(all(windows, feature = "e3-probe"))]
+    pub fn start_e3(
+        scope: GuardScope,
+        sink_hwnd: usize,
+        sink_process: ProcessIdentity,
+        timing: CursorTrial,
+    ) -> Result<Self, PauseReason> {
+        validate(&scope)?;
+        let sink = WindowIdentity {
+            hwnd: sink_hwnd,
+            process: sink_process,
+        };
+        native::Actor::start(scope, Some(ProbeScope { sink, timing })).map(|native| Self { native })
     }
 
     pub fn status(&self) -> GuardActorStatus {

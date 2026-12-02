@@ -561,6 +561,39 @@ pub fn execute() -> Result<()> {
             )
         }
         [mode, device @ ..] if mode == "inspect" && device.len() == 3 => inspect(&pin(device)),
+        #[cfg(feature = "e3-probe")]
+        [
+            mode,
+            name,
+            guid,
+            mac,
+            path,
+            instance,
+            class,
+            directory,
+            case,
+            phase,
+        ] if mode == "e3-owned" => {
+            ensure!(
+                instance.eq_ignore_ascii_case(backstage_driver_setup::INSTANCE_ID),
+                "E3 requires the exact Backstage trial devnode"
+            );
+            let guest = GuestPin {
+                name: name.clone(),
+                machine_guid: guid.clone(),
+                mac: mac.clone(),
+            };
+            guest.verify()?;
+            Session::read()?.require_console()?;
+            crate::e3::verify_stage()?;
+            let _lock = ExperimentLock::acquire()?;
+            let device = DevicePin {
+                path: path.clone(),
+                instance: instance.clone(),
+                class: class.clone(),
+            };
+            crate::production::e3_owned(&guest, &device, directory.as_ref(), case, phase)
+        }
         [mode, rest @ ..]
             if (mode == "e2" && rest.len() == 10)
                 || (mode == "production-e2" && rest.len() == 11) =>

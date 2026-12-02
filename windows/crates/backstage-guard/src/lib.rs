@@ -10,6 +10,8 @@ use backstage_launch::{Monitor, ProcessIdentity, Window};
 use std::fmt;
 
 mod actor;
+#[cfg(feature = "e3-probe")]
+pub use actor::{CursorTrial, CursorTrialError};
 pub use actor::{
     GuardActor, GuardActorStatus, GuardLease, GuardScope, GuardSlot, ManagedIntrusion,
 };
