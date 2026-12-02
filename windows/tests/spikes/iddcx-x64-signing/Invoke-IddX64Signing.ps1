@@ -18,6 +18,8 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot '..\iddcx-sample\IddSample.Device.ps1')
+. (Join-Path $PSScriptRoot 'IddSample.Trust.ps1')
 
 $expectedMac = $ExpectedMacAddress -replace '[:-]'
 $computer = Get-CimInstance -ClassName Win32_ComputerSystem
@@ -66,7 +68,7 @@ $captureKey = Join-Path $graphicsKey 'IddCxFrameCapture'
 function Save-State {
     $temporary = "$statePath.tmp"
     $state | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $temporary -Encoding UTF8
-    if ([IO.File]::Exists($statePath)) { [IO.File]::Replace($temporary, $statePath, $null) }
+    if ([IO.File]::Exists($statePath)) { [IO.File]::Replace($temporary, $statePath, [NullString]::Value) }
     else { [IO.File]::Move($temporary, $statePath) }
 }
 
@@ -104,26 +106,23 @@ function Remove-TrialPackage {
     Save-State
 }
 
-function Remove-TrialTrust {
-    foreach ($store in 'Root', 'TrustedPublisher') {
-        $entry = "Cert:\LocalMachine\$store\$($state.thumbprint)"
-        if (Test-Path -LiteralPath $entry) { Remove-Item -LiteralPath $entry }
-    }
+function Remove-TrialDevice {
+    if (-not $state.deviceInstance) { return }
+    Remove-SamplePnpInstance -InstanceId $state.deviceInstance
+    $state.deviceInstance = $null
+    Save-State
 }
 
 function Test-Frames($instance, [string]$captureDirectory) {
     $deadline = [DateTime]::UtcNow.AddSeconds(60)
     do {
         $targets = @([BackstageE0.Native]::ActiveTargets())
-        $target = $targets | Where-Object {
-            -not $_.IsCloned -and ($_.Bounds.X -ne 0 -or $_.Bounds.Y -ne 0) -and
-            $_.Bounds.Width -ge 384 -and $_.Bounds.Height -ge 384 -and
-            [BackstageE0.Native]::GetDeviceInstanceId($_.AdapterPath) -eq $instance
-        } | Select-Object -First 1
+        $target = Get-OnlyExtendedSampleTarget -InstanceId $instance -Targets $targets
         if ($target) { break }
         Start-Sleep -Milliseconds 500
     } while ([DateTime]::UtcNow -lt $deadline)
-    if (-not $target) { throw 'No extended display path belongs to the sample device.' }
+    $result.activeTargets = $targets
+    if (-not $target) { throw 'The sample needs exactly one active target, extended and non-primary.' }
     if ($targets | Where-Object { $_.BaseTechnology -in 15, 16, 17 -and $_.AdapterLuid -ne $target.AdapterLuid }) {
         throw 'Another indirect adapter is active.'
     }
@@ -133,6 +132,7 @@ function Test-Frames($instance, [string]$captureDirectory) {
     try {
         $window.Show()
         foreach ($phase in 0, 1) {
+            Assert-SampleTargetUnchanged -Target $target -InstanceId $instance
             $window.PaintFrame($phase)
             Set-ItemProperty -LiteralPath $captureKey -Name TriggerUniqueness -Value ($phase + 1)
             $deadline = [DateTime]::UtcNow.AddSeconds(15)
@@ -164,6 +164,7 @@ function Test-Frames($instance, [string]$captureDirectory) {
             $result.frames += $matchedFrame
             $lastFrame = $matchedFrame
         }
+        Assert-SampleTargetUnchanged -Target $target -InstanceId $instance
     } finally { $window.Dispose() }
 }
 
@@ -228,6 +229,8 @@ try {
             dllSha256 = (Get-FileHash -LiteralPath (Join-Path $packagePath "$driverName.dll")).Hash
             catSha256 = (Get-FileHash -LiteralPath (Join-Path $packagePath "$driverName.cat")).Hash
             publishedInf = $null
+            deviceInstance = $null
+            trustedStores = @()
         }
         Save-State
         Write-Host "Prepared x64 package and removed its private key. State: $statePath"
@@ -244,20 +247,31 @@ try {
         $certificate.NotAfter.ToUniversalTime().Ticks -ne $state.endsUtcTicks) {
         throw 'Trial certificate does not match the recorded signer.'
     }
+    # Older trial state did not record certificate or device ownership.
+    if (-not $state.PSObject.Properties['deviceInstance']) { $state | Add-Member -NotePropertyName deviceInstance -NotePropertyValue $null }
+    if (-not $state.PSObject.Properties['trustedStores']) { $state | Add-Member -NotePropertyName trustedStores -NotePropertyValue @() }
+    if (@($state.trustedStores | Where-Object { $_ -notin $trialTrustStores }).Count) {
+        throw 'Trial metadata lists an unexpected certificate store.'
+    }
+    $state.trustedStores = @($trialTrustStores | Where-Object { $_ -in $state.trustedStores })
 
     if ($Mode -eq 'Cleanup') {
-        Remove-TrialPackage
-        Remove-TrialTrust
-        if (Test-Path -LiteralPath $captureKey) {
-            $folder = Get-ItemPropertyValue -LiteralPath $captureKey -Name CaptureFolder
-            if ($folder.StartsWith($trial.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
-                if ((Get-ItemPropertyValue -LiteralPath $graphicsKey -Name IddCxDebugCtrl -ErrorAction SilentlyContinue) -eq 0x2200) {
-                    Remove-ItemProperty -LiteralPath $graphicsKey -Name IddCxDebugCtrl
+        $cleanupErrors = @(Invoke-TrialCleanup -Stores $state.trustedStores)
+        try {
+            if (Test-Path -LiteralPath $captureKey) {
+                $folder = Get-ItemPropertyValue -LiteralPath $captureKey -Name CaptureFolder
+                if ($folder.StartsWith($trial.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
+                    if ((Get-ItemPropertyValue -LiteralPath $graphicsKey -Name IddCxDebugCtrl -ErrorAction SilentlyContinue) -eq 0x2200) {
+                        Remove-ItemProperty -LiteralPath $graphicsKey -Name IddCxDebugCtrl
+                    }
+                    Remove-Item -LiteralPath $captureKey
                 }
-                Remove-Item -LiteralPath $captureKey
             }
+        } catch {
+            $cleanupErrors += "Remove trial capture settings: $($_.Exception.Message)"
         }
-        Write-Host 'Removed the trial package and signer trust.'
+        if ($cleanupErrors.Count) { throw ($cleanupErrors -join [Environment]::NewLine) }
+        Write-Host 'The recorded trial device, package and signer entries are absent.'
         return
     }
 
@@ -285,6 +299,7 @@ try {
     if ($previousDpi -eq [IntPtr]::Zero) { throw 'Cannot set per-monitor DPI awareness.' }
 
     $available = @(Staged-Samples)
+    if ($state.deviceInstance) { throw 'A previous trial recorded a sample device. Run Cleanup first.' }
     if ($Mode -eq 'ExpiredLoad') {
         Assert-StagedOwnership
         if ($available.Count -ne 1 -or $available[0].Driver -ne $state.publishedInf) { throw 'Other sample packages are present.' }
@@ -297,6 +312,7 @@ try {
         $_.HardwareID -icontains 'IddSampleDriver' -or $_.HardwareID -icontains 'ROOT\IddSampleDriver'
     })
     if ($present.Count) { throw 'A sample device is already present.' }
+    $previousInstances = @(Get-SamplePnpInstances | Select-Object -ExpandProperty InstanceId)
 
     $run = Join-Path $trial "$Mode-$([guid]::NewGuid().ToString('N'))"
     $captureDirectory = Join-Path $run 'capture'
@@ -334,17 +350,20 @@ try {
     }
 
     $device = $null
+    $cleanupStores = [Collections.Generic.List[string]]::new()
+    $keepTrustForReinstall = $false
     $captureOn = $debugOn = $false
     $startedAt = Get-Date
     try {
-        foreach ($store in 'Root', 'TrustedPublisher') {
-            $entry = "Cert:\LocalMachine\$store\$($state.thumbprint)"
-            if ($Mode -in 'ExpiredLoad', 'ExpiredReinstall') {
-                if (-not (Test-Path -LiteralPath $entry)) { throw 'The original signer trust is missing.' }
-            } else {
-                if (Test-Path -LiteralPath $entry) { throw 'This signer is already trusted. Run Cleanup first.' }
-                Import-Certificate -FilePath $certificatePath -CertStoreLocation "Cert:\LocalMachine\$store" | Out-Null
+        if ($Mode -in 'ExpiredLoad', 'ExpiredReinstall') {
+            foreach ($store in $state.trustedStores) { $cleanupStores.Add($store) }
+            if ($cleanupStores.Count -ne $trialTrustStores.Count -or
+                @(Get-ExistingTrialTrustStores -Stores $cleanupStores).Count -ne $trialTrustStores.Count) {
+                throw 'The original recorded signer trust is missing. Use a retained trial created by this script.'
             }
+            $keepTrustForReinstall = $Mode -eq 'ExpiredLoad'
+        } else {
+            Add-TrialTrust -AcquiredStores $cleanupStores
         }
         $signature = Get-AuthenticodeSignature -LiteralPath (Join-Path $packagePath "$driverName.cat")
         $result.catalogTrust = $signature.Status.ToString()
@@ -369,6 +388,9 @@ try {
         $debugOn = $true
 
         $device = [BackstageE0.SampleDevice]::new()
+        Assert-NewSamplePnpInstance -InstanceId $device.InstanceId -PreviousInstances $previousInstances
+        $state.deviceInstance = $device.InstanceId
+        Save-State
         $result.device = $device.InstanceId
         $deadline = [DateTime]::UtcNow.AddSeconds(20)
         do {
@@ -399,27 +421,31 @@ try {
             catch { $result.cleanupErrors += $_.Exception.Message }
         }
         if ($device) {
-            try {
-                $device.Dispose()
-                $deadline = [DateTime]::UtcNow.AddSeconds(15)
-                do {
-                    $remaining = Get-PnpDevice -PresentOnly -InstanceId $device.InstanceId -ErrorAction SilentlyContinue
-                    if (-not $remaining) { break }
-                    Start-Sleep -Milliseconds 250
-                } while ([DateTime]::UtcNow -lt $deadline)
-                if ($remaining) { throw "The sample devnode is still present: $($device.InstanceId)" }
-            } catch { $result.cleanupErrors += $_.Exception.Message }
+            try { $device.Dispose() }
+            catch { $result.cleanupErrors += $_.Exception.Message }
+        }
+        $keepPackageForExpiry = $RetainForExpiry -and $result.ok -and -not $result.cleanupErrors.Count
+        $keepTrustForReinstall = $keepTrustForReinstall -and -not $result.cleanupErrors.Count
+        $result.cleanupErrors += @(Invoke-TrialCleanup -Stores $cleanupStores `
+            -KeepPackageForExpiry:$keepPackageForExpiry -KeepTrustForReinstall:$keepTrustForReinstall)
+        if ($device) {
+            try { Wait-RestoredDisplayTopology -Baseline $baseline -Report $result }
+            catch {
+                $result.cleanupErrors += $_.Exception.Message
+                if (($keepPackageForExpiry -or $keepTrustForReinstall) -and ($state.publishedInf -or $state.trustedStores.Count)) {
+                    $result.cleanupErrors += @(Invoke-TrialCleanup -Stores $cleanupStores)
+                }
+            }
         }
         [void][BackstageE0.Native]::SetThreadDpiAwarenessContext($previousDpi)
-        if (-not ($RetainForExpiry -and $result.ok -and -not $result.cleanupErrors.Count)) {
-            try {
-                Remove-TrialPackage
-                if ($Mode -ne 'ExpiredLoad' -or $result.cleanupErrors.Count) { Remove-TrialTrust }
-            } catch { $result.cleanupErrors += $_.Exception.Message }
+        $result.retainedInf = $state.publishedInf
+        try {
+            $result.retainedSignerStores = @(Get-ExistingTrialTrustStores -Stores $state.trustedStores)
+            $result.retainedSignerTrust = $result.retainedSignerStores.Count -eq $trialTrustStores.Count
+        } catch {
+            $result.cleanupErrors += "Inspect recorded signer trust: $($_.Exception.Message)"
         }
         if ($result.cleanupErrors.Count) { $result.ok = $false }
-        $result.retainedInf = $state.publishedInf
-        $result.retainedSignerTrust = Test-Path -LiteralPath "Cert:\LocalMachine\Root\$($state.thumbprint)"
         foreach ($provider in 'Microsoft-Windows-CodeIntegrity/Operational', 'Microsoft-Windows-Windows Defender/Operational') {
             $events = Get-WinEvent -FilterHashtable @{ LogName = $provider; StartTime = $startedAt } -ErrorAction SilentlyContinue |
                 Where-Object { $_.Message -match 'IddSampleDriver|Backstage E1 IddCx' } |
