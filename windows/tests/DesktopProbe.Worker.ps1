@@ -13,6 +13,11 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$progressPath = [IO.Path]::ChangeExtension($ResultPath, 'progress')
+
+function Write-WorkerStage([string]$Stage) {
+    Add-Content -LiteralPath $progressPath -Value $Stage -Encoding Ascii -ErrorAction SilentlyContinue
+}
 
 function Wait-Evidence(
     [scriptblock]$Read,
@@ -61,6 +66,7 @@ function Get-ControlPattern($Root, [string]$Name, $Pattern) {
 }
 
 function Invoke-FixtureWalk {
+    Write-WorkerStage 'uia-preflight'
     Add-Type -AssemblyName WindowsBase, UIAutomationTypes, UIAutomationClient
 
     # The fixture should never start in a different user's or a locked desktop session.
@@ -78,6 +84,7 @@ function Invoke-FixtureWalk {
     $invoke = [Windows.Automation.InvokePattern]::Pattern
     $toggle = [Windows.Automation.TogglePattern]::Pattern
 
+    Write-WorkerStage 'fixture-launch'
     $frequency = [Diagnostics.Stopwatch]::Frequency
     $startupStarted = [Diagnostics.Stopwatch]::GetTimestamp()
     # Leave time to clean up the child and write a result before the caller stops the task.
@@ -91,6 +98,7 @@ function Invoke-FixtureWalk {
             if ([Diagnostics.Stopwatch]::GetTimestamp() -ge $startupDeadline) { throw 'The task deadline left no time to launch the fixture.' }
             $fixture = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList $arguments -WindowStyle Hidden -PassThru
             $startup.processId = $fixture.Id
+            Write-WorkerStage 'fixture-startup'
             $mainWindow = Wait-Evidence {
                 if ($fixture.HasExited) {
                     $startup.exitCode = $fixture.ExitCode
@@ -107,6 +115,7 @@ function Invoke-FixtureWalk {
         $windowHandle = [IntPtr]$mainWindow.Current.NativeWindowHandle
         $steps.Add([ordered]@{ name = 'find-window'; passed = $true; observed = $windowHandle.ToInt64() })
 
+        Write-WorkerStage 'fixture-walk'
         Add-Evidence 'initial-pixels' {
             $null = Wait-Evidence { Find-Control $mainWindow 'Count: 0' } 'the initial counter'
             $null = Wait-Evidence { [BackstageDesktopProbe]::ScreenPixel($windowHandle, 24, 24) -eq 'EA34B9' } 'the first reserved colour'
@@ -170,7 +179,9 @@ function Invoke-FixtureWalk {
 $steps = [Collections.Generic.List[object]]::new()
 $result = [ordered]@{ schema = 1; probe = $Probe; ok = $false; steps = $steps }
 try {
+    Write-WorkerStage 'native-compile'
     Add-Type -Path (Join-Path $PSScriptRoot 'DesktopProbe.Native.cs') -ReferencedAssemblies System.Drawing
+    Write-WorkerStage 'desktop-preflight'
     $null = [BackstageDesktopProbe]::SetProcessDPIAware()
     $console = [BackstageDesktopProbe]::WTSGetActiveConsoleSessionId()
     $version = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
@@ -223,6 +234,7 @@ try {
     $result.error = $_.Exception.Message
 }
 
+Write-WorkerStage 'publish-result'
 $json = $result | ConvertTo-Json -Depth 8
 [IO.File]::WriteAllText("$ResultPath.tmp", $json, [Text.UTF8Encoding]::new($false))
 [IO.File]::Move("$ResultPath.tmp", $ResultPath)
