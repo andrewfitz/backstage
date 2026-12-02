@@ -135,18 +135,24 @@ impl Path {
         let slot = product
             .checked_sub(EDID_PRODUCT_BASE)
             .filter(|slot| (1..=8).contains(slot))
-            .context("Invalid Backstage EDID product code")?;
-        // CCD reports a one-based connector instance, or zero for a sole
-        // target of this technology. EDID distinguishes the slot in either case.
+            .with_context(|| format!("Invalid Backstage EDID product code {product:#06x}"))?;
+        // CCD's connector instance numbers the targets of a connector type.
+        // The driver's per-slot EDID product code identifies the slot.
         ensure!(
-            (manufacturer == EDID_MANUFACTURER_CID
-                || manufacturer == EDID_MANUFACTURER_CID.swap_bytes())
-                && (self.connector == 0 || self.connector == u32::from(slot))
-                && self.available
-                && !self.monitor_path.is_empty()
-                && (1..=MAX_MODE_DIMENSION).contains(&self.bounds.width)
+            manufacturer == EDID_MANUFACTURER_CID
+                || manufacturer == EDID_MANUFACTURER_CID.swap_bytes(),
+            "Invalid Backstage EDID manufacturer {manufacturer:#06x} for slot {slot}"
+        );
+        ensure!(
+            self.available && !self.monitor_path.is_empty(),
+            "Backstage CCD target for slot {slot} is unavailable or has no monitor path"
+        );
+        ensure!(
+            (1..=MAX_MODE_DIMENSION).contains(&self.bounds.width)
                 && (1..=MAX_MODE_DIMENSION).contains(&self.bounds.height),
-            "Backstage CCD target identity does not match its slot"
+            "Invalid Backstage CCD bounds {}x{} for slot {slot}",
+            self.bounds.width,
+            self.bounds.height
         );
         Ok(Some(slot as u8))
     }

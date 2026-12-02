@@ -48,6 +48,46 @@ fn owned_extended_slots_require_distinct_identity_and_desktop() {
 }
 
 #[test]
+fn connector_ordinals_do_not_identify_backstage_lease_slots() {
+    let first = path("driver", 5, 5, rect(100, 0));
+    let mut first = Path {
+        connector: 1,
+        ..first
+    };
+    let mut second = Path {
+        connector: 2,
+        ..path("driver", 6, 6, rect(200, 0))
+    };
+    let both = Snapshot {
+        paths: vec![first.clone(), second.clone()],
+    };
+    let slots = both.adapter_slots("DRIVER").unwrap();
+    assert_eq!(slots[&5].target, first.target);
+    assert_eq!(slots[&6].target, second.target);
+    assert!(both.leased_slots("driver", &[1]).is_err());
+    assert_eq!(first.slot("other").unwrap(), None);
+
+    first.connector = 0;
+    assert_eq!(first.slot("driver").unwrap(), Some(5));
+    second.edid = first.edid;
+    let duplicated = Snapshot {
+        paths: vec![first, second.clone()],
+    };
+    assert!(duplicated.adapter_slots("driver").is_err());
+
+    second.edid = Some((0, EDID_PRODUCT_BASE + 6));
+    assert!(second.slot("driver").is_err());
+    second.edid = Some((EDID_MANUFACTURER_CID, EDID_PRODUCT_BASE + 9));
+    assert!(second.slot("driver").is_err());
+    second.edid = Some((EDID_MANUFACTURER_CID, EDID_PRODUCT_BASE + 6));
+    second.available = false;
+    assert!(second.slot("driver").is_err());
+    second.available = true;
+    second.monitor_path.clear();
+    assert!(second.slot("driver").is_err());
+}
+
+#[test]
 fn edge_candidates_avoid_overlapping_neighbor_and_allow_negative_origin() {
     let obstacles = [rect(0, 0), rect(100, 0)];
     let candidates = candidates(rect(200, 0), &obstacles, 1);
