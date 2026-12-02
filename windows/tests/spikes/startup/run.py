@@ -87,15 +87,31 @@ def check_diagnostics(status, doctor, pid, report):
                         f"{name} has no reason for the unqualified guard")
 
 
-def check_sentinel(output, sentinel, replies):
-    signatures = tuple(sentinel.encode(encoding) for encoding in ("utf-8", "utf-16-le", "utf-16-be"))
+class SentinelLeak(AssertionError):
+    """The caller-only sentinel reached a reply or an owned file."""
+
+
+def sentinel_signatures(sentinel):
+    return tuple(sentinel.encode(encoding) for encoding in ("utf-8", "utf-16-le", "utf-16-be"))
+
+
+def check_sentinel_replies(signatures, replies):
     for response in replies:
-        require(not any(value in response for value in signatures), "a test CLI response contained the caller sentinel")
+        if any(value in response for value in signatures):
+            raise SentinelLeak("a test CLI response contained the caller sentinel")
+
+
+def read_checked_file(output, file, signatures):
+    data = file.read_bytes()
+    if any(value in data for value in signatures):
+        raise SentinelLeak(f"the caller sentinel was persisted in {file.relative_to(output)}")
+    return data
+
+
+def check_sentinel_files(output, signatures):
     for file in output.rglob("*"):
         if file.is_file():
-            data = file.read_bytes()
-            require(not any(value in data for value in signatures),
-                    f"the caller sentinel was persisted in {file.relative_to(output)}")
+            read_checked_file(output, file, signatures)
 
 
 def run_pair(command):
@@ -143,6 +159,7 @@ def run(args):
     env.update(BACKSTAGE_HOME=str(home), BACKSTAGE_SESSION="native-startup-probe", BACKSTAGE_TRAY="off",
                HOME=str(profile), USERPROFILE=str(profile), APPDATA=str(profile), LOCALAPPDATA=str(profile))
     sentinel = uuid4().hex
+    signatures = sentinel_signatures(sentinel)
     replies = []
 
     def command(verb, *options, check=True):
@@ -179,6 +196,7 @@ def run(args):
     prepared = trial / "prepared.json"
     report = {"stage": args.stage, "home": str(home), "scheduledTask": scheduled_tasks}
     keep_task = False
+    joined = False
     try:
         initial = observe()
         report["initialNative"] = initial
@@ -205,32 +223,49 @@ def run(args):
             daemon.remember()
             report["native"] = observe(census=True)
             check_native(report["native"], elevated=True, pid=pid)
-            check_diagnostics(status(), command("doctor", check=False), pid, report)
-            check_sentinel(trial, sentinel, replies)
+            # This readable discovery record disappears during daemon shutdown.
+            read_checked_file(trial, home / "daemon.json", signatures)
+            status_result = status()
+            doctor_result = command("doctor", check=False)
+            check_sentinel_replies(signatures, replies)
+            check_diagnostics(status_result, doctor_result, pid, report)
     except Exception as error:
         report["failure"] = type(error).__name__
+        if isinstance(error, SentinelLeak):
+            report["sentinelLeaked"] = True
         raise
     finally:
         try:
             if daemon.verified:
                 try:
                     daemon.cleanup(status, stop, keep_task=keep_task)
+                    joined = True
                     if keep_task:
                         prepared.write_text(json.dumps(owner) + "\n", encoding="utf-8")
                 except Exception:
                     if keep_task:
                         daemon.cleanup(status, stop)
+                        joined = True
                     raise
         finally:
             daemon.close()
             report_file = trial / f"{args.stage}.json"
             try:
-                check_sentinel(trial, sentinel, replies)
-            except AssertionError as error:
-                report_file.write_text(json.dumps({"stage": args.stage, "sentinelLeaked": True,
-                                                   "scheduledTask": scheduled_tasks}) + "\n", encoding="utf-8")
-                raise error from None
-            report_file.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+                check_sentinel_replies(signatures, replies)
+                if joined:
+                    # daemon.lock is an exclusively opened, unwritten marker.
+                    # It persists after the owning process exits and is scanned here.
+                    check_sentinel_files(trial, signatures)
+            except SentinelLeak:
+                report["sentinelLeaked"] = True
+                raise
+            except OSError as error:
+                report["sentinelScanFailure"] = type(error).__name__
+                raise
+            finally:
+                if report.get("sentinelLeaked"):
+                    report = {"stage": args.stage, "sentinelLeaked": True, "scheduledTask": scheduled_tasks}
+                report_file.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     if report.get("missingDiagnostics"):
         print(f"Partial native evidence. Missing provider facts: {report['missingDiagnostics']}")
         return 3
