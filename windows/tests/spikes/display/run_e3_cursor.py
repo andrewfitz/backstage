@@ -3,6 +3,7 @@
 import ctypes
 from ctypes import wintypes
 import hashlib
+import hmac
 import json
 from pathlib import Path
 from queue import Empty, Queue
@@ -10,7 +11,7 @@ import subprocess
 import sys
 from threading import Thread
 import time
-from uuid import UUID
+from uuid import UUID, uuid4
 
 
 def require(value, message):
@@ -23,6 +24,12 @@ def write_json(path, data):
     with pending.open("x", encoding="ascii") as output:
         json.dump(data, output, indent=2)
     pending.rename(path)
+
+
+def signature(key, domain, record):
+    body = {field: value for field, value in record.items() if field != "signature"}
+    payload = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("ascii")
+    return hmac.new(key, domain + b"\0" + payload, hashlib.sha256).hexdigest()
 
 
 class Child:
@@ -79,18 +86,32 @@ class Child:
         require(code == 0, f"{self.name} exited with {code}")
 
     def finish(self):
-        self.process.stdin.close()
+        errors = []
         forced = False
         try:
-            self.process.wait(timeout=34)
-        except subprocess.TimeoutExpired:
-            forced = True
-            self.process.kill()
-            self.process.wait(timeout=5)
-        self.reader.join(timeout=3)
-        self.stderr.close()
-        return {"name": self.name, "exit": self.process.returncode,
-                "joined": not self.reader.is_alive(), "forced": forced}
+            self.process.stdin.close()
+        except Exception as error:
+            errors.append(f"close stdin: {error}")
+        try:
+            try:
+                self.process.wait(timeout=34)
+            except subprocess.TimeoutExpired:
+                forced = True
+                self.process.kill()
+                self.process.wait(timeout=5)
+        except Exception as error:
+            errors.append(f"join process: {error}")
+        try:
+            self.reader.join(timeout=3)
+        except Exception as error:
+            errors.append(f"join reader: {error}")
+        try:
+            self.stderr.close()
+        except Exception as error:
+            errors.append(f"close stderr: {error}")
+        return {"name": self.name, "exit": self.process.returncode, "errors": errors,
+                "joined": not self.reader.is_alive() and self.process.returncode is not None,
+                "forced": forced}
 
 
 def sink_bounds(sink):
@@ -104,18 +125,35 @@ def sink_bounds(sink):
     return dict(left=rect.left, top=rect.top, right=rect.right, bottom=rect.bottom)
 
 
-def receipt(output, name, data):
+def receipt(output, name, data, key):
     path = output / f"{name}.receipt.json"
-    write_json(output / f"{name}.request.json", dict(data, action=name))
     deadline = time.monotonic() + 13
-    while time.monotonic() < deadline:
-        if path.is_file():
-            record = json.loads(path.read_bytes())
-            require(record["action"] == name and UUID(record["uuid"]) == UUID(data["uuid"])
-                    and record["runNonce"] == data["runNonce"] and record["success"] is True,
-                    f"{name} receipt does not match the pinned run")
-            return record
-        time.sleep(0.1)
+    issue = time.time_ns()
+    request = dict(data, action=name, requestId=uuid4().hex, issuedUnixNs=issue,
+                   expiresUnixNs=issue + 13_000_000_000)
+    request["signature"] = signature(key, b"request", request)
+    write_json(output / f"{name}.request.json", request)
+    try:
+        while time.monotonic() < deadline:
+            if path.is_file():
+                record = json.loads(path.read_bytes())
+                require(hmac.compare_digest(record["signature"], signature(key, b"receipt", record))
+                        and record["action"] == name and UUID(record["uuid"]) == UUID(data["uuid"])
+                        and record["runNonce"] == data["runNonce"] and record["success"] is True
+                        and record["requestId"] == request["requestId"]
+                        and record["requestSignature"] == request["signature"]
+                        and record["name"] == data["qemuName"]
+                        and record["launcherPid"] == data["launcherPid"]
+                        and record["move"] == data.get("approvedMove")
+                        and issue <= record["dispatchedUnixNs"] <= request["expiresUnixNs"],
+                        f"{name} receipt does not match the pinned run")
+                return record
+            time.sleep(0.1)
+    except BaseException:
+        # Keep the controller and lease up until the dispatched request has
+        # expired, including when a malformed receipt arrives before expiry.
+        time.sleep(max(0, deadline - time.monotonic()) + 0.05)
+        raise
     raise RuntimeError(f"timed out waiting for {name} hardware receipt")
 
 
@@ -133,14 +171,18 @@ def run(config, output, jobs):
 
     pins = [config[key] for key in ("computer", "machineGuid", "mac", "devicePath",
                                     "instanceId", "interfaceGuid")]
+    key = bytes.fromhex(config["sealKey"])
+    require(len(key) == 32 and type(config["launcherPid"]) is int and config["launcherPid"] > 0,
+            "invalid operator key or launcher PID pin")
     control = start("control", "backstage-display-probe.exe", "e3-owned", *pins, output,
                     "ordinary", "cursor-commission")
     slot = control.expect("slot-ready")
     sink = start("sink", "keys.exe", 75, slot["run_nonce"])
     sink_ready = sink.expect("ready")
-    scope = dict(runNonce=slot["run_nonce"], uuid=config["vmUuid"])
+    scope = dict(runNonce=slot["run_nonce"], uuid=config["vmUuid"],
+                 qemuName=config["qemuName"], launcherPid=config["launcherPid"])
     receipt(output, "focus-sink", dict(scope, sink=sink_ready, bounds=sink_bounds(sink_ready),
-                                     slotBounds=slot["bounds"]))
+                                     slotBounds=slot["bounds"]), key)
     events = start("events", "events.exe", 51, slot["fixture_pid"], slot["run_nonce"],
                    sink_ready["sink_pid"])
     ready = events.expect("ready")
@@ -155,7 +197,8 @@ def run(config, output, jobs):
     control.send("arm-baseline")
     origin = control.expect("baseline-armed")
     pointer = dict(scope, origin=[origin["x"], origin["y"]], slotBounds=slot["bounds"])
-    baseline = receipt(output, "cross-baseline", pointer)
+    crossing_move = config["crossMove"]
+    baseline = receipt(output, "cross-baseline", dict(pointer, approvedMove=crossing_move), key)
     control.send("crossing")
     crossed = control.expect("baseline-crossing")
     observer.send("crossing")
@@ -163,12 +206,12 @@ def run(config, output, jobs):
     require(sample["inside_hidden"] and sample["trial"] == 1,
             "independent pointer sample did not witness the positive control")
     pointer["destination"] = [crossed["x"], crossed["y"]]
-    receipt(output, "return-origin", pointer)
+    receipt(output, "return-origin", dict(pointer, approvedMove=config["returnMove"]), key)
     control.send("returned")
     control.expect("ready")
     control.send("arm")
     control.expect("armed")
-    guarded = receipt(output, "cross-guarded", pointer)
+    guarded = receipt(output, "cross-guarded", dict(pointer, approvedMove=crossing_move), key)
     require(baseline["move"] == guarded["move"] and baseline["name"] == guarded["name"]
             and baseline["launcherPid"] == guarded["launcherPid"]
             and baseline["qmpReply"] == guarded["qmpReply"] == {},
@@ -221,7 +264,13 @@ def main():
     except Exception as error:
         result["error"] = str(error)
     finally:
-        result["processes"] = [job.finish() for job in jobs]
+        result["processes"] = []
+        for job in jobs:
+            try:
+                result["processes"].append(job.finish())
+            except BaseException as error:
+                result["processes"].append({"name": job.name, "joined": False,
+                                            "errors": [f"unexpected cleanup failure: {error}"]})
         control = next((job for job in jobs if job.name == "control"), None)
         reports = [row["data"] for row in control.rows
                    if row["event"] == "production-cleanup"] if control else []
@@ -231,6 +280,7 @@ def main():
         ) and reports[0]["releaseErrors"] == []
         result["commissioned"] = bool(result["cleanupVerified"] and "measurement" in result
                                       and all(p["joined"] and p["exit"] == 0 and not p["forced"]
+                                              and not p["errors"]
                                               for p in result["processes"]))
         write_json(output / "result.json", result)
     return 0 if result["commissioned"] else 1

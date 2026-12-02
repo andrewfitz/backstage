@@ -1,6 +1,8 @@
 """Inventory a dedicated UTM monitor or send one explicitly scoped pointer move."""
 
 import argparse
+import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -16,6 +18,81 @@ from uuid import UUID
 def require(value, message):
     if not value:
         raise ValueError(message)
+
+
+def signature(key, domain, record):
+    body = {field: value for field, value in record.items() if field != "signature"}
+    payload = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("ascii")
+    return hmac.new(key, domain + b"\0" + payload, hashlib.sha256).hexdigest()
+
+
+def timely(request):
+    now = time.time_ns()
+    issue = request["issuedUnixNs"]
+    end = request["expiresUnixNs"]
+    require(type(issue) is int and type(end) is int and end - issue == 13_000_000_000
+            and issue <= now < end - 250_000_000,
+            "the authenticated request is outside its dispatch window")
+
+
+def private_path(path, directory):
+    require(path.is_absolute() and path.resolve(strict=True) == path,
+            "use an absolute private path without symlinks")
+    info = path.lstat()
+    require(info.st_uid == os.getuid() and info.st_mode & 0o077 == 0
+            and (stat.S_ISDIR if directory else stat.S_ISREG)(info.st_mode),
+            "private host key or claim directory ownership is invalid")
+
+
+def read_request(args, name):
+    private_path(args.seal_key, False)
+    private_path(args.claims, True)
+    key = bytes.fromhex(args.seal_key.read_text().strip())
+    require(len(key) == 32, "the commissioning key must be 256 bits")
+    with args.request.open("rb") as source:
+        raw = source.read(16384)
+        require(not source.read(1), "oversized commissioning request")
+    request = json.loads(raw)
+    require(hmac.compare_digest(request["signature"], signature(key, b"request", request))
+            and UUID(request["uuid"]) == args.uuid and request["qemuName"] == name
+            and request["launcherPid"] == args.pid
+            and re.fullmatch("[0-9a-f]{32}", request["runNonce"])
+            and re.fullmatch("[0-9a-f]{32}", request["requestId"])
+            and request["action"] in ("focus-sink", "cross-baseline", "return-origin", "cross-guarded"),
+            "request authentication or exact QMP binding failed")
+    timely(request)
+    return key, request
+
+
+def approved_move(request, mice):
+    move = request["approvedMove"]
+    require(isinstance(move, list) and len(move) == 2, "expected one native pointer vector")
+    kind = move[0]["type"]
+    require(kind in ("abs", "rel") and any(device["absolute"] == (kind == "abs") for device in mice),
+            "QEMU has no pointer device matching the requested movement kind")
+    for event, axis in zip(move, ("x", "y"), strict=True):
+        require(set(event) == {"type", "data"} and event["type"] == kind
+                and set(event["data"]) == {"axis", "value"} and event["data"]["axis"] == axis,
+                "invalid authenticated pointer vector")
+        value = event["data"]["value"]
+        require(type(value) is int and (0 <= value <= 0x7FFF if kind == "abs" else -2000 <= value <= 2000),
+                "pointer movement is outside the commissioning bounds")
+    require(kind == "abs" or any(event["data"]["value"] for event in move),
+            "empty relative movement")
+    return move
+
+
+def claim_request(root, request):
+    sequence = ("focus-sink", "cross-baseline", "return-origin", "cross-guarded")
+    index = sequence.index(request["action"])
+    prefix = request["runNonce"]
+    require(not index or (root / f"{prefix}-{sequence[index - 1]}").is_file(),
+            "the preceding action was never claimed for this native run")
+    claim = root / f'{prefix}-{request["action"]}'
+    with claim.open("x", encoding="ascii") as decision:
+        decision.write(request["signature"] + "\n")
+        decision.flush()
+        os.fsync(decision.fileno())
 
 
 def prove_local(args):
@@ -88,11 +165,19 @@ def main():
     parser.add_argument("--uuid", required=True, type=UUID)
     parser.add_argument("--pid", required=True, type=int)
     parser.add_argument("--socket", required=True, type=Path)
-    parser.add_argument("--move-relative", nargs=2, type=int, metavar=("DX", "DY"))
-    parser.add_argument("--move-absolute", nargs=2, type=int, metavar=("X", "Y"))
+    parser.add_argument("--request", type=Path, help="authenticate and claim one live guest request")
+    parser.add_argument("--seal-key", type=Path)
+    parser.add_argument("--claims", type=Path)
+    parser.add_argument("--acknowledge-focused-sink", action="store_true",
+                        help="acknowledge manual restoration to the exact owned sink without QMP input")
     args = parser.parse_args()
     try:
         name, dev, inode = prove_local(args)
+        require((args.request is None and args.seal_key is None and args.claims is None
+                 and not args.acknowledge_focused_sink)
+                or (args.request is not None and args.seal_key is not None and args.claims is not None),
+                "live request dispatch requires the private key and claims directory")
+        key, request = read_request(args, name) if args.request is not None else (None, None)
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
             connection.settimeout(3)
             connection.connect(str(args.socket))
@@ -112,26 +197,26 @@ def main():
                 mice = monitor.request("query-mice")
                 result = {"name": name, "uuid": str(args.uuid), "launcherPid": args.pid,
                           "status": status, "mouseDevices": mice, "greeting": greeting}
-                if args.move_absolute is not None or args.move_relative is not None:
-                    require((args.move_absolute is None) != (args.move_relative is None),
-                            "choose exactly one movement kind")
-                    absolute = args.move_absolute is not None
-                    values = args.move_absolute if absolute else args.move_relative
-                    require(all(0 <= v <= 0x7FFF if absolute else -2000 <= v <= 2000
-                                for v in values) and (absolute or any(values)),
-                            "pointer movement is outside the commissioning bounds")
-                    require(any(device["absolute"] == absolute for device in mice),
-                            "QEMU has no pointer device matching the requested movement kind")
+                if request is not None:
+                    focus = request["action"] == "focus-sink"
+                    require(focus == args.acknowledge_focused_sink,
+                            "the owned focus confirmation must be explicitly acknowledged")
+                    events = None if focus else approved_move(request, mice)
                     require(prove_local(args) == (name, dev, inode), "QMP scope changed")
-                    events = [{"type": "abs" if absolute else "rel",
-                               "data": {"axis": axis, "value": value}}
-                              for axis, value in zip(("x", "y"), values)]
+                    timely(request)
+                    claim_request(args.claims, request)
+                    timely(request)
+                    dispatched = time.time_ns()
                     start = time.monotonic_ns()
-                    reply = monitor.request("input-send-event", {"events": events})
+                    reply = None if focus else monitor.request("input-send-event", {"events": events})
                     result.update(move=events, hostMonotonicNs=[start, time.monotonic_ns()],
-                                  qmpReply=reply)
+                                  qmpReply=reply, action=request["action"],
+                                  runNonce=request["runNonce"], requestId=request["requestId"],
+                                  requestSignature=request["signature"], dispatchedUnixNs=dispatched,
+                                  success=True)
+                    result["signature"] = signature(key, b"receipt", result)
         print(json.dumps(result, sort_keys=True))
-    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"E3 QMP: {error}\n")
 
 
