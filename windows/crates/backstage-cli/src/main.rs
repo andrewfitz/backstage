@@ -61,11 +61,7 @@ fn run(raw: Vec<String>) -> CliResult<i32> {
                     .map(|id| BTreeMap::from([("BACKSTAGE_SESSION".into(), id)]))
                     .unwrap_or_default();
                 let session = derive_verified_session(&env, &[], None)?;
-                return offline::without_daemon(
-                    &args.command,
-                    &offline::backstage_home()?,
-                    &session,
-                );
+                return offline::without_daemon(&args, &offline::backstage_home()?, &session);
             }
         }
     }

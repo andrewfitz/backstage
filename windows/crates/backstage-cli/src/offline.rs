@@ -1,7 +1,8 @@
 use crate::{CliResult, write_json};
 use backstage_core::{
+    args::Args,
     session::Session,
-    settings::{Settings, status_values},
+    settings::{Settings, run_local, status_values},
 };
 use serde_json::json;
 use std::{env, path::PathBuf};
@@ -28,8 +29,9 @@ pub fn backstage_home() -> CliResult<Home> {
     })
 }
 
-pub fn without_daemon(command: &str, home: &Home, session: &Session) -> CliResult<i32> {
-    let result = match command {
+pub fn without_daemon(args: &Args, home: &Home, session: &Session) -> CliResult<i32> {
+    let daemon_required = "Backstage daemon is not running. Run backstage start.";
+    let result = match args.command.as_str() {
         "stop" => json!({"ok": true, "session": session.id, "quit": [], "daemon": "not running"}),
         "list" => json!({"session": session.id, "apps": []}),
         "status" => {
@@ -47,7 +49,16 @@ pub fn without_daemon(command: &str, home: &Home, session: &Session) -> CliResul
                 "settings": status_values(&settings, home.is_default),
             })
         }
-        _ => return Err("Backstage daemon is not running. Run backstage start.".into()),
+        "settings" => {
+            let path = home.path.join("settings.json");
+            let settings = run_local(args, &path, home.is_default)?.ok_or(daemon_required)?;
+            let mut result = status_values(&settings, home.is_default);
+            result["ok"] = json!(true);
+            result["file"] = json!(path);
+            result["daemon"] = json!("not running");
+            result
+        }
+        _ => return Err(daemon_required.into()),
     };
     write_json(&result)?;
     Ok(0)

@@ -55,7 +55,7 @@ pub fn forward(argv: Vec<String>, args: &Args) -> CliResult<i32> {
                     result => result?,
                 }
             }
-            _ => return without_daemon(&args.command, &home, &session),
+            _ => return without_daemon(args, &home, &session),
         },
         Err(error) if busy(&error) => wait_for_daemon(&home.path, &exe)?,
         Err(error) => return Err(error.into()),

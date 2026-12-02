@@ -9,7 +9,11 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::state::{read_json, with_lock, write_json};
+use crate::{
+    args::Args,
+    hotkey::{Hotkey, HotkeySetting},
+    state::{read_json, with_lock, write_json},
+};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -168,9 +172,99 @@ impl Settings {
     }
 }
 
+pub fn status_values(settings: &Settings, default_home: bool) -> Value {
+    let keep = settings.keep_in_tray(default_home);
+    let hotkey = match settings.hotkey.as_deref() {
+        Some("default") => Hotkey::DEFAULT.to_string(),
+        Some(value) => value.to_owned(),
+        None if default_home => Hotkey::DEFAULT.to_string(),
+        None => "off".to_owned(),
+    };
+    serde_json::json!({
+        "autoHide": !keep,
+        "keepInMenuBar": keep,
+        "hotkey": hotkey,
+        "startAtLogin": settings.start_at_login.unwrap_or(false),
+        "autoSend": settings.auto_send,
+        "mode": settings.mode,
+        "hookDll": settings.hook_dll,
+    })
+}
+
+pub fn parse_switch(value: &str) -> Option<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" | "1" => Some(true),
+        "off" | "false" | "no" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// Read or change settings that have no OS side effects. The daemon handles the other actions.
+pub fn run_local(args: &Args, path: &Path, default_home: bool) -> io::Result<Option<Settings>> {
+    enum Change {
+        Mode(Mode),
+        KeepInTray(bool),
+        HookDll(bool),
+        Hotkey(String),
+    }
+    let value = args.pos(1).unwrap_or_default();
+    let switch = || {
+        parse_switch(value)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "expected on or off"))
+    };
+    let change = match (args.pos(0), args.pos(1)) {
+        (None, _) | (Some("auto-send"), None | Some("list")) => {
+            return Settings::load(path).map(Some);
+        }
+        (Some("start-at-login" | "auto-send"), _) => return Ok(None),
+        (Some("mode"), _) => Change::Mode(value.parse().map_err(io::Error::other)?),
+        (Some("auto-hide"), _) => Change::KeepInTray(!switch()?),
+        (Some("keep-in-menu-bar"), _) => Change::KeepInTray(switch()?),
+        (Some("hook-dll"), _) => Change::HookDll(switch()?),
+        (Some("hotkey"), _) => {
+            let setting =
+                match HotkeySetting::parse(Some(value), default_home).map_err(io::Error::other)? {
+                    HotkeySetting::Default => "default".to_owned(),
+                    HotkeySetting::Off => "off".to_owned(),
+                    HotkeySetting::Custom(key) => key.to_string(),
+                };
+            Change::Hotkey(setting)
+        }
+        (Some(_), _) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unknown Backstage setting",
+            ));
+        }
+    };
+    Settings::update(path, |settings| {
+        match change {
+            Change::Mode(mode) => settings.mode = mode,
+            Change::KeepInTray(keep) => settings.keep_in_menu_bar = Some(keep),
+            Change::HookDll(enabled) => settings.hook_dll = enabled,
+            Change::Hotkey(setting) => settings.hotkey = Some(setting),
+        }
+        Ok(())
+    })
+    .map(Some)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changes_mode_and_toggle_without_daemon() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let mode = ["settings", "mode", "Isolated"].map(str::to_owned);
+        let toggle = ["settings", "hook-dll", "NO"].map(str::to_owned);
+        run_local(&Args::parse(&mode).unwrap(), &path, false).unwrap();
+        run_local(&Args::parse(&toggle).unwrap(), &path, false).unwrap();
+        let saved = Settings::load(&path).unwrap();
+        assert_eq!(saved.mode, Mode::Isolated);
+        assert!(!saved.hook_dll);
+    }
 
     #[test]
     fn updates_preserve_unknown_settings() {

@@ -1,3 +1,4 @@
+use crate::settings::{Mode, parse_switch};
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -528,11 +529,18 @@ impl Args {
                     else {
                         return fail(format!("unknown setting '{setting}'"));
                     };
-                    if let Some(value) = self.pos(1)
-                        && !values
+                    let accepted = match (setting, self.pos(1)) {
+                        ("auto-send", None) => true,
+                        (_, None) => false,
+                        ("mode", Some(value)) => value.parse::<Mode>().is_ok(),
+                        (_, Some(value)) if values.as_slice() == ["on", "off"] => {
+                            parse_switch(value).is_some()
+                        }
+                        (_, Some(value)) => values
                             .iter()
-                            .any(|allowed| allowed == value || allowed.starts_with('<'))
-                    {
+                            .any(|allowed| allowed == value || allowed.starts_with('<')),
+                    };
+                    if !accepted {
                         return fail(format!(
                             "usage: backstage settings {setting} {}",
                             values.join("|")
