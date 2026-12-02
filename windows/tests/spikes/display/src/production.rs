@@ -1,5 +1,17 @@
 use anyhow::{Result, ensure};
 
+fn additional_slot(primary: u8) -> u8 {
+    // The protected trial uses slots 1 and 4 as primary slots, 2 and 3 for
+    // the independent scale runs, and 8 for the control contract. Keep distinct
+    // monitor identities for the additional-home measurements at 100% and 200%.
+    match primary {
+        1 => 5,
+        4 => 6,
+        2 => 3,
+        _ => 2,
+    }
+}
+
 fn check_mode(
     expected_size: (u32, u32),
     expected_percent: u32,
@@ -23,7 +35,21 @@ fn check_mode(
 
 #[cfg(test)]
 mod tests {
-    use super::check_mode;
+    use super::{additional_slot, check_mode};
+
+    #[test]
+    fn protected_scale_runs_use_fresh_additional_monitors() {
+        let first = additional_slot(1);
+        let second = additional_slot(4);
+        assert_ne!(first, second);
+        assert!(![1, 2, 3, 4, 8].contains(&first));
+        assert!(![1, 2, 3, 4, 8].contains(&second));
+        assert!(
+            (1..=8)
+                .all(|slot| (1..=8).contains(&additional_slot(slot))
+                    && additional_slot(slot) != slot)
+        );
+    }
 
     #[test]
     fn native_mode_requires_exact_dimensions_and_effective_scale() {
@@ -54,6 +80,7 @@ mod native {
     use serde_json::{Value, json};
     use windows::Win32::System::SystemInformation::GetTickCount64;
 
+    use super::additional_slot;
     use crate::device::{DevicePin as ProbePin, GuestPin, Plug, Session, parse_guid};
     use crate::topology::Snapshot;
     use crate::windows_topology::{Config, scale, window_dpi};
@@ -105,6 +132,29 @@ mod native {
         slot: u8,
     ) -> Result<VerifiedLayout> {
         topology.verify(driver, &[slot])
+    }
+
+    fn report_targets(
+        driver: &DriverIdentity,
+        primary: u8,
+        additional: u8,
+        phase: &str,
+        previous: &mut Option<Value>,
+    ) -> Result<()> {
+        let observed = match Config::active()
+            .and_then(|config| config.target_inventory(driver.instance_id()))
+        {
+            Ok(targets) => json!({"targets":targets}),
+            Err(error) => json!({"error":format!("{error:#}")}),
+        };
+        if previous.as_ref() != Some(&observed) {
+            emit(
+                "production-target-inventory",
+                json!({"phase":phase,"primarySlot":primary,"additionalSlot":additional,"observed":observed}),
+            )?;
+            *previous = Some(observed);
+        }
+        Ok(())
     }
 
     fn measure_mode(
@@ -240,6 +290,11 @@ mod native {
             require_console(self.inspector)?;
             self.check_originals()
                 .context("Check console topology before additional-home PLUG")?;
+            ensure!(
+                checked_layout(&self.topology, driver, slot)? == placed,
+                "The primary layout changed before additional-home PLUG"
+            );
+            report_targets(driver, slot, other_slot, "before-additional", &mut None)?;
             let baseline = self.other_topology.capture_baseline(driver)?;
             let other = self
                 .other
@@ -263,20 +318,57 @@ mod native {
                     == u32::from(other_slot),
                 "Additional home acquired an unexpected display"
             );
-            wait_until(DISPLAY_WAIT, || {
-                checked_layout(&self.other_topology, driver, other_slot)
+            let mut arrival_targets = None;
+            let mut previous_layout = None;
+            let both = wait_until(DISPLAY_WAIT, || {
+                let verified = self.other_topology.verify(driver, &[slot, other_slot]);
+                // Inventory reads CCD independently. Sample after verification so
+                // the successful arrival observation is included in the trace.
+                report_targets(
+                    driver,
+                    slot,
+                    other_slot,
+                    "after-additional",
+                    &mut arrival_targets,
+                )?;
+                let layout = match verified {
+                    Ok(layout) => layout,
+                    Err(error) => {
+                        previous_layout = None;
+                        return Err(error);
+                    }
+                };
+                let stable = previous_layout.as_ref() == Some(&layout);
+                emit(
+                    "production-two-home-layout",
+                    json!({
+                        "primarySlot":slot,
+                        "additionalSlot":other_slot,
+                        "expectedPrimaryBounds":placed.bounds(slot),
+                        "observedPrimaryBounds":layout.bounds(slot),
+                        "observedAdditionalBounds":layout.bounds(other_slot),
+                        "stable":stable,
+                    }),
+                )?;
+                if stable {
+                    return Ok(layout);
+                }
+                previous_layout = Some(layout);
+                anyhow::bail!("The verified two-home CCD layout has not stabilized")
             })
-            .context("Wait for the additional home's distinct CCD desktop")?;
+            .context("Wait for both homes' distinct CCD desktops")?;
+            let primary_bounds = both.bounds(slot);
+            ensure!(
+                primary_bounds == placed.bounds(slot),
+                "Plugging the additional display moved the first home from {:?} to {:?}",
+                placed.bounds(slot),
+                primary_bounds,
+            );
             let primary = self.primary.as_mut().context("Missing primary handle")?;
             ensure!(
                 !primary.available_slots()?.contains(&u32::from(other_slot))
                     && primary.ensure(u32::from(other_slot), self.mode).is_err(),
                 "The primary home could acquire the additional home's owned slot"
-            );
-            let primary_bounds = checked_layout(&self.topology, driver, slot)?.bounds(slot);
-            ensure!(
-                primary_bounds == placed.bounds(slot),
-                "Plugging the additional display moved the first home"
             );
             let other_layout = self
                 .other_topology
@@ -292,7 +384,15 @@ mod native {
                 .as_mut()
                 .context("Missing additional-home handle")?
                 .unplug(u32::from(other_slot))?;
+            let mut departure_targets = None;
             wait_until(DISPLAY_WAIT, || {
+                report_targets(
+                    driver,
+                    slot,
+                    other_slot,
+                    "after-additional-unplug",
+                    &mut departure_targets,
+                )?;
                 ensure!(
                     self.inspector
                         .state()?
@@ -526,7 +626,7 @@ mod native {
         let home = workspace.path().join("primary");
         let other_home = workspace.path().join("additional");
         let slot = u8::try_from(plug.slot)?;
-        let other_slot = if slot == 2 { 3 } else { 2 };
+        let other_slot = additional_slot(slot);
         let mode = DisplayMode {
             width: plug.width,
             height: plug.height,

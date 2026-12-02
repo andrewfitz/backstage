@@ -1,6 +1,6 @@
 use crate::device::{Device, DevicePin, GuestPin, Handle, Lease, Plug, Session, SlotState};
 use crate::topology::Snapshot;
-use crate::windows_topology::{Config, place_smallest_edge, scale};
+use crate::windows_topology::{Config, place_smallest_edge, scale, window_dpi};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -314,9 +314,15 @@ fn observe_layout(args: &OwnerArgs, observed: &Snapshot) -> Result<Option<Observ
         "Windows picked a different source size"
     );
     let default_scale = scale(hidden)?;
+    let dpi = window_dpi(hidden);
     emit(
         "default-scale",
-        json!({"requested":args.plug.scale_percent, "actual":default_scale}),
+        json!({
+            "requested":args.plug.scale_percent,
+            "actual":default_scale,
+            "effectiveDpi":dpi.as_ref().ok(),
+            "dpiError":dpi.as_ref().err().map(|error| format!("{error:#}")),
+        }),
     )?;
     let placement = place_smallest_edge(observed, &args.saved_baseline, instance)?;
     let wait_placed = poll(DISPLAY_WAIT, || {
