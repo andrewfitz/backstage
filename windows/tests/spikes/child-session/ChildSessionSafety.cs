@@ -104,6 +104,11 @@ internal static class ChildSessionSafety
     internal const uint NoSession = uint.MaxValue;
     internal const int WtsListen = 6;
 
+    internal static bool AllowsUnprotectedMutation(string mode, Func<bool> verifyUnelevatedMedium)
+    {
+        return mode == "Connect" && verifyUnelevatedMedium();
+    }
+
     internal static ChildCleanup Evaluate(uint parent, IDictionary<uint, int> baseline, uint associated,
                                           IDictionary<uint, int> current, ChildOwnership own, long? currentLogon)
     {

@@ -6,7 +6,7 @@ use windows::Graphics::Capture::{
 };
 use windows::Graphics::DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat};
 use windows::Win32::Foundation::{
-    CloseHandle, E_POINTER, HANDLE, HMODULE, HWND, RECT, RPC_E_CHANGED_MODE,
+    CloseHandle, E_POINTER, HANDLE, HMODULE, HWND, LPARAM, RECT, RPC_E_CHANGED_MODE,
 };
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::*;
@@ -25,9 +25,10 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    EnumChildWindows, GA_PARENT, GetAncestor, GetWindowRect, GetWindowThreadProcessId, IsChild,
+    IsIconic, IsWindowVisible,
 };
-use windows::core::{Interface, factory};
+use windows::core::{BOOL, Interface, factory};
 
 const FRAME_TIMEOUT: Duration = Duration::from_millis(1700);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -160,7 +161,7 @@ impl Capture {
         &mut self,
         window: &Window,
         in_scope: &dyn Fn(&Window) -> bool,
-    ) -> Result<Surface> {
+    ) -> Result<(Surface, WindowState)> {
         let _dpi = PhysicalDpi::enter()?;
         let hwnd = HWND(window.hwnd as *mut _);
         let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
@@ -196,7 +197,7 @@ impl Capture {
         before.require_same(hwnd, window, in_scope)?;
         let bgra = self.copy_frame(&frame, width, height, deadline)?;
         before.require_same(hwnd, window, in_scope)?;
-        Ok(Surface { bounds, bgra })
+        Ok((Surface { bounds, bgra }, before))
     }
 
     fn copy_frame(
@@ -268,7 +269,8 @@ impl Capture {
 }
 
 #[derive(PartialEq, Eq)]
-struct WindowState {
+pub(crate) struct WindowState {
+    descendants: Vec<Descendant>,
     thread: u32,
     outer: Monitor,
     extended: Option<Monitor>,
@@ -315,6 +317,7 @@ impl WindowState {
             )
         }
         .is_ok();
+        let descendants = descendants(hwnd, pid)?;
         let mut current_pid = 0;
         if unsafe { GetWindowThreadProcessId(hwnd, Some(&mut current_pid)) } != thread
             || current_pid != pid
@@ -322,10 +325,20 @@ impl WindowState {
             return Err(CaptureError::reason("window process changed"));
         }
         Ok(Self {
+            descendants,
             thread,
             outer: monitor(outer),
             extended: has_extended.then(|| monitor(extended)),
         })
+    }
+
+    pub(crate) fn verify_for_publication(
+        &self,
+        window: &Window,
+        in_scope: &dyn Fn(&Window) -> bool,
+    ) -> Result<()> {
+        let _dpi = PhysicalDpi::enter()?;
+        self.require_same(HWND(window.hwnd as *mut _), window, in_scope)
     }
 
     fn require_same(
@@ -336,7 +349,7 @@ impl WindowState {
     ) -> Result<()> {
         if *self != Self::read(hwnd, window, in_scope)? {
             return Err(CaptureError::reason(
-                "window identity or bounds changed during capture",
+                "window identity, bounds or descendants changed during capture",
             ));
         }
         Ok(())
@@ -356,6 +369,106 @@ impl WindowState {
             "frame size does not match physical window bounds",
         ))
     }
+}
+
+// Enumerate all HWND descendants, including hidden ones. An embedded child from
+// another process may contribute pixels to the captured surface. Requiring the
+// verified top-level process is conservative even when a session owns several
+// processes. Win32 enumeration and frame capture are separate operations, so
+// E6 must also exercise changes between snapshots.
+const MAX_DESCENDANTS: usize = 4096;
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Descendant {
+    hwnd: usize,
+    parent: usize,
+    thread: u32,
+}
+
+struct DescendantScan {
+    root: HWND,
+    pid: u32,
+    windows: Vec<Descendant>,
+    error: Option<&'static str>,
+}
+
+impl DescendantScan {
+    fn record(
+        &mut self,
+        hwnd: usize,
+        parent: usize,
+        pid: u32,
+        thread: u32,
+        is_descendant: bool,
+    ) -> bool {
+        if hwnd == 0 || parent == 0 || thread == 0 || pid == 0 || !is_descendant {
+            self.error = Some("window descendant identity could not be verified");
+        } else if pid != self.pid {
+            self.error = Some("window has an embedded descendant from another process");
+        } else if self.windows.len() == MAX_DESCENDANTS {
+            self.error = Some("window descendant scan exceeded its limit");
+        } else {
+            self.windows.push(Descendant {
+                hwnd,
+                parent,
+                thread,
+            });
+            return true;
+        }
+        false
+    }
+
+    fn finish(mut self) -> Result<Vec<Descendant>> {
+        if let Some(error) = self.error {
+            return Err(CaptureError::reason(error));
+        }
+        self.windows.sort_unstable();
+        if self
+            .windows
+            .windows(2)
+            .any(|pair| pair[0].hwnd == pair[1].hwnd)
+        {
+            return Err(CaptureError::reason("window descendant inventory changed"));
+        }
+        let root = self.root.0.addr();
+        if self.windows.iter().any(|child| {
+            child.parent != root
+                && self
+                    .windows
+                    .binary_search_by_key(&child.parent, |candidate| candidate.hwnd)
+                    .is_err()
+        }) {
+            return Err(CaptureError::reason("window descendant inventory changed"));
+        }
+        Ok(self.windows)
+    }
+}
+
+fn descendants(root: HWND, pid: u32) -> Result<Vec<Descendant>> {
+    let mut scan = DescendantScan {
+        root,
+        pid,
+        windows: Vec::new(),
+        error: None,
+    };
+    unsafe extern "system" fn visit(child: HWND, data: LPARAM) -> BOOL {
+        let scan = unsafe { &mut *(data.0 as *mut DescendantScan) };
+        let mut pid = 0;
+        let thread = unsafe { GetWindowThreadProcessId(child, Some(&mut pid)) };
+        let parent = unsafe { GetAncestor(child, GA_PARENT) };
+        let is_descendant = unsafe { IsChild(scan.root, child).as_bool() };
+        BOOL::from(scan.record(child.0.addr(), parent.0.addr(), pid, thread, is_descendant))
+    }
+    // EnumChildWindows recursively enumerates descendants and has no defined
+    // return status. The callback records each rejection before stopping it.
+    let _ = unsafe {
+        EnumChildWindows(
+            Some(root),
+            Some(visit),
+            LPARAM((&mut scan as *mut DescendantScan) as isize),
+        )
+    };
+    scan.finish()
 }
 
 fn monitor(rect: RECT) -> Monitor {
@@ -399,4 +512,58 @@ fn poll<T>(deadline: Instant, mut next: impl FnMut() -> Result<Option<T>>) -> Re
     Err(CaptureError::reason(
         "timed out waiting for a fresh window frame",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scan() -> DescendantScan {
+        DescendantScan {
+            root: HWND(std::ptr::without_provenance_mut(1)),
+            pid: 23,
+            windows: Vec::new(),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn rejects_foreign_indeterminate_and_excess_descendants() {
+        let mut foreign = scan();
+        assert!(!foreign.record(2, 1, 24, 1, true));
+        assert!(foreign.finish().is_err());
+
+        let mut unknown = scan();
+        assert!(!unknown.record(2, 1, 0, 0, false));
+        assert!(unknown.finish().is_err());
+
+        let mut excess = scan();
+        for hwnd in 2..MAX_DESCENDANTS + 2 {
+            assert!(excess.record(hwnd, 1, 23, 1, true));
+        }
+        assert!(!excess.record(MAX_DESCENDANTS + 2, 1, 23, 1, true));
+        assert!(excess.finish().is_err());
+    }
+
+    #[test]
+    fn descendant_inventory_tracks_parentage_independent_of_visit_order() {
+        let mut original = scan();
+        assert!(original.record(3, 2, 23, 13, true));
+        assert!(original.record(2, 1, 23, 12, true));
+        let original = original.finish().unwrap();
+
+        let mut reordered = scan();
+        assert!(reordered.record(2, 1, 23, 12, true));
+        assert!(reordered.record(3, 2, 23, 13, true));
+        assert_eq!(original, reordered.finish().unwrap());
+
+        let mut moved = scan();
+        assert!(moved.record(2, 1, 23, 12, true));
+        assert!(moved.record(3, 1, 23, 13, true));
+        assert_ne!(original, moved.finish().unwrap());
+
+        let mut incomplete = scan();
+        assert!(incomplete.record(3, 2, 23, 13, true));
+        assert!(incomplete.finish().is_err());
+    }
 }

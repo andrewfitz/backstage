@@ -17,6 +17,9 @@ pub(super) struct Entry {
     pub process: ProcessIdentity,
     pub before: bool,
     pub written: bool,
+    // Legacy entries without this proof remain pending.
+    #[serde(default)]
+    pub pinned_creator: bool,
 }
 
 pub(super) struct Journal {

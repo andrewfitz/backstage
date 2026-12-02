@@ -83,15 +83,14 @@ pub(super) fn execute(
             .ok_or_else(real_input),
     }?;
     let authorize = |fresh: &Window| !cancellation.is_cancelled() && scene.check(fresh);
-    let supports = |operation| support(window, operation);
-    let delivery = backstage_input::perform(window, scene.monitor, &authorize, &supports, action)
+    let delivery = backstage_input::perform(window, scene.monitor, &authorize, support, action)
         .map_err(|error| match error {
-        InputError::NeedsRealInput => real_input(),
-        InputError::TargetChanged if cancellation.is_cancelled() => {
-            BackendError::new("command cancelled")
-        }
-        _ => BackendError::new(error.to_string()),
-    })?;
+            InputError::NeedsRealInput => real_input(),
+            InputError::TargetChanged if cancellation.is_cancelled() => {
+                BackendError::new("command cancelled")
+            }
+            _ => BackendError::new(error.to_string()),
+        })?;
     details["delivery"] = json!(match delivery {
         Delivery::Queued => "queued",
         Delivery::Unknown => {

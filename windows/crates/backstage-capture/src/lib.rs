@@ -11,6 +11,8 @@ pub enum CaptureSource {
     /// Production default until E6 qualifies a source.
     #[default]
     Unavailable,
+    /// Experimental per-window route. E6 must qualify it with dynamic overlap
+    /// and foreign descendants. HWND snapshots cannot attest to frame provenance.
     WindowsGraphicsCapture,
 }
 
@@ -101,15 +103,18 @@ pub fn capture_as(
         for window in &windows {
             require_scope(window, in_scope)?;
         }
+        let mut captured = Vec::with_capacity(windows.len());
         if !windows.is_empty() {
             let mut capture = native::Capture::new()?;
-            for window in &windows {
-                canvas.draw(&capture.window(window, in_scope)?);
+            for window in windows {
+                let (surface, state) = capture.window(window, in_scope)?;
+                canvas.draw(&surface);
+                captured.push((window, state));
             }
         }
         let screenshot = canvas.encode(format)?;
-        for window in windows {
-            require_scope(window, in_scope)?;
+        for (window, state) in captured {
+            state.verify_for_publication(window, in_scope)?;
         }
         Ok(screenshot)
     }

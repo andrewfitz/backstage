@@ -142,7 +142,7 @@ inline void write_support_info(FILE* file, IDispatch* client) {
     std::fputc('}', file);
 }
 
-inline HRESULT connect(IDispatch* client) {
+inline HRESULT connect(IDispatch* client, const wchar_t* reportPath) {
     wchar_t name[] = L"Connect";
     LPOLESTR member = name;
     DISPID id = DISPID_UNKNOWN;
@@ -175,7 +175,7 @@ inline HRESULT connect(IDispatch* client) {
                 static_cast<unsigned long>(hr), static_cast<unsigned long>(detail.scode),
                 static_cast<unsigned>(detail.wCode), static_cast<unsigned long>(errorHr));
     FILE* file = nullptr;
-    if (_wfopen_s(&file, L"native-com-error.json", L"wb") == 0 && file) {
+    if (_wfopen_s(&file, reportPath, L"wb") == 0 && file) {
         std::fprintf(file, "{\"invoke_hresult\":\"0x%08lX\",\"clear_error_hresult\":\"0x%08lX\",\"argument_error\":",
                      static_cast<unsigned long>(hr), static_cast<unsigned long>(clearHr));
         if (argumentError == static_cast<UINT>(-1)) std::fputs("null", file);

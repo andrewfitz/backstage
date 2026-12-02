@@ -42,6 +42,14 @@ if ($ExplicitDesktopSize -and -not $NativeHost) {
     Publish-ProbeResult @((New-ProbeError 'invalid_arguments' 1)) 1
 }
 if ($Mode -in 'Connect', 'EnableTemporarily' -and -not $CompileOnly) {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try {
+        $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+        $elevated = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    } finally { $identity.Dispose() }
+    if ($Mode -eq 'EnableTemporarily' -or $elevated) {
+        Publish-ProbeResult @((New-ProbeError 'protected_prebuilt_supervisor_required' 1)) 1
+    }
     $machineGuid = [guid]::Empty
     if ($ExpectedComputerName -notmatch '\A[A-Za-z0-9][A-Za-z0-9_-]{0,14}\z' -or
         -not [guid]::TryParse($ExpectedMachineGuid, [ref]$machineGuid) -or $machineGuid -eq [guid]::Empty -or
@@ -73,8 +81,7 @@ if ($ScheduleInteractive) {
             $actionArgs += " -ExpectedComputerName $($pinArguments[0]) -ExpectedMachineGuid $($pinArguments[1]) -ExpectedMacAddress $($pinArguments[2])"
         }
         $action = New-ScheduledTaskAction -Execute $powerShell -Argument $actionArgs
-        $runLevel = if ($Mode -eq 'EnableTemporarily' -and -not $CompileOnly) { 'Highest' } else { 'Limited' }
-        $principal = New-ScheduledTaskPrincipal -UserId $sid -LogonType Interactive -RunLevel $runLevel
+        $principal = New-ScheduledTaskPrincipal -UserId $sid -LogonType Interactive -RunLevel Limited
         $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 3) `
             -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
         Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings | Out-Null
@@ -109,12 +116,13 @@ $executable = Join-Path $runDirectory 'ChildSessionProbe.exe'
 $sources = @(
     (Join-Path $PSScriptRoot 'ChildSessionProbe.cs')
     (Join-Path $PSScriptRoot 'ChildSessionSafety.cs')
+    (Join-Path $PSScriptRoot 'LimitedNativeViewer.cs')
 )
 $records = @()
 $code = 1
 $stage = 'compile'
 try {
-    Add-Type -Path $sources -ReferencedAssemblies 'System', 'System.Drawing', 'System.Windows.Forms' `
+    Add-Type -Path $sources -ReferencedAssemblies 'System', 'System.Core', 'System.Drawing', 'System.Windows.Forms' `
         -OutputAssembly $executable -OutputType ConsoleApplication
     if ($CompileOnly) {
         $records = @('{"event":"compile_ok"}')

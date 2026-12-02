@@ -161,30 +161,64 @@ fn ordinary_key(key: u16) -> bool {
     )
 }
 
-/// Queues only application and gesture variants with measured support. The
-/// caller's support closure can also consult the original action for
-/// distinctions such as text encoding or scroll axis.
-///
-/// The caller must hold its containment transaction for this call and keep the
-/// authority callback valid throughout. Before each message, the callback
-/// receives verified identity and live bounds, visibility and minimized state
-/// for the top-level window. The title comes from the selected window.
-/// Recipients must belong to that same process.
+#[cfg(any(windows, test))]
+struct PostSequence<'a> {
+    operation: Operation,
+    authorize: &'a dyn Fn(&Window) -> bool,
+    support: &'a dyn Fn(&Window, Operation) -> bool,
+    posted: bool,
+}
+
+#[cfg(any(windows, test))]
+impl PostSequence<'_> {
+    fn check(&self, live: &Window) -> Result<(), InputError> {
+        if !(self.authorize)(live) {
+            return Err(InputError::TargetChanged);
+        }
+        if !(self.support)(live, self.operation) {
+            return Err(InputError::NeedsRealInput);
+        }
+        Ok(())
+    }
+
+    fn post(
+        &mut self,
+        live: &Window,
+        send: impl FnOnce() -> Result<(), InputError>,
+    ) -> Result<(), InputError> {
+        self.check(live)?;
+        send()?;
+        self.posted = true;
+        Ok(())
+    }
+
+    fn finish(&self, result: Result<(), InputError>) -> Result<Delivery, InputError> {
+        match result {
+            Ok(()) => Ok(Delivery::Queued),
+            Err(_) if self.posted => Ok(Delivery::Unknown),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// Queues measured, supported actions while the caller holds its containment
+/// transaction. Both callbacks receive the same freshly verified top-level
+/// window before dispatch and immediately before each post. The support
+/// callback may also consult the requested action to distinguish encodings,
+/// scroll axes or other variants. Native recipients must remain in the same
+/// process as the selected top-level window.
 pub fn perform(
     window: &Window,
     monitor: Monitor,
     authorize: &dyn Fn(&Window) -> bool,
-    support: &dyn Fn(Operation) -> bool,
+    support: &dyn Fn(&Window, Operation) -> bool,
     action: Action<'_>,
 ) -> Result<Delivery, InputError> {
-    if !support(action.operation()) {
-        return Err(InputError::NeedsRealInput);
-    }
     #[cfg(windows)]
-    return native::perform(window, monitor, authorize, action);
+    return native::perform(window, monitor, authorize, support, action);
     #[cfg(not(windows))]
     {
-        let _ = (window, monitor, authorize);
+        let _ = (window, monitor, authorize, support, action);
         Err(InputError::UnsupportedPlatform)
     }
 }
@@ -196,20 +230,6 @@ mod tests {
     #[test]
     fn left_click_support_does_not_enable_other_clicks() {
         let at = Point { x: 1, y: 2 };
-        let window = Window {
-            hwnd: 0,
-            pid: 0,
-            birth: 0,
-            title: String::new(),
-            bounds: Monitor {
-                left: 0,
-                top: 0,
-                right: 10,
-                bottom: 10,
-            },
-            visible: false,
-            minimized: false,
-        };
         for (right, double, expected) in [
             (false, false, Operation::Click),
             (true, false, Operation::RightClick),
@@ -218,19 +238,56 @@ mod tests {
         ] {
             let action = Action::Click { at, right, double };
             assert_eq!(action.operation(), expected);
-            if expected != Operation::Click {
-                assert!(matches!(
-                    perform(
-                        &window,
-                        window.bounds,
-                        &|_| panic!("must not resolve a target"),
-                        &|operation| operation == Operation::Click,
-                        action
-                    ),
-                    Err(InputError::NeedsRealInput)
-                ));
-            }
         }
+    }
+
+    fn snapshot(title: &str) -> Window {
+        Window {
+            hwnd: 0,
+            pid: 0,
+            birth: 0,
+            title: title.into(),
+            bounds: Monitor {
+                left: 0,
+                top: 0,
+                right: 10,
+                bottom: 10,
+            },
+            visible: false,
+            minimized: false,
+        }
+    }
+
+    #[test]
+    fn support_revocation_aborts_later_posts_and_reports_unknown() {
+        use std::cell::Cell;
+        let count = Cell::new(0);
+        let support = |live: &Window, operation| {
+            assert_eq!(operation, Operation::Click);
+            live.title == "Measured fixture"
+        };
+        let mut sequence = PostSequence {
+            operation: Operation::Click,
+            authorize: &|_| true,
+            support: &support,
+            posted: false,
+        };
+        let unsupported = snapshot("Different title");
+        let denied = sequence.post(&unsupported, || panic!("unsupported message"));
+        assert!(matches!(
+            sequence.finish(denied),
+            Err(InputError::NeedsRealInput)
+        ));
+
+        sequence
+            .post(&snapshot("Measured fixture"), || {
+                count.set(count.get() + 1);
+                Ok(())
+            })
+            .unwrap();
+        let revoked = sequence.post(&unsupported, || panic!("revoked message"));
+        assert!(matches!(sequence.finish(revoked), Ok(Delivery::Unknown)));
+        assert_eq!(count.get(), 1);
     }
 
     #[test]

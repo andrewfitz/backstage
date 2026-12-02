@@ -57,8 +57,7 @@ pub struct Coverage {
     /// Shared sessions whose reported creator PID matches the requested PID.
     /// WASAPI does not expose every participant of other shared sessions.
     pub shared: usize,
-    /// Whether the bounded notification queue lost an event during enumeration
-    /// or since this audio controller opened.
+    /// Whether notification delivery was incomplete since this controller opened.
     pub notifications_lost: bool,
 }
 
@@ -92,6 +91,8 @@ pub enum Peak {
 }
 
 trait Session {
+    fn creator(&self) -> ProcessIdentity;
+
     fn current(
         &self,
         entry: &Entry,
@@ -124,11 +125,15 @@ fn guard_session(
     authority: &impl Fn(ProcessIdentity) -> bool,
     report: &mut Coverage,
 ) -> Result<()> {
+    if session.creator() != process {
+        return Ok(());
+    }
     let entry = Entry {
         key,
         process,
         before: false,
         written: true,
+        pinned_creator: true,
     };
     match session.current(&entry, authority)? {
         Some(true) => report.muted += 1,
@@ -157,8 +162,10 @@ fn restore_session(
     report: &mut RestoreReport,
 ) -> Result<()> {
     let change = match session {
-        Some(session) => session.change(entry, entry.written, entry.before, authority)?,
-        None => Change::Unavailable,
+        Some(session) if entry.pinned_creator && session.creator() == entry.process => {
+            session.change(entry, entry.written, entry.before, authority)?
+        }
+        _ => Change::Unavailable,
     };
     match change {
         Change::Unavailable => report.pending += 1,

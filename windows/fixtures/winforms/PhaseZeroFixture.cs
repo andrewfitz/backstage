@@ -32,7 +32,7 @@ public static class BackstagePhaseZeroFixture
             form.Text = "Backstage fixture " + runId;
             form.StartPosition = FormStartPosition.CenterScreen;
             form.AutoScaleMode = AutoScaleMode.None;
-            form.ClientSize = new Size(340, 290);
+            form.ClientSize = new Size(340, 322);
 
             var marker = new Panel { BackColor = Before, Bounds = new Rectangle(16, 16, 120, 64) };
             var counter = new Label { Text = "Count: 0", Bounds = new Rectangle(154, 18, 160, 22) };
@@ -61,8 +61,14 @@ public static class BackstagePhaseZeroFixture
             var check = new CheckBox { Text = "Fixture toggle", Bounds = new Rectangle(154, 155, 150, 25) };
 
             var menuResult = new Label { Text = "Menu idle", Bounds = new Rectangle(154, 185, 150, 24) };
-            var menuAction = new MenuItem("Run fixture action", delegate { menuResult.Text = "Menu invoked"; });
-            form.Menu = new MainMenu(new[] { new MenuItem("Fixture menu", new[] { menuAction }) });
+            var menuAction = new ToolStripMenuItem("Run fixture action") { AccessibleName = "Run fixture action" };
+            menuAction.Click += delegate { menuResult.Text = "Menu invoked"; };
+            var fixtureMenu = new ToolStripMenuItem("Fixture menu") { AccessibleName = "Fixture menu" };
+            fixtureMenu.DropDownItems.Add(menuAction);
+            // Leave the original client coordinates available for the controls and pixel checks.
+            var menu = new MenuStrip { Dock = DockStyle.Bottom };
+            menu.Items.Add(fixtureMenu);
+            form.MainMenuStrip = menu;
 
             var dialogButton = new Button { Text = "Open dialog", Bounds = new Rectangle(16, 235, 130, 28) };
             dialogButton.Click += delegate
@@ -81,7 +87,7 @@ public static class BackstagePhaseZeroFixture
 
             form.Controls.AddRange(new Control[]
             {
-                marker, counter, increment, text, password, choices, check, menuResult, dialogButton, secondButton
+                marker, counter, increment, text, password, choices, check, menuResult, dialogButton, secondButton, menu
             });
             timer.Start();
             Application.Run(form);

@@ -16,6 +16,7 @@ pub(super) fn execute(
     scene: &Scene,
     pid: u32,
     cancellation: &dyn Cancellation,
+    may_post_menu: &dyn Fn(&Window) -> bool,
 ) -> BackendResult<Value> {
     cancellation.check()?;
     let authorized = |window: &Window| !cancellation.is_cancelled() && scene.check(window);
@@ -84,8 +85,9 @@ pub(super) fn execute(
         "wait" => wait(uia, args, scene, &authorized, cancellation),
         "menu" => {
             let window = window_by_selector(&scene.windows, "0")?;
+            let post_authorized = |window: &Window| authorized(window) && may_post_menu(window);
             let delivery = uia
-                .menu(window, &authorized, argument(args, 0)?)
+                .menu_with_post_authority(window, &authorized, &post_authorized, argument(args, 0)?)
                 .map_err(ui_error)?;
             Ok(match delivery {
                 Delivery::Confirmed => input(),
@@ -269,49 +271,49 @@ fn wait(
         .map(|selector| window_by_selector(&scene.windows, selector))
         .transpose()?;
     let start = Instant::now();
-    while start.elapsed() < budget {
+    let remaining = || budget.saturating_sub(start.elapsed());
+    let mut first = 0usize;
+    while !remaining().is_zero() {
         cancellation.check()?;
-        let windows = scene.current_windows()?;
-        let mut matched = None;
-        let mut complete_scan = true;
-        for window in windows.iter().filter(|window| {
-            selected.is_none_or(|selected| {
+        let mut windows = scene.current_windows()?;
+        if let Some(selected) = selected {
+            windows.retain(|window| {
                 (selected.hwnd, selected.pid, selected.birth)
                     == (window.hwnd, window.pid, window.birth)
-            })
-        }) {
+            });
+        }
+        let scan = scan_windows(&windows, first, remaining, |window, share| {
             cancellation.check()?;
-            let remaining = budget.saturating_sub(start.elapsed());
-            if remaining.is_zero() {
-                complete_scan = false;
-                break;
-            }
-            let result = uia.find_with_budget(window, authorized, role, text, remaining);
+            let result = uia.find_with_budget(window, authorized, role, text, share);
             cancellation.check()?;
             if !scene.check(window) {
-                // A modal or secondary window can close during traversal. Refresh the
-                // authorized window list before treating this as a successful --gone poll.
-                complete_scan = false;
-                break;
+                // Refresh the authorized window list before accepting a --gone result.
+                return Ok(Scan::Incomplete);
             }
-            let nodes = result.map_err(ui_error)?;
-            if let Some(node) = nodes.first() {
-                matched = Some(present(node, scene.monitor));
-                break;
-            }
-        }
+            wait_observation(
+                result.map(|nodes| nodes.first().map(|node| present(node, scene.monitor))),
+            )
+        })?;
         cancellation.check()?;
         if !(scene.snapshot_valid)() {
             return Err(ui_error(Error::Unauthorized));
         }
-        if complete_scan && matched.is_none() == gone && start.elapsed() < budget {
-            return Ok(json!({
-                "ok": true,
-                "element": matched.unwrap_or_else(|| json!({"gone": true})),
-                "seconds": start.elapsed().as_secs_f64(),
-            }));
+        if !remaining().is_zero() {
+            let element = match scan {
+                Scan::Matched(element) if !gone => Some(element),
+                Scan::Missing if gone => Some(json!({"gone": true})),
+                _ => None,
+            };
+            if let Some(element) = element {
+                return Ok(json!({
+                    "ok": true,
+                    "element": element,
+                    "seconds": start.elapsed().as_secs_f64(),
+                }));
+            }
         }
-        std::thread::sleep(POLL_INTERVAL.min(budget.saturating_sub(start.elapsed())));
+        first = first.wrapping_add(1);
+        std::thread::sleep(POLL_INTERVAL.min(remaining()));
     }
     cancellation.check()?;
     let disappearance = if gone { "disappearance of " } else { "" };
@@ -323,4 +325,106 @@ fn wait(
         )
         .trim_end(),
     ))
+}
+
+enum Scan<T> {
+    Matched(T),
+    Missing,
+    Incomplete,
+}
+
+fn wait_observation<T>(result: Result<Option<T>, Error>) -> BackendResult<Scan<T>> {
+    match result {
+        Ok(Some(value)) => Ok(Scan::Matched(value)),
+        Ok(None) => Ok(Scan::Missing),
+        Err(Error::Timeout | Error::Busy) => Ok(Scan::Incomplete),
+        Err(error) => Err(ui_error(error)),
+    }
+}
+
+fn scan_windows<W, T>(
+    windows: &[W],
+    first: usize,
+    remaining: impl Fn() -> Duration,
+    mut probe: impl FnMut(&W, Duration) -> BackendResult<Scan<T>>,
+) -> BackendResult<Scan<T>> {
+    if windows.is_empty() {
+        return Ok(Scan::Missing);
+    }
+    let first = first % windows.len();
+    let mut result = Scan::Missing;
+    for (index, window) in windows[first..].iter().chain(&windows[..first]).enumerate() {
+        // Reserve an equal share of the remaining time for every remaining window.
+        let share = remaining().div_f64((windows.len() - index) as f64);
+        if share.is_zero() {
+            return Ok(Scan::Incomplete);
+        }
+        match probe(window, share)? {
+            Scan::Matched(value) => return Ok(Scan::Matched(value)),
+            Scan::Incomplete => result = Scan::Incomplete,
+            Scan::Missing => {}
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn wait_reserves_time_for_healthy_windows_and_requires_a_complete_gone_scan() {
+        let short_timeout = Duration::from_millis(40);
+        let remaining = Cell::new(short_timeout);
+        let mut visited = Vec::new();
+        let scan = scan_windows(
+            &["stuck", "healthy"],
+            0,
+            || remaining.get(),
+            |window, share| {
+                visited.push(*window);
+                if *window == "stuck" {
+                    assert_eq!(share, short_timeout / 2);
+                    remaining.set(remaining.get() - share);
+                    wait_observation(Err(Error::Timeout))
+                } else {
+                    assert!(!share.is_zero());
+                    wait_observation(Ok(Some("dialog")))
+                }
+            },
+        )
+        .unwrap();
+        assert!(matches!(scan, Scan::Matched("dialog")));
+        assert_eq!(visited, ["stuck", "healthy"]);
+
+        remaining.set(short_timeout);
+        visited.clear();
+        let scan = scan_windows(
+            &["stuck", "healthy"],
+            1,
+            || remaining.get(),
+            |window, share| {
+                visited.push(*window);
+                if *window == "stuck" {
+                    remaining.set(remaining.get() - share);
+                    wait_observation(Err(Error::Busy))
+                } else {
+                    wait_observation(Ok(None::<()>))
+                }
+            },
+        )
+        .unwrap();
+        assert!(matches!(scan, Scan::Incomplete));
+        assert_eq!(visited, ["healthy", "stuck"]);
+
+        let scan = scan_windows(
+            &["healthy"],
+            2,
+            || short_timeout,
+            |_, _| wait_observation(Ok(None::<()>)),
+        )
+        .unwrap();
+        assert!(matches!(scan, Scan::Missing));
+    }
 }
