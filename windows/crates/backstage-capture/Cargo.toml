@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 backstage-launch = { path = "../backstage-launch" }
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 png = "0.18"
 
 [target.'cfg(windows)'.dependencies]

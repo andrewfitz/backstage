@@ -40,11 +40,22 @@ pub struct Screenshot {
     pub height: u32,
 }
 
-/// Capture a physical screen rectangle from scoped windows in bottom-to-top order.
-/// The raster scale is independent of Windows DPI. Input coordinates are
-/// `origin + image_pixel / scale` in the same per-monitor-aware screen units as
-/// the supplied bounds. An intersecting window that fails capture fails the
-/// entire request. The callback must validate current session ownership.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageFormat {
+    Png,
+    Jpeg,
+}
+
+#[derive(Debug)]
+pub struct EncodedScreenshot {
+    pub bytes: Vec<u8>,
+    pub origin: (i32, i32),
+    pub scale: f64,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Capture scoped windows as a PNG. See [`capture_as`] for the coordinate and ownership contract.
 pub fn capture(
     bounds: Monitor,
     windows: &[Window],
@@ -52,6 +63,29 @@ pub fn capture(
     source: CaptureSource,
     in_scope: &dyn Fn(&Window) -> bool,
 ) -> Result<Screenshot, CaptureError> {
+    let shot = capture_as(bounds, windows, scale, source, in_scope, ImageFormat::Png)?;
+    Ok(Screenshot {
+        png: shot.bytes,
+        origin: shot.origin,
+        scale: shot.scale,
+        width: shot.width,
+        height: shot.height,
+    })
+}
+
+/// Capture a physical screen rectangle from scoped windows in bottom-to-top order.
+/// The raster scale is independent of Windows DPI. Input coordinates are
+/// `origin + image_pixel / scale` in the same per-monitor-aware screen units as
+/// the supplied bounds. An intersecting window that fails capture fails the
+/// entire request. The callback must validate current session ownership.
+pub fn capture_as(
+    bounds: Monitor,
+    windows: &[Window],
+    scale: f64,
+    source: CaptureSource,
+    in_scope: &dyn Fn(&Window) -> bool,
+    format: ImageFormat,
+) -> Result<EncodedScreenshot, CaptureError> {
     if source == CaptureSource::Unavailable {
         return Err(CaptureError::reason("no source has been qualified by E6"));
     }
@@ -73,7 +107,7 @@ pub fn capture(
                 canvas.draw(&capture.window(window, in_scope)?);
             }
         }
-        let screenshot = canvas.encode()?;
+        let screenshot = canvas.encode(format)?;
         for window in windows {
             require_scope(window, in_scope)?;
         }
@@ -81,7 +115,7 @@ pub fn capture(
     }
     #[cfg(not(windows))]
     {
-        let _ = (bounds, windows, scale, in_scope);
+        let _ = (bounds, windows, scale, in_scope, format);
         Err(CaptureError::reason("window capture requires Windows"))
     }
 }
@@ -201,20 +235,28 @@ impl Canvas {
         }
     }
 
-    fn encode(self) -> Result<Screenshot, CaptureError> {
+    fn encode(self, format: ImageFormat) -> Result<EncodedScreenshot, CaptureError> {
         let width = self.width as u32;
         let height = self.height as u32;
-        let mut png = Vec::new();
-        let mut encoder = png::Encoder::new(&mut png, width, height);
-        encoder.set_color(png::ColorType::Rgb);
-        let encode_error = |error: png::EncodingError| CaptureError::reason(error.to_string());
-        {
-            let mut writer = encoder.write_header().map_err(encode_error)?;
-            writer.write_image_data(&self.rgb).map_err(encode_error)?;
-            writer.finish().map_err(encode_error)?;
+        let mut bytes = Vec::new();
+        match format {
+            ImageFormat::Png => {
+                let mut encoder = png::Encoder::new(&mut bytes, width, height);
+                encoder.set_color(png::ColorType::Rgb);
+                let encode_error =
+                    |error: png::EncodingError| CaptureError::reason(error.to_string());
+                let mut writer = encoder.write_header().map_err(encode_error)?;
+                writer.write_image_data(&self.rgb).map_err(encode_error)?;
+                writer.finish().map_err(encode_error)?;
+            }
+            ImageFormat::Jpeg => {
+                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 90)
+                    .encode(&self.rgb, width, height, image::ExtendedColorType::Rgb8)
+                    .map_err(|error| CaptureError::reason(error.to_string()))?;
+            }
         }
-        Ok(Screenshot {
-            png,
+        Ok(EncodedScreenshot {
+            bytes,
             origin: (self.bounds.left, self.bounds.top),
             scale: self.scale,
             width,

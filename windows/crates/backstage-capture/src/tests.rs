@@ -18,8 +18,8 @@ fn fill(bounds: Monitor, color: [u8; 4]) -> Surface {
     }
 }
 
-fn decode(shot: &Screenshot) -> Vec<u8> {
-    let mut reader = png::Decoder::new(Cursor::new(&shot.png))
+fn decode(shot: &EncodedScreenshot) -> Vec<u8> {
+    let mut reader = png::Decoder::new(Cursor::new(&shot.bytes))
         .read_info()
         .unwrap();
     let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
@@ -35,7 +35,7 @@ fn clipped_premultiplied_layers_preserve_z_order_and_neutral_grey() {
     canvas.draw(&fill(rect(-5, -2, -2, -1), [0, 0, 255, 255]));
     canvas.draw(&fill(rect(-3, -2, -1, -1), [128, 0, 0, 128]));
     canvas.draw(&fill(rect(-4, -3, 0, -2), [0, 255, 0, 255]));
-    let shot = canvas.encode().unwrap();
+    let shot = canvas.encode(ImageFormat::Png).unwrap();
     assert_eq!(shot.origin, (-4, -2));
     assert_eq!(shot.scale, 1.0);
     assert_eq!(
@@ -52,7 +52,7 @@ fn raster_scale_maps_pixels_back_to_physical_coordinates() {
     for (scale, expected_width, expected_marker_pixel) in [(1.0, 4, 2), (1.5, 6, 3), (2.0, 8, 4)] {
         let mut canvas = Canvas::new(bounds, scale).unwrap();
         canvas.draw(&marker);
-        let shot = canvas.encode().unwrap();
+        let shot = canvas.encode(ImageFormat::Png).unwrap();
         assert_eq!(shot.width, expected_width);
         assert_eq!(
             shot.origin.0 as f64 + expected_marker_pixel as f64 / shot.scale,
@@ -117,4 +117,32 @@ fn out_of_scope_window_is_rejected_before_native_setup() {
         result.unwrap_err().to_string(),
         "capture unavailable: window is outside the requesting session"
     );
+}
+
+#[test]
+fn jpeg_preserves_dimensions_metadata_and_composited_colours() {
+    let mut canvas = Canvas::new(rect(-40, 80, -24, 88), 2.0).unwrap();
+    canvas.draw(&fill(rect(-40, 80, -32, 88), [10, 80, 220, 255]));
+    let shot = canvas.encode(ImageFormat::Jpeg).unwrap();
+    let decoded = image::load_from_memory_with_format(&shot.bytes, image::ImageFormat::Jpeg)
+        .unwrap()
+        .into_rgb8();
+
+    assert_eq!(decoded.dimensions(), (32, 16));
+    assert_eq!(decoded.dimensions(), (shot.width, shot.height));
+    assert_eq!((shot.origin, shot.scale), ((-40, 80), 2.0));
+    for (sample, expected) in [
+        (decoded.get_pixel(4, 4), [220, 80, 10]),
+        (decoded.get_pixel(28, 4), [GREY; 3]),
+    ] {
+        assert!(
+            sample
+                .0
+                .into_iter()
+                .zip(expected)
+                .all(|(a, b)| a.abs_diff(b) <= 4),
+            "decoded JPEG pixel {:?} differs from {expected:?}",
+            sample.0
+        );
+    }
 }
