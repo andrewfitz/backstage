@@ -24,6 +24,12 @@ pub struct TraySnapshot {
     pub keep_in_tray: bool,
     pub can_install_display_driver: bool,
     pub default_home: bool,
+    #[serde(default = "default_tray_enabled")]
+    pub tray_enabled: bool,
+}
+
+fn default_tray_enabled() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -49,6 +55,10 @@ pub enum TrayAction {
 pub trait TrayController: Send + Sync {
     fn snapshot(&self) -> BackendResult<TraySnapshot>;
     fn perform(&self, action: TrayAction) -> BackendResult<Value>;
+
+    fn preview_windows(&self, _pid: u32, _birth: u64) -> BackendResult<Vec<TrayWindow>> {
+        Ok(Vec::new())
+    }
 
     fn should_exit(&self) -> bool {
         false

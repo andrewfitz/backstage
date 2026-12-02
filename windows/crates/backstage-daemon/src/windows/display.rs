@@ -14,9 +14,9 @@ use std::{
 };
 
 use backstage_backend::{
-    AppTarget, Audio, Availability, Backend, BackendError, BackendMode, BackendResult,
+    Adoption, AppTarget, Audio, Availability, Backend, BackendError, BackendMode, BackendResult,
     Cancellation, CommandRequest, Containment, LaunchOutcome, LaunchProfile, LaunchRequest,
-    LaunchTier, OperationContext,
+    LaunchTier, OperationContext, tray::TrayWindow,
 };
 use backstage_core::{
     args::Args,
@@ -41,6 +41,9 @@ pub trait DisplayHost: Send + Sync {
     fn primary_slot(&self) -> u32;
     fn monitor(&self, slot: u32) -> BackendResult<Monitor>;
     fn user_monitor(&self) -> BackendResult<Monitor>;
+    /// Resolves only a verified physical output. Return None for windows on
+    /// a Backstage monitor (including one leased by a different daemon).
+    fn physical_monitor_of(&self, window: &Window) -> BackendResult<Option<Monitor>>;
     fn plug(&self, slot: u32, context: &OperationContext) -> BackendResult<Monitor>;
     fn unplug(&self, slot: u32) -> BackendResult<()>;
     fn diagnostics(&self) -> BackendResult<Value>;
@@ -73,6 +76,7 @@ struct State {
     slots: BTreeMap<u32, slots::OwnedDisplay>,
     suspension: Suspension,
     hidden_for_suspend: bool,
+    auto_send: effects::AutoSendState,
 }
 
 struct DisplayApp {
@@ -265,6 +269,7 @@ impl DisplayBackend {
         let user_monitor = self.host.user_monitor()?;
         app.show(user_monitor)?;
         state.apps.remove(&id);
+        state.auto_send.exempt_process(id);
         Ok(json!({"ok": true, "pid": id.pid, "mode": "display", "taskbar": "restored"}))
     }
 
@@ -491,7 +496,42 @@ impl Backend for DisplayBackend {
                 audio.update(&app.native.pids()?)?;
             }
         }
-        self.reap_slots(&mut state)
+        self.reap_slots(&mut state)?;
+        drop(state);
+        self.auto_send()
+    }
+
+    fn drain_adoptions(&self) -> BackendResult<Vec<Adoption>> {
+        Ok(self.state()?.auto_send.drain())
+    }
+
+    fn exempt_visible_launch(&self, target: &str, cwd: &Path) -> BackendResult<()> {
+        self.exempt_target(target, cwd)
+    }
+
+    fn preview_windows(&self, target: &AppTarget) -> BackendResult<Vec<TrayWindow>> {
+        let mut state = self.state()?;
+        if !state.suspension.pixels_available() || !self.host.health()?.allows_pixels() {
+            return Ok(Vec::new());
+        }
+        let app = live_app(
+            &mut state,
+            ProcessIdentity {
+                pid: target.pid,
+                birth: target.birth,
+            },
+        )?;
+        Ok(app
+            .native
+            .windows()?
+            .into_iter()
+            .filter(|window| window.visible)
+            .map(|window| TrayWindow {
+                hwnd: window.hwnd as u64,
+                pid: window.pid,
+                birth: window.birth,
+            })
+            .collect())
     }
 
     fn shutdown(&self) -> BackendResult<()> {

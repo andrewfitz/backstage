@@ -177,6 +177,7 @@ impl WindowInfo {
             window: Window {
                 hwnd: hwnd as usize,
                 pid: owner.process.pid,
+                birth: owner.process.created_at,
                 title: String::from_utf16_lossy(&title[..count as usize]),
                 bounds: rect.into(),
                 visible,
@@ -277,7 +278,7 @@ pub fn raise_job_window(job: &Handle, handle: usize) -> Result<(), LaunchError> 
                 0,
                 0,
                 0,
-                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER,
+                SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER,
             )
         },
         "raise window",
@@ -322,7 +323,7 @@ fn resize_window(
     change_window(info, info.ex_style, fit(bounds, monitor, false), 0)
 }
 
-fn set_style(hwnd: HWND, style: u32) -> Result<(), LaunchError> {
+fn write_style(hwnd: HWND, style: u32) -> Result<(), LaunchError> {
     unsafe { SetLastError(0) };
     let old = unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style as isize) };
     if old == 0 && unsafe { GetLastError() } != 0 {
@@ -331,8 +332,51 @@ fn set_style(hwnd: HWND, style: u32) -> Result<(), LaunchError> {
     Ok(())
 }
 
-fn move_window(hwnd: HWND, bounds: Monitor, extra: u32) -> Result<(), LaunchError> {
-    let flags = SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | extra;
+fn set_style(info: &WindowInfo, style: u32) -> Result<(), LaunchError> {
+    let handle = info.window.hwnd;
+    let owner = info.owner;
+    let previous = info.ex_style;
+    let (complete, result) = std::sync::mpsc::sync_channel(0);
+    std::thread::Builder::new()
+        .name("backstage-window-style".into())
+        .spawn(move || {
+            let hwnd = handle as HWND;
+            let change = (|| {
+                if window_owner(hwnd, None) != Some(owner) {
+                    return Err(LaunchError::Refused(
+                        "the window no longer belongs to this process",
+                    ));
+                }
+                confirm_responsive(hwnd)?;
+                write_style(hwnd, style)
+            })();
+            let wrote = change.is_ok();
+            if complete.send(change).is_err() && wrote && window_owner(hwnd, None) == Some(owner) {
+                // A stalled GUI can return after the caller lost its deadline. Restore
+                // only the exact style this operation wrote to the same window.
+                let current = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+                if current == style {
+                    let _ = write_style(hwnd, previous);
+                }
+            }
+        })
+        .map_err(|source| LaunchError::System {
+            operation: "start window style update",
+            source,
+        })?;
+    result
+        .recv_timeout(Duration::from_millis(250))
+        .map_err(|_| LaunchError::Refused("window did not confirm its new style"))?
+}
+
+fn move_window(info: &WindowInfo, bounds: Monitor, extra: u32) -> Result<(), LaunchError> {
+    let hwnd = info.verify()?;
+    let flags = SWP_ASYNCWINDOWPOS
+        | SWP_NOZORDER
+        | SWP_NOOWNERZORDER
+        | SWP_NOACTIVATE
+        | SWP_FRAMECHANGED
+        | extra;
     checked(
         unsafe {
             SetWindowPos(
@@ -345,8 +389,54 @@ fn move_window(hwnd: HWND, bounds: Monitor, extra: u32) -> Result<(), LaunchErro
                 flags,
             )
         },
-        "place window",
-    )
+        "queue window placement",
+    )?;
+    let visible = if extra & SWP_SHOWWINDOW != 0 {
+        true
+    } else if extra & SWP_HIDEWINDOW != 0 {
+        false
+    } else {
+        info.window.visible
+    };
+    let deadline = Instant::now() + Duration::from_millis(200);
+    loop {
+        info.verify()?;
+        let mut current = RECT::default();
+        checked(
+            unsafe { GetWindowRect(hwnd, &mut current) },
+            "verify window placement",
+        )?;
+        if Monitor::from(current) == bounds && (unsafe { IsWindowVisible(hwnd) } != 0) == visible {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(LaunchError::Refused(
+                "window did not confirm its new position",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn confirm_responsive(hwnd: HWND) -> Result<(), LaunchError> {
+    let mut result = 0;
+    if unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_NULL,
+            0,
+            0,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            150,
+            &mut result,
+        )
+    } == 0
+    {
+        return Err(LaunchError::Refused(
+            "window stopped responding before placement",
+        ));
+    }
+    Ok(())
 }
 
 fn fit(bounds: Monitor, target: Monitor, reposition: bool) -> Monitor {
@@ -388,15 +478,26 @@ fn change_window(
     bounds: Monitor,
     flags: u32,
 ) -> Result<(), LaunchError> {
-    let hwnd = info.verify()?;
     if style != info.ex_style {
-        set_style(hwnd, style)?;
+        set_style(info, style)?;
     }
-    if let Err(error) = move_window(hwnd, bounds, flags) {
-        return match set_style(hwnd, info.ex_style) {
-            Ok(()) => Err(error),
-            Err(rollback) => Err(rollback_error(error, rollback)),
-        };
+    if let Err(error) = move_window(info, bounds, flags) {
+        let rollback = (|| {
+            let current = WindowInfo::read(info.verify()?, info.owner)?;
+            if current.ex_style != info.ex_style {
+                set_style(&current, info.ex_style)?;
+            }
+            let visibility = if info.window.visible {
+                SWP_SHOWWINDOW
+            } else {
+                SWP_HIDEWINDOW
+            };
+            move_window(&current, info.window.bounds, visibility)
+        })();
+        return Err(match rollback {
+            Ok(()) => error,
+            Err(rollback) => rollback_error(error, rollback),
+        });
     }
     Ok(())
 }
@@ -459,6 +560,18 @@ impl WindowRestore {
             current.window.bounds
         };
         change_window(&current, style, bounds, 0)
+    }
+
+    pub fn show_if_hidden(self) -> Result<(), LaunchError> {
+        let hwnd = self.hwnd as HWND;
+        let owner = WindowOwner {
+            process: self.process,
+            thread: self.thread,
+        };
+        if window_owner(hwnd, None) == Some(owner) && unsafe { IsWindowVisible(hwnd) } == 0 {
+            change_visibility(hwnd, owner, true)?;
+        }
+        Ok(())
     }
 }
 
@@ -599,8 +712,7 @@ impl AdoptedWindow {
 
     pub fn set_visible(&self, visible: bool) -> Result<(), LaunchError> {
         let hwnd = self.original.verify()?;
-        unsafe { ShowWindowAsync(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE }) };
-        Ok(())
+        change_visibility(hwnd, self.original.owner, visible)
     }
 
     pub fn quit(&self) -> Result<(), LaunchError> {
@@ -608,6 +720,33 @@ impl AdoptedWindow {
             unsafe { PostMessageW(self.original.verify()?, WM_CLOSE, 0, 0) },
             "close user window",
         )
+    }
+}
+
+fn change_visibility(hwnd: HWND, owner: WindowOwner, visible: bool) -> Result<(), LaunchError> {
+    if (unsafe { IsWindowVisible(hwnd) } != 0) == visible {
+        return Ok(());
+    }
+    checked(
+        unsafe { ShowWindowAsync(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE }) },
+        "queue window visibility change",
+    )?;
+    let deadline = Instant::now() + Duration::from_millis(200);
+    loop {
+        if window_owner(hwnd, None) != Some(owner) {
+            return Err(LaunchError::Refused(
+                "the window no longer belongs to this process",
+            ));
+        }
+        if (unsafe { IsWindowVisible(hwnd) } != 0) == visible {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(LaunchError::Refused(
+                "window did not confirm its new visibility",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -741,7 +880,13 @@ impl Tracker {
         if let Some(thread) = self.thread.take() {
             self.stop.store(true, Ordering::Release);
             thread.thread().unpark();
-            let _ = thread.join();
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while !thread.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if thread.is_finished() {
+                let _ = thread.join();
+            }
         }
     }
 }
