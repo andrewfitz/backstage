@@ -18,6 +18,8 @@ $expiry = [datetime]'<future expiry with UTC offset>'
 
 Use a fresh trial directory for each signer. Prepare signs the DLL, regenerates and signs the catalog, exports the public certificate and deletes the private key. It records the hashes and expiry in trial.json. The package carries no trusted timestamp. Use the same prepared trial directory across boot configurations.
 
+Append -Enumeration Root to Prepare for the explicit SetupAPI root-device trial. The saved method applies to Control, SecureBoot, both expiry modes, and Cleanup. A different method requires a fresh trial directory. Software enumeration is the default, including for existing trials that predate this option.
+
 ## Valid certificate trials
 
 Run the probe from the unlocked console or from an elevated interactive scheduled task. E1 uses the E0 frame cue to identify an extended sample output when several sample monitors are active. It verifies the two patterns from JPEG XR or PNG dumps under one dump key, even if Windows reports a different adapter identifier for that key. The probe keeps the existing display layout. If all sample monitors are inactive or mirrored, extend a sample monitor in Display Settings while the probe waits and keep the original console output active.
@@ -42,7 +44,7 @@ Use -FrameWaitSeconds to extend the per-phase capture wait. The report records e
    & $probe @identity -Mode SecureBoot -RequireMemoryIntegrity
    ~~~
 
-The probe checks the running boot, stages only the sample package and verifies which exact INF bound its uniquely named software devnode. It identifies the resulting display through SetupAPI and checks two patterns in IddCx swap-chain dumps. Reports include PnP problem code, boot and Code Integrity flags, catalog trust, sample-related Code Integrity and Defender events, and the paths and hashes of the two frames. Treat a known Defender status or Smart App Control state as configuration evidence. An event or a reproducible behavioral difference is needed to attribute a block to one of those features. [Microsoft Smart App Control states](https://learn.microsoft.com/windows/apps/develop/smart-app-control/test-your-app-with-smart-app-control).
+The probe checks the running boot, stages only the sample package and verifies which exact INF bound its uniquely named sample devnode. It identifies the resulting display through SetupAPI and checks two patterns in IddCx swap-chain dumps. Reports include the enumeration method, PnP problem code, boot and Code Integrity flags, catalog trust, sample-related Code Integrity and Defender events, and the paths and hashes of the two frames. Treat a known Defender status or Smart App Control state as configuration evidence. An event or a reproducible behavioral difference is needed to attribute a block to one of those features. [Microsoft Smart App Control states](https://learn.microsoft.com/windows/apps/develop/smart-app-control/test-your-app-with-smart-app-control).
 
 ## Expired certificate trials
 
@@ -57,7 +59,7 @@ Collect each mode's result.json and matched frame images from its subdirectory. 
 
 ## Cleanup
 
-Each trial records its new device instance, closes the handle, and removes the exact disconnected instance before checking its absence. It verifies the original console paths, modes and placement and removes the OEM package only when its INF and stored catalog match. Signer preflight checks both certificate stores before importing anything. The trial records each import in trial.json and rolls back only those entries. Device, package and certificate cleanup are attempted independently.
+The root trial records its exact instance after SetupAPI creates it and before persistent registration. Software enumeration closes its device handle before removing any disconnected entry. Both trials remove only the recorded device, verify its absence and compare the resulting console topology with the original baseline. They delete the OEM package only when its INF and stored catalog match. Signer preflight checks both certificate stores before importing anything. The trial records each import in trial.json and rolls back only those entries. Device, package and certificate cleanup are attempted independently.
 
 A successful Secure Boot trial explicitly retained for expiry keeps the staged package and public trust for the next boot. For interrupted trials or to discard retained state, run this on the same disposable guest.
 
@@ -67,4 +69,4 @@ A successful Secure Boot trial explicitly retained for expiry keeps the staged p
 
 Recover an interrupted Prepare from the guest checkpoint if it ended before writing trial.json. Use the checkpoint for older trial residue without recorded device or certificate ownership. Keep the trial evidence directory for the E1 write-up.
 
-Run Test-IddSampleTrust.ps1 for mocked signer and rollback checks. The sibling iddcx-sample/Test-IddSampleFrames.ps1 checks frame artifact selection, ordering, hashes and topology rechecks with a mocked decoder. These tests run independently of the VM.
+Run Test-IddSampleTrust.ps1 for mocked signer and rollback checks and Test-IddX64TrialState.ps1 for persisted enumeration and exact-device cleanup checks. The sibling iddcx-sample/Test-IddSampleFrames.ps1 checks frame artifact selection, ordering, hashes and topology rechecks with a mocked decoder. These tests run independently of the VM.
