@@ -19,6 +19,7 @@ internal static class ChildSessionProbe
     private const string ChildIdFile = "owned-child.txt";
     private const string WorkerLogFile = "viewer.jsonl";
     private const string WorkerStageFile = "viewer-stage.txt";
+    private const string NativeErrorFile = "native-com-error.json";
     private const string GateName = @"Global\Backstage.E0.ChildSessionProbe";
     private const int StartBudgetMs = 45000;
     private const int OverallBudgetMs = 100000;
@@ -147,12 +148,17 @@ internal static class ChildSessionProbe
         }
     }
 
-    private static string RecoveryRoot()
+    private static string ProbeDataRoot()
     {
         string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         if (string.IsNullOrEmpty(local))
             throw new IOException("The local application data directory is unavailable.");
-        return Path.Combine(local, "BackstageTests", "ChildSessionRecovery");
+        return Path.Combine(local, "BackstageTests");
+    }
+
+    private static string RecoveryRoot()
+    {
+        return Path.Combine(ProbeDataRoot(), "ChildSessionRecovery");
     }
 
     private static int PrepareConnection(GuestPins pins, uint parent, Dictionary<uint, int> baseline,
@@ -209,6 +215,7 @@ internal static class ChildSessionProbe
         bool viewerExited = false;
         bool cleanupVerified = false;
         bool settingVerified = false;
+        bool keepNativeScratch = false;
         int result = 1;
         string runId = Guid.NewGuid().ToString("N");
         string scratch = Path.Combine(Path.GetTempPath(), "BackstageE0Child-" + runId);
@@ -319,6 +326,21 @@ internal static class ChildSessionProbe
                 {
                     result = Fail("read_viewer_trace", error);
                 }
+                if (nativeHost)
+                {
+                    keepNativeScratch = viewerStarted && !viewerExited;
+                    if (!keepNativeScratch)
+                    {
+                        try { RetainNativeErrorReport(scratch, runId); }
+                        catch (Exception error)
+                        {
+                            keepNativeScratch = true;
+                            result = Fail("retain_native_com_details", error);
+                        }
+                    }
+                    if (keepNativeScratch)
+                        Trace("native_com_scratch_retained", "\"run_id\":\"" + runId + "\"");
+                }
                 if (viewerStarted && !viewerExited)
                     result = Fail("viewer_termination_unverified", null);
                 else if (journal != null)
@@ -367,7 +389,7 @@ internal static class ChildSessionProbe
                 }
                 try
                 {
-                    if (Directory.Exists(scratch))
+                    if (!keepNativeScratch && Directory.Exists(scratch))
                         Directory.Delete(scratch, true);
                 }
                 catch (Exception error)
@@ -379,6 +401,17 @@ internal static class ChildSessionProbe
 
         Trace("complete", "\"ok\":" + Boolean(result == 0));
         return result;
+    }
+
+    private static void RetainNativeErrorReport(string scratch, string runId)
+    {
+        string source = Path.Combine(scratch, NativeErrorFile);
+        if (!File.Exists(source))
+            return;
+        string diagnostics = Path.Combine(ProbeDataRoot(), "ChildSessionDiagnostics");
+        Directory.CreateDirectory(diagnostics);
+        File.Move(source, Path.Combine(diagnostics, runId + ".json"));
+        Trace("native_com_details_retained", "\"run_id\":\"" + runId + "\"");
     }
 
     private static void ReplayViewerLog(string path)

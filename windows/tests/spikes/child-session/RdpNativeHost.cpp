@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <ocidl.h>
 #include <olectl.h>
+#include <wtsapi32.h>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -10,6 +11,14 @@
 #include <memory>
 #include <new>
 #include <string>
+
+#include "RdpDispatchDiagnostics.h"
+
+#ifdef __MINGW32__
+// MinGW exports these documented Wtsapi32 imports, but its header omits them.
+extern "C" DECLSPEC_IMPORT BOOL WINAPI WTSIsChildSessionsEnabled(PBOOL enabled);
+extern "C" DECLSPEC_IMPORT BOOL WINAPI WTSGetChildSessionId(PULONG childSessionId);
+#endif
 
 namespace {
 
@@ -20,6 +29,7 @@ constexpr UINT runProbe = WM_APP + 1;
 constexpr wchar_t windowClass[] = L"BackstageE0NativeRdp";
 constexpr wchar_t gateName[] = L"Global\\Backstage.E0.ChildSessionProbe";
 constexpr wchar_t scratchPrefix[] = L"BackstageE0Child-";
+constexpr wchar_t loopback[] = L"localhost";
 bool supervised = false;
 bool connecting = false;
 std::wstring permit;
@@ -50,10 +60,7 @@ HRESULT step(const char* name, Action action, bool cleanup = false) {
     return recorded || FAILED(hr) ? hr : E_FAIL;
 }
 
-struct ReleaseCom {
-    void operator()(IUnknown* value) const { value->Release(); }
-};
-template <typename Interface> using ComPtr = std::unique_ptr<Interface, ReleaseCom>;
+using rdp_diagnostics::ComPtr;
 
 // The diagnostic supplies a fixed, windowed OLE site and the user-mode ambient property.
 class Site final : public IOleClientSite, public IOleInPlaceSite, public IOleInPlaceFrame, public IDispatch {
@@ -184,20 +191,89 @@ HRESULT invoke(IDispatch* object, const wchar_t* name, WORD flags, VARIANT* valu
 }
 
 HRESULT set_extended(ExtendedSettings* settings, const wchar_t* name, bool verify) {
-    BSTR property = SysAllocString(name);
-    if (!property) return E_OUTOFMEMORY;
+    rdp_diagnostics::Bstr property;
+    property.value = SysAllocString(name);
+    if (!property.value) return E_OUTOFMEMORY;
     Value value;
     value.data.vt = VT_BOOL;
     value.data.boolVal = VARIANT_TRUE;
-    HRESULT hr = settings->PutProperty(property, &value.data);
+    HRESULT hr = settings->PutProperty(property.value, &value.data);
     if (SUCCEEDED(hr) && verify) {
         Value readback;
-        hr = settings->GetProperty(property, &readback.data);
+        hr = settings->GetProperty(property.value, &readback.data);
         if (SUCCEEDED(hr) && (readback.data.vt != VT_BOOL || readback.data.boolVal != VARIANT_TRUE))
             hr = E_UNEXPECTED;
     }
-    SysFreeString(property);
     return hr;
+}
+
+HRESULT verify_server(IDispatch* client) {
+    Value server;
+    const HRESULT hr = invoke(client, L"Server", DISPATCH_PROPERTYGET, &server.data);
+    if (FAILED(hr)) return hr;
+    constexpr UINT expectedLength = sizeof(loopback) / sizeof(wchar_t) - 1;
+    return server.data.vt == VT_BSTR && server.data.bstrVal && SysStringLen(server.data.bstrVal) == expectedLength &&
+        _wcsicmp(server.data.bstrVal, loopback) == 0 ? S_OK : E_UNEXPECTED;
+}
+
+HRESULT verify_extended(ExtendedSettings* settings, const wchar_t* name, bool readRequired = true) {
+    rdp_diagnostics::Bstr property;
+    property.value = SysAllocString(name);
+    if (!property.value) return E_OUTOFMEMORY;
+    Value current;
+    const HRESULT hr = settings->GetProperty(property.value, &current.data);
+    if (FAILED(hr)) {
+        if (readRequired) return hr;
+        std::printf("{\"event\":\"native_optional_property_readback\",\"property\":\"%ls\","
+                    "\"hresult\":\"0x%08lX\"}\n", name, static_cast<unsigned long>(hr));
+        return S_OK;
+    }
+    return current.data.vt == VT_BOOL && current.data.boolVal == VARIANT_TRUE ? S_OK : E_UNEXPECTED;
+}
+
+HRESULT check_wts_before_connect() {
+    BOOL enabled = FALSE;
+    if (!WTSIsChildSessionsEnabled(&enabled)) {
+        const DWORD error = GetLastError();
+        return error ? HRESULT_FROM_WIN32(error) : E_FAIL;
+    }
+    ULONG child = static_cast<ULONG>(-1);
+    if (!WTSGetChildSessionId(&child)) {
+        const DWORD error = GetLastError();
+        if (error != ERROR_NOT_FOUND) return error ? HRESULT_FROM_WIN32(error) : E_FAIL;
+        child = static_cast<ULONG>(-1);
+    }
+    const bool empty = child == static_cast<ULONG>(-1);
+    std::printf("{\"event\":\"native_preconnect_wts\",\"enabled\":%s,\"empty_child\":%s}\n",
+                enabled ? "true" : "false", empty ? "true" : "false");
+    return enabled && empty ? S_OK : E_UNEXPECTED;
+}
+
+bool verify_preconnect(IDispatch* client) {
+    ExtendedSettings* rawSettings = nullptr;
+    const HRESULT settingsHr = step("native_preconnect_extended_settings", [&] {
+        return client->QueryInterface(extendedSettings, reinterpret_cast<void**>(&rawSettings));
+    });
+    ComPtr<ExtendedSettings> settings(rawSettings);
+    if (FAILED(settingsHr)) return false;
+    if (FAILED(step("native_preconnect_Connected", [&] {
+            Value state;
+            const HRESULT hr = invoke(client, L"Connected", DISPATCH_PROPERTYGET, &state.data);
+            if (FAILED(hr)) return hr;
+            if (state.data.vt != VT_I2) return E_UNEXPECTED;
+            std::printf("{\"event\":\"native_preconnect_control\",\"connected\":%d}\n",
+                        static_cast<int>(state.data.iVal));
+            return state.data.iVal == 0 ? S_OK : E_UNEXPECTED;
+        }))) return false;
+    return SUCCEEDED(step("native_preconnect_Server", [&] { return verify_server(client); })) &&
+           SUCCEEDED(step("native_preconnect_ConnectToChildSession", [&] {
+               return verify_extended(settings.get(), L"ConnectToChildSession");
+           })) &&
+           SUCCEEDED(step("native_preconnect_IgnoreServerGeneratedMouseMoves", [&] {
+               // The setter is required. The SDK does not document this specific getter.
+               return verify_extended(settings.get(), L"IgnoreServerGeneratedMouseMoves", false);
+           })) &&
+           SUCCEEDED(step("native_preconnect_wts", check_wts_before_connect));
 }
 
 bool configure(IDispatch* client) {
@@ -213,17 +289,11 @@ bool configure(IDispatch* client) {
 
     Value server;
     server.data.vt = VT_BSTR;
-    server.data.bstrVal = SysAllocString(L"localhost");
+    server.data.bstrVal = SysAllocString(loopback);
     if (!server.data.bstrVal ||
         FAILED(step("native_set_Server", [&] { return invoke(client, L"Server", DISPATCH_PROPERTYPUT, &server.data); })))
         return false;
-    Value serverReadback;
-    if (FAILED(step("native_verify_Server", [&] {
-            const HRESULT result = invoke(client, L"Server", DISPATCH_PROPERTYGET, &serverReadback.data);
-            if (FAILED(result)) return result;
-            return serverReadback.data.vt == VT_BSTR && serverReadback.data.bstrVal &&
-                std::wcscmp(serverReadback.data.bstrVal, L"localhost") == 0 ? S_OK : E_UNEXPECTED;
-        }))) return false;
+    if (FAILED(step("native_verify_Server", [&] { return verify_server(client); }))) return false;
 
     Value advanced;
     if (FAILED(step("native_get_AdvancedSettings9", [&] {
@@ -437,9 +507,13 @@ bool connect_child(HWND window, IOleObject* control) {
         return false;
 
     bool passed = false;
-    if (wait_for_grant(window)) {
+    if (!wait_for_grant(window)) {
+        std::puts("{\"event\":\"error\",\"stage\":\"native_connect_authorization_missing\"}");
+    } else if (!verify_preconnect(client.get()) || !supervisor_present()) {
+        std::puts("{\"event\":\"error\",\"stage\":\"native_connect_readback_unverified\"}");
+    } else {
         std::puts("{\"event\":\"connect_requested\"}");
-        HRESULT connected = step("native_connect", [&] { return invoke(client.get(), L"Connect", DISPATCH_METHOD); });
+        const HRESULT connected = step("native_connect", [&] { return rdp_diagnostics::connect(client.get()); });
         if (SUCCEEDED(connected)) {
             std::puts("{\"event\":\"connect_returned\"}");
             passed = wait_for_connection(window, client.get(), *events);
@@ -454,8 +528,6 @@ bool connect_child(HWND window, IOleObject* control) {
             return state.data.iVal == 0 ? S_OK : invoke(client.get(), L"Disconnect", DISPATCH_METHOD);
         }, true);
         passed = passed && SUCCEEDED(disconnected);
-    } else {
-        std::puts("{\"event\":\"error\",\"stage\":\"native_connect_authorization_missing\"}");
     }
     const HRESULT unadvised = step("native_unadvise_rdp_events", [&] { return point->Unadvise(cookie); }, true);
     return passed && SUCCEEDED(unadvised);
