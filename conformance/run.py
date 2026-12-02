@@ -225,10 +225,11 @@ def hook_payloads(command, platform):
     yield "opencode", "opencode", {"tool_name": "Bash", "tool_input": {"command": command}}
 
 
-def check_hook_reply(suite, case, host, stdin):
+def check_hook_reply(suite, case, host, stdin, *, expected=None):
     argv = ["hook", "pre-tool-use"]
     env = case.get("env")
-    expected = case["decision"]
+    if expected is None:
+        expected = case["decision"]
     if suite.platform == "windows" and host != "opencode":
         argv += ["--json", "--host", host]
     if host == "grok-app" or suite.platform == "windows" and host != "opencode":
@@ -265,7 +266,11 @@ def check_hooks(suite):
                 command = command.replace("{fixture}", str(bundle.parent))
             for shape, host, payload in hook_payloads(command, suite.platform):
                 with suite.test(f"{name}/{shape}"):
-                    check_hook_reply(suite, case, host, json_bytes(payload))
+                    known_powershell = suite.platform == "windows" and shape in (
+                        "claude-powershell", "codex-argv",
+                    )
+                    expected = case.get("powershellDecision") if known_powershell else None
+                    check_hook_reply(suite, case, host, json_bytes(payload), expected=expected)
         else:
             payload = case.get("payload")
             stdin = case["stdin"].encode("utf-8") if "stdin" in case else json_bytes(payload)
