@@ -39,8 +39,8 @@ pub(super) fn open(home: &Path, default_home: bool) -> io::Result<ConfiguredBack
         audio: AudioAdapter::open(&home.join("journal").join("audio.json")),
         senses: Senses::new(home.to_path_buf()),
     };
-    let display = DisplayBackend::new(home.to_path_buf(), Arc::new(host), None)
-        .map_err(io::Error::other)?;
+    let display =
+        DisplayBackend::new(home.to_path_buf(), Arc::new(host), None).map_err(io::Error::other)?;
     Ok((Some(Arc::new(display)), None))
 }
 
@@ -91,11 +91,16 @@ impl DisplayHost for NativeDisplayHost {
     }
 
     fn console_version(&self) -> u64 {
-        self.console.as_ref().map_or(0, |console| console.snapshot().generation)
+        self.console
+            .as_ref()
+            .map_or(0, |console| console.snapshot().generation)
     }
 
     fn primary_slot(&self) -> u32 {
-        self.driver().map_or(if self.default_home { 1 } else { 2 }, |driver| driver.primary_slot())
+        self.driver()
+            .map_or(if self.default_home { 1 } else { 2 }, |driver| {
+                driver.primary_slot()
+            })
     }
 
     fn available_slots(&self) -> BackendResult<Vec<u32>> {
@@ -130,7 +135,9 @@ impl DisplayHost for NativeDisplayHost {
     }
 
     fn diagnostics(&self) -> BackendResult<Value> {
-        let driver = self.driver().and_then(|driver| driver.diagnostics())
+        let driver = self
+            .driver()
+            .and_then(|driver| driver.diagnostics())
             .unwrap_or_else(|error| json!({"driver": {"error": error.error}}));
         let console = self.console.as_ref().map_or_else(
             |error| json!({"error": error.error}),
@@ -144,13 +151,16 @@ impl DisplayHost for NativeDisplayHost {
             },
         );
         let audio = self.audio.as_ref().map_or_else(
-            |error| json!({"available": false, "error": error.error}),
-            |_| json!({"available": true, "measurement": false}),
+            |error| json!({"workerAvailable": false, "error": error.error}),
+            |_| json!({"workerAvailable": true, "measurement": false}),
         );
         let mut result = driver.as_object().cloned().unwrap_or_default();
         result.insert("console".into(), console);
         result.insert("audioProvider".into(), audio);
-        result.insert("guard".into(), json!({"qualified": false, "reason": GUARD_REASON}));
+        result.insert(
+            "guard".into(),
+            json!({"qualified": false, "reason": GUARD_REASON}),
+        );
         Ok(Value::Object(result))
     }
 
@@ -173,10 +183,15 @@ impl DisplayHost for NativeDisplayHost {
                 },
                 windows: scene.windows.clone(),
                 in_scope: Arc::new(move |window| {
-                    authority.check_window(WindowIdentity {
-                        hwnd: window.hwnd as u64,
-                        process: ProcessIdentity { pid: window.pid, birth: window.birth },
-                    }).is_ok()
+                    authority
+                        .check_window(WindowIdentity {
+                            hwnd: window.hwnd as u64,
+                            process: ProcessIdentity {
+                                pid: window.pid,
+                                birth: window.birth,
+                            },
+                        })
+                        .is_ok()
                 }),
                 snapshot_valid: Arc::new(move || snapshot.check_snapshot().is_ok()),
                 refresh: scene.refresh.clone(),

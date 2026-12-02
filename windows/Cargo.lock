@@ -98,10 +98,13 @@ dependencies = [
 name = "backstage-daemon"
 version = "0.1.0"
 dependencies = [
+ "backstage-audio",
  "backstage-backend",
  "backstage-core",
+ "backstage-display",
  "backstage-ipc",
  "backstage-launch",
+ "backstage-senses",
  "backstage-trayui",
  "backstage-win",
  "chrono",
