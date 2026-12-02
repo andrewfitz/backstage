@@ -12,11 +12,22 @@ using System.Security.Principal;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
 
+internal sealed class LimitedViewerCallException : Win32Exception
+{
+    internal readonly string Stage;
+
+    internal LimitedViewerCallException(string stage, int code) : base(code)
+    {
+        Stage = stage;
+    }
+}
+
 internal sealed class LimitedNativeViewer : IDisposable
 {
     private const int TokenQuery = 0x0008;
     private const int TokenAssignPrimary = 0x0001;
     private const int TokenDuplicate = 0x0002;
+    private const int TokenUser = 1;
     private const int TokenType = 8;
     private const int TokenStatistics = 10;
     private const int TokenSessionId = 12;
@@ -40,17 +51,22 @@ internal sealed class LimitedNativeViewer : IDisposable
     private const int JobListAttribute = 0x0002000D;
     private const uint WaitSignaled = 0;
     private const uint WaitTimeout = 258;
+    private const uint QueryLimitedAndSynchronize = 0x00101000;
     private const string AdminSecurity = "O:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)";
     private const string NativeExecutable = "RdpNativeHost.exe";
     private const string SupervisorExecutable = "ChildSessionProbe.exe";
     private readonly string runId, journal, desktopOption, executable, consoleSid;
     private readonly uint session;
+    private readonly bool useShellToken;
     private readonly byte[] input = new byte[1];
     private FileStream executableLock, supervisorLock;
     private NamedPipeServerStream pipe;
     private IAsyncResult pendingInput;
-    private SafeProcessHandle viewer;
+    private SafeProcessHandle viewer, shell;
     private SafeWaitHandle job;
+    private IntPtr shellWindow;
+    private uint shellPid;
+    private long shellCreated;
 
     private static string KitPath()
     {
@@ -62,12 +78,13 @@ internal sealed class LimitedNativeViewer : IDisposable
         return Path.Combine(KitPath(), "Recovery");
     }
 
-    public LimitedNativeViewer(string runId, string journal, string desktopOption, string[] expectedHashes, uint session)
+    public LimitedNativeViewer(string runId, string journal, string desktopOption, string[] expectedHashes, uint session, bool useShellToken)
     {
         this.runId = runId;
         this.journal = journal;
         this.desktopOption = desktopOption;
         this.session = session;
+        this.useShellToken = useShellToken;
         string kit = KitPath();
         string supervisor = Path.Combine(kit, SupervisorExecutable);
         executable = Path.Combine(kit, NativeExecutable);
@@ -154,18 +171,20 @@ internal sealed class LimitedNativeViewer : IDisposable
         pipe = OpenPipe(consoleSid, runId);
         job = CreateViewerJob();
         using (Process self = Process.GetCurrentProcess())
-        using (SafeAccessTokenHandle token = OpenLinkedMediumToken(self.SafeHandle))
+        using (SafeAccessTokenHandle token = SelectMediumToken(self.SafeHandle))
         {
             string arguments = string.Format(CultureInfo.InvariantCulture, "\"{0}\" --supervised-connect-limited {1} {2} {3}",
                                              executable, self.Id, self.StartTime.ToUniversalTime().ToFileTimeUtc(), runId);
             if (desktopOption != null) arguments += " " + desktopOption;
             long authId = AuthenticationId(token);
+            VerifyShellStillCurrent();
             using (SafeWaitHandle thread = CreateSuspendedViewer(token, arguments))
             {
                 uint expectedPid = GetProcessId(viewer);
+                if (expectedPid == 0) throw LastCallFailure("limited_get_launched_process_id");
                 bool inJob;
-                if (expectedPid == 0 || !IsProcessInJob(viewer, job, out inJob) || !inJob ||
-                    !string.Equals(QueryImage(viewer), executable, StringComparison.OrdinalIgnoreCase))
+                if (!IsProcessInJob(viewer, job, out inJob)) throw LastCallFailure("limited_query_launched_process_job");
+                if (!inJob || !string.Equals(QueryImage(viewer), executable, StringComparison.OrdinalIgnoreCase))
                     throw new InvalidOperationException("The suspended viewer's process, image, or job could not be verified.");
                 using (SafeAccessTokenHandle actual = OpenQueryToken(viewer))
                 {
@@ -178,15 +197,19 @@ internal sealed class LimitedNativeViewer : IDisposable
                 IAsyncResult waiting = pipe.BeginWaitForConnection(null, null);
                 using (waiting.AsyncWaitHandle)
                 {
-                    if (ResumeThread(thread) != 1)
+                    VerifyShellStillCurrent();
+                    uint previousSuspendCount = ResumeThread(thread);
+                    if (previousSuspendCount == uint.MaxValue) throw LastCallFailure("limited_resume_viewer_thread");
+                    if (previousSuspendCount != 1)
                         throw new InvalidOperationException("The verified suspended viewer could not be resumed exactly once.");
                     Resumed = true;
                     if (!waiting.AsyncWaitHandle.WaitOne(35000))
                         throw new TimeoutException("The verified Limited viewer did not open its channel.");
                     pipe.EndWaitForConnection(waiting);
                     uint peerPid;
-                    if (!GetNamedPipeClientProcessId(pipe.SafePipeHandle, out peerPid) ||
-                        peerPid != expectedPid || HasExited)
+                    if (!GetNamedPipeClientProcessId(pipe.SafePipeHandle, out peerPid))
+                        throw LastCallFailure("limited_get_viewer_pipe_client_pid");
+                    if (peerPid != expectedPid || HasExited)
                         throw new InvalidOperationException("The channel peer is not the exact launched process.");
                 }
             }
@@ -194,29 +217,92 @@ internal sealed class LimitedNativeViewer : IDisposable
         pendingInput = pipe.BeginRead(input, 0, input.Length, null, null);
     }
 
-    private SafeAccessTokenHandle OpenLinkedMediumToken(SafeProcessHandle supervisor)
+    private SafeAccessTokenHandle SelectMediumToken(SafeProcessHandle supervisor)
     {
         using (SafeAccessTokenHandle high = OpenQueryToken(supervisor))
         {
             int length;
             IntPtr linked;
-            if (!GetTokenInformation(high, TokenLinkedToken, out linked, IntPtr.Size, out length) || linked == IntPtr.Zero)
-                throw new Win32Exception();
+            if (!GetTokenInformation(high, TokenLinkedToken, out linked, IntPtr.Size, out length))
+                throw LastCallFailure("limited_get_linked_token");
+            if (linked == IntPtr.Zero) throw new InvalidOperationException("The linked token is unavailable.");
             using (var source = new SafeAccessTokenHandle(linked))
             {
-                SafeAccessTokenHandle primary;
-                if (!DuplicateTokenEx(source, TokenQuery | TokenAssignPrimary | TokenDuplicate, IntPtr.Zero,
-                                      SecurityImpersonation, PrimaryToken, out primary))
-                    throw new Win32Exception();
-                try
-                {
-                    if (!string.Equals(VerifyToken(primary, MediumIntegrity, LimitedToken, false, session), consoleSid, StringComparison.Ordinal))
-                        throw new InvalidOperationException("The linked medium token is not for the active console account.");
-                    return primary;
-                }
-                catch { primary.Dispose(); throw; }
+                if (useShellToken) return OpenShellMediumToken(source);
+                return DuplicateMediumToken(source, "limited_duplicate_linked_token");
             }
         }
+    }
+
+    private SafeAccessTokenHandle OpenShellMediumToken(SafeAccessTokenHandle linkedReference)
+    {
+        VerifyMediumAccount(linkedReference);
+        long expectedLogon = AuthenticationId(linkedReference);
+        shellWindow = GetShellWindow();
+        if (shellWindow == IntPtr.Zero) throw new InvalidOperationException("The active console has no shell window.");
+        if (GetWindowThreadProcessId(shellWindow, out shellPid) == 0 || shellPid == 0)
+            throw LastCallFailure("limited_get_shell_window_process_id");
+        shell = OpenProcess(QueryLimitedAndSynchronize, false, shellPid);
+        if (shell.IsInvalid) throw LastCallFailure("limited_open_shell_process");
+        uint actualPid = GetProcessId(shell);
+        if (actualPid == 0) throw LastCallFailure("limited_get_shell_process_id");
+        if (actualPid != shellPid) throw new InvalidOperationException("The shell process identity changed.");
+        shellCreated = CreationTime(shell);
+        if (shellCreated <= 0) throw new InvalidOperationException("The shell creation identity is unavailable.");
+        string windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        string explorer = Path.Combine(windows, "explorer.exe");
+        if (!string.Equals(QueryImage(shell), explorer, StringComparison.OrdinalIgnoreCase) ||
+            !SfcIsFileProtected(IntPtr.Zero, explorer))
+            throw new InvalidOperationException("The console shell is not the protected Windows Explorer image.");
+        VerifyProtected(windows, true);
+        VerifyProtected(explorer, false);
+        VerifyShellStillCurrent();
+
+        SafeAccessTokenHandle token;
+        if (!OpenProcessToken(shell, TokenQuery | TokenDuplicate, out token))
+            throw LastCallFailure("limited_open_shell_process_token");
+        using (token)
+        {
+            VerifyMediumAccount(token);
+            if (TokenNumber(token, TokenType) != PrimaryToken || AuthenticationId(token) != expectedLogon)
+                throw new InvalidOperationException("The shell token does not match the linked interactive logon.");
+            return DuplicateMediumToken(token, "limited_duplicate_shell_token");
+        }
+    }
+
+    private SafeAccessTokenHandle DuplicateMediumToken(SafeAccessTokenHandle source, string stage)
+    {
+        SafeAccessTokenHandle primary;
+        if (!DuplicateTokenEx(source, TokenQuery | TokenAssignPrimary | TokenDuplicate, IntPtr.Zero,
+                              SecurityImpersonation, PrimaryToken, out primary))
+            throw LastCallFailure(stage);
+        try
+        {
+            VerifyMediumAccount(primary);
+            if (TokenNumber(primary, TokenType) != PrimaryToken || AuthenticationId(primary) != AuthenticationId(source))
+                throw new InvalidOperationException("The worker token differs from its selected console logon.");
+            return primary;
+        }
+        catch { primary.Dispose(); throw; }
+    }
+
+    private void VerifyMediumAccount(SafeAccessTokenHandle token)
+    {
+        if (TokenNumber(token, TokenElevationType) != LimitedToken || TokenNumber(token, TokenElevation) != 0 ||
+            TokenNumber(token, TokenSessionId) != session || IntegrityLevel(token) != MediumIntegrity ||
+            !string.Equals(TokenUserSid(token), consoleSid, StringComparison.Ordinal))
+            throw new InvalidOperationException("The token is not the unelevated medium token for the active console account.");
+    }
+
+    public void VerifyShellStillCurrent()
+    {
+        if (!useShellToken) return;
+        uint currentPid;
+        if (shellWindow == IntPtr.Zero || GetShellWindow() != shellWindow ||
+            GetWindowThreadProcessId(shellWindow, out currentPid) == 0 || currentPid != shellPid ||
+            WaitForSingleObject(shell, 0) != WaitTimeout || CreationTime(shell) != shellCreated ||
+            WTSGetActiveConsoleSessionId() != session)
+            throw new InvalidOperationException("The selected console shell changed before viewer authorization.");
     }
 
     private static SafeWaitHandle CreateViewerJob()
@@ -226,7 +312,7 @@ internal sealed class LimitedNativeViewer : IDisposable
         {
             int error = Marshal.GetLastWin32Error();
             handle.Dispose();
-            throw new Win32Exception(error);
+            throw new LimitedViewerCallException("limited_create_viewer_job", error);
         }
         var information = new JobLimits();
         information.Basic.LimitFlags = JobActiveProcessLimit | JobKillOnClose;
@@ -235,14 +321,14 @@ internal sealed class LimitedNativeViewer : IDisposable
             return handle;
         int result = Marshal.GetLastWin32Error();
         handle.Dispose();
-        throw new Win32Exception(result);
+        throw new LimitedViewerCallException("limited_set_viewer_job_limits", result);
     }
 
     private SafeWaitHandle CreateSuspendedViewer(SafeAccessTokenHandle token, string arguments)
     {
         IntPtr attributeBytes = IntPtr.Zero;
         InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref attributeBytes);
-        if (attributeBytes == IntPtr.Zero) throw new Win32Exception();
+        if (attributeBytes == IntPtr.Zero) throw LastCallFailure("limited_size_process_attribute_list");
         IntPtr attributes = Marshal.AllocHGlobal(attributeBytes);
         IntPtr jobList = IntPtr.Zero;
         IntPtr environment = IntPtr.Zero;
@@ -250,13 +336,14 @@ internal sealed class LimitedNativeViewer : IDisposable
         try
         {
             initialized = InitializeProcThreadAttributeList(attributes, 1, 0, ref attributeBytes);
-            if (!initialized) throw new Win32Exception();
+            if (!initialized) throw LastCallFailure("limited_initialize_process_attribute_list");
             jobList = Marshal.AllocHGlobal(IntPtr.Size);
             Marshal.WriteIntPtr(jobList, job.DangerousGetHandle());
             if (!UpdateProcThreadAttribute(attributes, 0, (IntPtr)JobListAttribute, jobList, (IntPtr)IntPtr.Size,
-                                           IntPtr.Zero, IntPtr.Zero) ||
-                !CreateEnvironmentBlock(out environment, token, false))
-                throw new Win32Exception();
+                                           IntPtr.Zero, IntPtr.Zero))
+                throw LastCallFailure("limited_bind_job_process_attribute");
+            if (!CreateEnvironmentBlock(out environment, token, false))
+                throw LastCallFailure("limited_create_viewer_environment");
             var startup = new StartupInfoEx();
             startup.Startup.Size = Marshal.SizeOf(typeof(StartupInfoEx));
             startup.Startup.Desktop = @"winsta0\default";
@@ -265,7 +352,7 @@ internal sealed class LimitedNativeViewer : IDisposable
             const uint flags = CreateSuspended | CreateUnicodeEnvironment | ExtendedStartupInfoPresent | CreateNoWindow;
             if (!CreateProcessAsUser(token, executable, new StringBuilder(arguments), IntPtr.Zero, IntPtr.Zero,
                                      false, flags, environment, Path.GetDirectoryName(executable), ref startup, out created))
-                throw new Win32Exception();
+                throw LastCallFailure("limited_create_process_as_user");
             viewer = new SafeProcessHandle(created.Process, true);
             return new SafeWaitHandle(created.Thread, true);
         }
@@ -287,7 +374,8 @@ internal sealed class LimitedNativeViewer : IDisposable
         get
         {
             int result;
-            if (!HasExited || !GetExitCodeProcess(viewer, out result)) throw new Win32Exception();
+            if (!HasExited) throw new InvalidOperationException("The viewer has not exited.");
+            if (!GetExitCodeProcess(viewer, out result)) throw LastCallFailure("limited_get_viewer_exit_code");
             return result;
         }
     }
@@ -297,7 +385,7 @@ internal sealed class LimitedNativeViewer : IDisposable
         uint result = WaitForSingleObject(viewer, checked((uint)milliseconds));
         if (result == WaitSignaled) return true;
         if (result == WaitTimeout) return false;
-        throw new Win32Exception();
+        throw LastCallFailure("limited_wait_for_viewer_process");
     }
 
     public int ReadStatus()
@@ -312,6 +400,7 @@ internal sealed class LimitedNativeViewer : IDisposable
     public void Send(byte command)
     {
         if (HasExited) throw new InvalidOperationException("The verified Limited viewer has exited.");
+        if (command == (byte)'C') VerifyShellStillCurrent();
         pipe.WriteByte(command);
         pipe.Flush();
     }
@@ -338,6 +427,7 @@ internal sealed class LimitedNativeViewer : IDisposable
         if (job != null) job.Dispose();
         if (pipe != null) pipe.Dispose();
         if (viewer != null) viewer.Dispose();
+        if (shell != null) shell.Dispose();
         executableLock.Dispose();
         supervisorLock.Dispose();
     }
@@ -346,28 +436,28 @@ internal sealed class LimitedNativeViewer : IDisposable
     {
         var path = new StringBuilder(32768);
         int length = path.Capacity;
-        if (!QueryFullProcessImageName(process, 0, path, ref length)) throw new Win32Exception();
+        if (!QueryFullProcessImageName(process, 0, path, ref length)) throw LastCallFailure("limited_query_process_image");
         return path.ToString();
     }
 
     private static long CreationTime(SafeProcessHandle process)
     {
         long creation, exit, kernel, user;
-        if (!GetProcessTimes(process, out creation, out exit, out kernel, out user)) throw new Win32Exception();
+        if (!GetProcessTimes(process, out creation, out exit, out kernel, out user)) throw LastCallFailure("limited_get_process_times");
         return creation;
     }
 
     private static SafeAccessTokenHandle OpenQueryToken(SafeProcessHandle process)
     {
         SafeAccessTokenHandle token;
-        if (!OpenProcessToken(process, TokenQuery, out token)) throw new Win32Exception();
+        if (!OpenProcessToken(process, TokenQuery, out token)) throw LastCallFailure("limited_open_query_process_token");
         return token;
     }
 
     private static int TokenNumber(SafeAccessTokenHandle token, int field)
     {
         int result, size;
-        if (!GetTokenInformation(token, field, out result, sizeof(int), out size)) throw new Win32Exception();
+        if (!GetTokenInformation(token, field, out result, sizeof(int), out size)) throw LastCallFailure(TokenStage(field));
         return result;
     }
 
@@ -385,7 +475,14 @@ internal sealed class LimitedNativeViewer : IDisposable
             throw new InvalidOperationException("The process token type, elevation, or console session differs from the expected token.");
         if (IntegrityLevel(token) != expectedIntegrity)
             throw new InvalidOperationException("The process token does not have the configured integrity.");
-        using (var identity = new WindowsIdentity(token.DangerousGetHandle())) return identity.User.Value;
+        return TokenUserSid(token);
+    }
+
+    private static string TokenUserSid(SafeAccessTokenHandle token)
+    {
+        IntPtr user = TokenBuffer(token, TokenUser);
+        try { return new SecurityIdentifier(Marshal.ReadIntPtr(user)).Value; }
+        finally { Marshal.FreeHGlobal(user); }
     }
 
     private static int IntegrityLevel(SafeAccessTokenHandle token)
@@ -417,12 +514,22 @@ internal sealed class LimitedNativeViewer : IDisposable
     {
         int size;
         GetTokenInformation(token, field, IntPtr.Zero, 0, out size);
-        if (size <= 0 || size > 65536) throw new Win32Exception();
+        if (size <= 0 || size > 65536) throw LastCallFailure(TokenStage(field));
         IntPtr value = Marshal.AllocHGlobal(size);
         if (GetTokenInformation(token, field, value, size, out size)) return value;
         int error = Marshal.GetLastWin32Error();
         Marshal.FreeHGlobal(value);
-        throw new Win32Exception(error);
+        throw new LimitedViewerCallException(TokenStage(field), error);
+    }
+
+    private static string TokenStage(int field)
+    {
+        return "limited_query_token_information_" + field.ToString(CultureInfo.InvariantCulture);
+    }
+
+    private static LimitedViewerCallException LastCallFailure(string stage)
+    {
+        return new LimitedViewerCallException(stage, Marshal.GetLastWin32Error());
     }
 
     private static string ActiveConsoleUser(uint session)
@@ -439,7 +546,7 @@ internal sealed class LimitedNativeViewer : IDisposable
     {
         IntPtr value;
         int size;
-        if (!WTSQuerySessionInformation(IntPtr.Zero, session, field, out value, out size)) throw new Win32Exception();
+        if (!WTSQuerySessionInformation(IntPtr.Zero, session, field, out value, out size)) throw LastCallFailure("limited_query_console_user");
         try { return size > 0 ? Marshal.PtrToStringUni(value) : null; }
         finally { WTSFreeMemory(value); }
     }
@@ -461,7 +568,7 @@ internal sealed class LimitedNativeViewer : IDisposable
             {
                 int error = Marshal.GetLastWin32Error();
                 handle.Dispose();
-                throw new Win32Exception(error);
+                throw new LimitedViewerCallException("limited_create_viewer_pipe", error);
             }
             try { return new NamedPipeServerStream(PipeDirection.InOut, true, false, handle); }
             catch { handle.Dispose(); throw; }
@@ -537,6 +644,16 @@ internal sealed class LimitedNativeViewer : IDisposable
     private static extern uint ResumeThread(SafeWaitHandle thread);
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern uint GetProcessId(SafeProcessHandle process);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern SafeProcessHandle OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("kernel32.dll")]
+    private static extern uint WTSGetActiveConsoleSessionId();
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetShellWindow();
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
+    [DllImport("sfc.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern bool SfcIsFileProtected(IntPtr rpc, string path);
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool GetProcessTimes(SafeProcessHandle process, out long creation, out long exit, out long kernel, out long user);
     [DllImport("kernel32.dll", SetLastError = true)]

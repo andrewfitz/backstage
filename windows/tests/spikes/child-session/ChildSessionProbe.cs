@@ -83,11 +83,14 @@ internal static class ChildSessionProbe
                 return Fail("invalid_arguments", null);
             const string explicitSizeOption = "--desktop-1024x768";
             const string limitedOption = "--native-host-limited=";
+            const string shellOption = "--native-host-shell=";
             bool explicitDesktopSize = args[args.Length - 1] == explicitSizeOption;
             int argumentCount = args.Length - (explicitDesktopSize ? 1 : 0);
             string hostOption = argumentCount > 0 ? args[argumentCount - 1] : "";
-            string[] limitedDigests = hostOption.StartsWith(limitedOption, StringComparison.Ordinal) ?
-                hostOption.Substring(limitedOption.Length).Split(',') : null;
+            bool useShellToken = hostOption.StartsWith(shellOption, StringComparison.Ordinal);
+            string protectedOption = useShellToken ? shellOption : limitedOption;
+            string[] limitedDigests = hostOption.StartsWith(protectedOption, StringComparison.Ordinal) ?
+                hostOption.Substring(protectedOption.Length).Split(',') : null;
             bool nativeHost = hostOption == "--native-host" || limitedDigests != null;
             if (explicitDesktopSize && !nativeHost)
                 return Fail("invalid_arguments", null);
@@ -126,7 +129,7 @@ internal static class ChildSessionProbe
                     return Fail("previous_probe_interrupted", null);
                 }
 
-                try { return RunProbe(args[0], expected, nativeHost, explicitDesktopSize ? explicitSizeOption : null, limitedDigests); }
+                try { return RunProbe(args[0], expected, nativeHost, explicitDesktopSize ? explicitSizeOption : null, limitedDigests, useShellToken); }
                 finally { gate.ReleaseMutex(); }
             }
         }
@@ -208,7 +211,7 @@ internal static class ChildSessionProbe
         return 0;
     }
 
-    private static int RunProbe(string mode, GuestPins pins, bool nativeHost, string desktopSizeOption, string[] limitedDigests)
+    private static int RunProbe(string mode, GuestPins pins, bool nativeHost, string desktopSizeOption, string[] limitedDigests, bool useShellToken)
     {
         uint parent = ParentSession();
         bool wasEnabled = ChildSessionsEnabled();
@@ -262,7 +265,7 @@ internal static class ChildSessionProbe
                 string attemptPath = Path.Combine(recoveryRoot, runId);
                 if (useLimitedViewer)
                 {
-                    limited = new LimitedNativeViewer(runId, attemptPath, desktopSizeOption, limitedDigests, parent);
+                    limited = new LimitedNativeViewer(runId, attemptPath, desktopSizeOption, limitedDigests, parent, useShellToken);
                     LimitedNativeViewer.CreateRecoveryDirectory(recoveryRoot);
                     LimitedNativeViewer.CreateRecoveryDirectory(attemptPath);
                 }
@@ -301,10 +304,16 @@ internal static class ChildSessionProbe
 
             if (limited != null)
             {
+                Trace("limited_viewer_token_source", "\"source\":\"" + (useShellToken ? "console_explorer" : "linked_token") + "\"");
                 limited.Launch();
                 Trace("limited_viewer_verified", "\"integrity\":\"medium\",\"elevated\":false");
+                Func<int> protectedPrepare = () =>
+                {
+                    limited.VerifyShellStillCurrent();
+                    return prepare();
+                };
                 result = ObserveNativeConnection(poll => WatchLimitedViewer(limited, poll), () => limited.HasExited,
-                    limited.Send, Path.Combine(journal, ChildIdFile), parent, baseline, prepare);
+                    limited.Send, Path.Combine(journal, ChildIdFile), parent, baseline, protectedPrepare);
             }
             else
                 result = LaunchLocalViewer(nativeHost, diagnose, desktopSizeOption, scratch, runId, journal, pins,
@@ -1137,7 +1146,9 @@ internal static class ChildSessionProbe
         if (invocation != null && invocation.InnerException != null)
             error = invocation.InnerException;
         var native = error as Win32Exception;
-        string fields = "\"stage\":\"" + stage + "\"";
+        var limitedCall = error as LimitedViewerCallException;
+        string fields = limitedCall == null ? "\"stage\":\"" + stage + "\"" :
+            "\"stage\":\"" + limitedCall.Stage + "\",\"context\":\"" + stage + "\"";
         if (error != null)
             fields += ",\"hresult\":\"0x" + error.HResult.ToString("X8") + "\"";
         if (native != null)
