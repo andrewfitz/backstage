@@ -7,6 +7,7 @@ param(
     [Parameter(Mandatory)][guid]$ExpectedMachineGuid,
     [Parameter(Mandatory)][ValidatePattern('^(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}$')][string]$ExpectedMacAddress,
     [string]$KitRoot,
+    [ValidateSet('Software', 'Root')][string]$Enumeration = 'Software',
     [ValidateRange(10, 120)][int]$DisplayWaitSeconds = 30
 )
 
@@ -33,6 +34,9 @@ if ((Confirm-SecureBootUEFI) -ne $false) { throw 'Secure Boot must already be of
 if ([Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') { throw 'Start Windows PowerShell with -STA.' }
 
 Add-Type -Path (Join-Path $PSScriptRoot 'IddSample.Native.cs') -ReferencedAssemblies 'System.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll'
+if ($Enumeration -eq 'Root') {
+    Add-Type -Path (Join-Path $PSScriptRoot 'IddSample.RootDevice.cs') -ReferencedAssemblies 'System.dll'
+}
 if (-not [BackstageE0.Native]::IsNativeArm64()) { throw 'Run the native ARM64 Windows PowerShell in the ARM64 guest.' }
 $integrity = [BackstageE0.Native]::CodeIntegrityOptions()
 if (($integrity -band 2) -eq 0) { throw 'The running boot must have Code Integrity TESTSIGN enabled.' }
@@ -124,6 +128,7 @@ $report = [ordered]@{
     ok = $false
     phase = 'preflight'
     platform = 'ARM64'
+    enumeration = $Enumeration
     os = $os.Version
     kit = $metadata.kitBuild
     kitVersion = $metadata.kitVersion
@@ -136,7 +141,7 @@ $report = [ordered]@{
 $runId = [guid]::NewGuid().ToString('N')
 $runDirectory = Join-Path $env:ProgramData "Backstage-E0-IddCx-$runId"
 $reportPath = Join-Path $runDirectory 'result.json'
-$device = $window = $cert = $published = $firstFrame = $ownedInstance = $null
+$device = $rootDevice = $window = $cert = $published = $firstFrame = $ownedInstance = $null
 $captureOn = $debugCtrlOn = $false
 try {
     if (Test-Path -LiteralPath $captureKey) { throw 'Existing IddCx frame capture configuration. Start from a clean test guest.' }
@@ -151,7 +156,11 @@ try {
         $_.HardwareID -icontains 'IddSampleDriver' -or $_.HardwareID -icontains 'ROOT\IddSampleDriver'
     })
     if ($present.Count) { throw 'A previous Microsoft sample device is present.' }
-    $previousInstances = @(Get-SamplePnpInstances | Select-Object -ExpandProperty InstanceId)
+    $previousInstances = if ($Enumeration -eq 'Root') {
+        @(Get-RootSamplePnpInstances | Select-Object -ExpandProperty InstanceId)
+    } else {
+        @(Get-SamplePnpInstances | Select-Object -ExpandProperty InstanceId)
+    }
 
     $report.baselineTargets = @([BackstageE0.Native]::ActiveTargets())
     if ($report.baselineTargets.Count -ne 1 -or $report.baselineTargets[0].BaseTechnology -in 15, 16, 17) {
@@ -222,13 +231,27 @@ try {
     $debugCtrlOn = $true
 
     $report.phase = 'enumerate'
-    $device = [BackstageE0.SampleDevice]::new()
-    $report.deviceCreation = Get-SampleDeviceCreation $device
-    $report | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $reportPath -Encoding UTF8
-    $device.Open()
-    $ownedInstance = Resolve-NewSamplePnpInstance -Device $device -PreviousInstances $previousInstances
+    if ($Enumeration -eq 'Root') {
+        $installedInf = Join-Path $env:windir "INF\$published"
+        if ((Get-FileHash -LiteralPath $installedInf).Hash -ne $metadata.infSha256) {
+            throw "Published INF $published differs from the sample INF. Refusing to bind it."
+        }
+        $rootDevice = [BackstageE0.RootSampleDevice]::new()
+        Assert-NewRootSamplePnpInstance -InstanceId $rootDevice.RequestedInstance -PreviousInstances $previousInstances
+        $report.deviceCreation = Get-RootSampleDeviceCreation $rootDevice
+        $report | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $reportPath -Encoding UTF8
+        $rootDevice.Open($installedInf)
+        $ownedInstance = $rootDevice.InstanceId
+        $report.deviceCreation = Get-RootSampleDeviceCreation $rootDevice
+    } else {
+        $device = [BackstageE0.SampleDevice]::new()
+        $report.deviceCreation = Get-SampleDeviceCreation $device
+        $report | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $reportPath -Encoding UTF8
+        $device.Open()
+        $ownedInstance = Resolve-NewSamplePnpInstance -Device $device -PreviousInstances $previousInstances
+        $report.deviceCreation = Get-SampleDeviceCreation $device
+    }
     $report.device = $ownedInstance
-    $report.deviceCreation = Get-SampleDeviceCreation $device
     $report | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $reportPath -Encoding UTF8
     Write-Host "Enumerated $ownedInstance"
     $deadline = [DateTime]::UtcNow.AddSeconds($DisplayWaitSeconds)
@@ -238,10 +261,10 @@ try {
         if ($target) { break }
         Start-Sleep -Milliseconds 500
     } while ([DateTime]::UtcNow -lt $deadline)
-    $report.pnp = @(Get-PnpDevice -InstanceId $device.InstanceId |
+    $report.pnp = @(Get-PnpDevice -InstanceId $ownedInstance |
         Select-Object InstanceId, Status, Class, FriendlyName)
-    $driverInf = Get-PnpDeviceProperty -InstanceId $device.InstanceId -KeyName DEVPKEY_Device_DriverInfPath
-    $problem = Get-PnpDeviceProperty -InstanceId $device.InstanceId -KeyName DEVPKEY_Device_ProblemCode
+    $driverInf = Get-PnpDeviceProperty -InstanceId $ownedInstance -KeyName DEVPKEY_Device_DriverInfPath
+    $problem = Get-PnpDeviceProperty -InstanceId $ownedInstance -KeyName DEVPKEY_Device_ProblemCode
     $report.pnpProblemCode = $problem.Data
     if ($driverInf.Data -ne $published -or $problem.Data -ne 0) {
         throw "Sample devnode did not start with $published. Active INF $($driverInf.Data), problem $($problem.Data)."
@@ -298,8 +321,21 @@ try {
             } catch { $report.cleanupErrors += $_.Exception.Message }
         }
     }
+    if ($rootDevice) {
+        $report.deviceCreation = Get-RootSampleDeviceCreation $rootDevice
+        if ($rootDevice.OwnsCandidate) {
+            $ownedInstance = $rootDevice.RequestedInstance
+            $report.device = $ownedInstance
+        }
+    }
     if ($ownedInstance) {
-        try { Remove-SamplePnpInstance -InstanceId $ownedInstance }
+        try {
+            if ($Enumeration -eq 'Root') {
+                Remove-RootSamplePnpInstance -InstanceId $ownedInstance -PreviousInstances $previousInstances
+            } else {
+                Remove-SamplePnpInstance -InstanceId $ownedInstance
+            }
+        }
         catch { $report.cleanupErrors += $_.Exception.Message }
     }
     if ($published -match '^oem\d+\.inf$') {

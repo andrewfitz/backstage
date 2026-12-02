@@ -70,6 +70,45 @@ function Remove-SamplePnpInstance {
     }
 }
 
+function Get-RootSamplePnpInstances {
+    Get-PnpDevice -ErrorAction Stop | Where-Object { $_.InstanceId -match '^ROOT\\BackstageE0IddRoot\\' }
+}
+
+function Assert-NewRootSamplePnpInstance {
+    param([string]$InstanceId, [string[]]$PreviousInstances)
+
+    if ($InstanceId -notmatch '^ROOT\\BackstageE0IddRoot\\[0-9a-f]{32}$' -or $InstanceId -in $PreviousInstances) {
+        throw "Unexpected or pre-existing root device instance: $InstanceId."
+    }
+}
+
+function Get-RootSampleDeviceCreation {
+    param($Device)
+
+    [ordered]@{
+        module = 'setupapi.dll and newdev.dll'
+        hardwareId = [BackstageE0.RootSampleDevice]::HardwareId
+        requestedInstance = $Device.RequestedInstance
+        registeredInstance = $Device.InstanceId
+        stage = $Device.Stage
+        win32Error = $Device.Win32Error
+        restartRequired = $Device.RestartRequired
+    }
+}
+
+function Remove-RootSamplePnpInstance {
+    param([string]$InstanceId, [string[]]$PreviousInstances)
+
+    Assert-NewRootSamplePnpInstance -InstanceId $InstanceId -PreviousInstances $PreviousInstances
+    if (Get-RootSamplePnpInstances | Where-Object InstanceId -eq $InstanceId) {
+        & "$env:windir\System32\pnputil.exe" /remove-device $InstanceId | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw "PnPUtil could not remove root sample instance $InstanceId (exit $LASTEXITCODE)." }
+    }
+    if (Get-RootSamplePnpInstances | Where-Object InstanceId -eq $InstanceId) {
+        throw "The root sample instance remains registered: $InstanceId."
+    }
+}
+
 function Get-OnlyExtendedSampleTarget {
     param([string]$InstanceId, [object[]]$Targets)
 
