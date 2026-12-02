@@ -1,6 +1,10 @@
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
+import check_e3_focus_control as checker
 from check_e3_focus_control import verify
+from run_e3_focus_control import PINS, run
 
 
 class FocusControlEvidence(unittest.TestCase):
@@ -68,6 +72,46 @@ class FocusControlEvidence(unittest.TestCase):
         self.controller[-2]["qpc"] = 553
         with self.assertRaisesRegex(ValueError, "500 ms"):
             verify(self.controller, self.observer)
+
+    def test_runner_sends_yield_only_after_the_independent_exact_challenger(self):
+        class Child:
+            def __init__(self, stage, output, name, image, args):
+                self.name = name
+                self.process = SimpleNamespace(pid=1)
+                self.rows = traces[name]
+                self.sent = []
+
+            def expect(self, event, timeout=20):
+                return next(row for row in self.rows if row["event"] == event)
+
+            def send(self, command):
+                self.sent.append(command)
+
+            def join(self, timeout):
+                pass
+
+        nonce = self.controller[0]["run_nonce"]
+        traces = {
+            "controller": [
+                {"event": "slot-ready", "run_nonce": nonce, "fixture_pid": 5,
+                 "fixture_birth_100ns": 6},
+                {"event": "ready"},
+                *self.controller,
+            ],
+            "observer": self.observer,
+            "sink": [{"event": "ready", "run_nonce": nonce, "sink_pid": 1,
+                      "sink_birth_100ns": 2, "window": "0x300"}],
+        }
+        config = dict.fromkeys(PINS, "test pin")
+        with patch("run_e3_focus_control.wait_for_owned_foreground"):
+            jobs = []
+            run(config, None, None, jobs, Child, checker)
+            self.assertEqual(jobs[0].sent, ["bind 1", "focus", "yield", "done"])
+            self.observer[1]["foreground_birth_100ns"] += 1
+            jobs = []
+            with self.assertRaisesRegex(RuntimeError, "exact owned activation"):
+                run(config, None, None, jobs, Child, checker)
+            self.assertEqual(jobs[0].sent, ["bind 1", "focus"])
 
 
 if __name__ == "__main__":
