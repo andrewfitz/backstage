@@ -1,0 +1,41 @@
+:root {
+  color-scheme: light dark;
+  font: 16px system-ui, sans-serif;
+}
+
+body {
+  margin: 20px;
+}
+
+main {
+  display: grid;
+  gap: 12px;
+}
+
+#marker {
+  width: 100px;
+  height: 48px;
+  background-color: #EA34B9;
+  forced-color-adjust: none;
+}
+
+#marker.alternate {
+  background-color: #24C78F;
+}
+
+label {
+  display: grid;
+  gap: 4px;
+  max-width: 20rem;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+button, input, select {
+  font: inherit;
+}

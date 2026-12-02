@@ -1,0 +1,18 @@
+name: backstage_flutter
+description: Known-controls Flutter fixture for Backstage conformance.
+publish_to: none
+version: 1.0.0
+
+environment:
+  sdk: ^3.14.0
+  flutter: ">=3.50.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  desktop_multi_window: ^0.3.1
+  ffi: ^2.2.0
+  material_ui: ^1.12.0
+
+flutter:
+  uses-material-design: true

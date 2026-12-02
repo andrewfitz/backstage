@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'">
+  <title>Backstage Electron Fixture</title>
+  <link rel="stylesheet" href="fixture.css">
+  <script src="renderer.js" defer></script>
+</head>
+<body>
+  <main>
+    <div id="marker" aria-hidden="true"></div>
+    <div class="actions">
+      <button id="increment" type="button">Increment</button>
+      <output id="counter" aria-label="Counter: 0">Counter: 0</output>
+    </div>
+    <label>Text <input type="text"></label>
+    <label>Password <input type="password"></label>
+    <label>Items
+      <select size="3">
+        <option>Alpha</option>
+        <option>Beta</option>
+        <option>Gamma</option>
+      </select>
+    </label>
+    <div class="actions">
+      <button id="open-dialog" type="button">Open Dialog</button>
+      <button id="open-window" type="button">Open Second Window</button>
+      <button id="play-tone" type="button">Play Tone</button>
+    </div>
+  </main>
+  <dialog id="fixture-dialog" aria-labelledby="dialog-title">
+    <h2 id="dialog-title">Fixture Dialog</h2>
+    <form method="dialog">
+      <button type="submit" autofocus>Close</button>
+    </form>
+  </dialog>
+</body>
+</html>

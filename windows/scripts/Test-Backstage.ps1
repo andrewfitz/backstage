@@ -1,0 +1,47 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)]
+    [ValidateSet('x64', 'ARM64')]
+    [string]$Architecture,
+    [switch]$BuildOnly,
+    [switch]$Conformance,
+    [string]$Python = 'python'
+)
+
+$ErrorActionPreference = 'Stop'
+if ($env:OS -ne 'Windows_NT') { throw 'This check requires Windows.' }
+if ($BuildOnly -and $Conformance) { throw 'Select either BuildOnly or Conformance.' }
+
+$windowsRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$repo = (Resolve-Path (Join-Path $windowsRoot '..')).Path
+$manifest = Join-Path $windowsRoot 'Cargo.toml'
+$targetDirectory = Join-Path $windowsRoot 'target'
+$target = if ($Architecture -eq 'ARM64') { 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }
+$cargo = (Get-Command cargo.exe -CommandType Application).Source
+$rustup = (Get-Command rustup.exe -CommandType Application).Source
+
+& $rustup toolchain install stable --profile minimal --component rustfmt --target $target
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+& $cargo +stable fmt --manifest-path $manifest --all -- --check
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+$workspace = @('--manifest-path', $manifest, '--workspace', '--locked', '--target-dir', $targetDirectory, '--target', $target)
+& $cargo +stable build @workspace
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+if (-not $BuildOnly) {
+    & $cargo +stable test @workspace
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+
+if ($Conformance) {
+    $cli = Join-Path $targetDirectory "$target\debug\backstage.exe"
+    if (-not (Test-Path -LiteralPath $cli -PathType Leaf)) {
+        throw "Conformance requires a built backstage.exe at $cli."
+    }
+    $runner = Join-Path $repo 'conformance\run.py'
+    $pythonPath = (Get-Command $Python -CommandType Application).Source
+    & $pythonPath $runner $cli --suite offline
+    exit $LASTEXITCODE
+}
