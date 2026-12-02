@@ -1,0 +1,875 @@
+{
+  "version": 1,
+  "platforms": [
+    "macos",
+    "windows"
+  ],
+  "options": {
+    "help": {
+      "kind": "flag",
+      "aliases": [
+        "-h"
+      ]
+    },
+    "json": {
+      "kind": "flag"
+    },
+    "force": {
+      "kind": "flag"
+    },
+    "double": {
+      "kind": "flag"
+    },
+    "right": {
+      "kind": "flag"
+    },
+    "raw": {
+      "kind": "flag"
+    },
+    "gone": {
+      "kind": "flag"
+    },
+    "full": {
+      "kind": "flag"
+    },
+    "claude": {
+      "kind": "flag"
+    },
+    "codex": {
+      "kind": "flag"
+    },
+    "grok": {
+      "kind": "flag"
+    },
+    "opencode": {
+      "kind": "flag"
+    },
+    "hooks": {
+      "kind": "flag"
+    },
+    "all": {
+      "kind": "flag"
+    },
+    "sound": {
+      "kind": "flag"
+    },
+    "dock": {
+      "kind": "flag",
+      "platforms": [
+        "macos"
+      ]
+    },
+    "audio": {
+      "kind": "flag"
+    },
+    "inaudible": {
+      "kind": "flag"
+    },
+    "dry-run": {
+      "kind": "flag"
+    },
+    "confirm": {
+      "kind": "flag"
+    },
+    "as-is": {
+      "kind": "flag"
+    },
+    "pid": {
+      "kind": "value"
+    },
+    "app": {
+      "kind": "value"
+    },
+    "timeout": {
+      "kind": "value"
+    },
+    "lines": {
+      "kind": "value"
+    },
+    "scale": {
+      "kind": "value"
+    },
+    "o": {
+      "kind": "value",
+      "aliases": [
+        "-o"
+      ]
+    },
+    "out": {
+      "kind": "value"
+    },
+    "window": {
+      "kind": "value"
+    },
+    "depth": {
+      "kind": "value"
+    },
+    "role": {
+      "kind": "value"
+    },
+    "text": {
+      "kind": "value"
+    },
+    "ref": {
+      "kind": "value"
+    },
+    "steps": {
+      "kind": "value"
+    },
+    "dx": {
+      "kind": "value"
+    },
+    "dy": {
+      "kind": "value"
+    },
+    "since": {
+      "kind": "value"
+    },
+    "min-db": {
+      "kind": "value"
+    },
+    "seconds": {
+      "kind": "value"
+    },
+    "display": {
+      "kind": "value"
+    },
+    "for": {
+      "kind": "value"
+    },
+    "until": {
+      "kind": "value"
+    },
+    "env": {
+      "kind": "value",
+      "repeatable": true
+    },
+    "open": {
+      "kind": "value",
+      "repeatable": true
+    },
+    "taskbar": {
+      "kind": "flag",
+      "platforms": [
+        "windows"
+      ]
+    },
+    "no-hook": {
+      "kind": "flag",
+      "platforms": [
+        "windows"
+      ]
+    },
+    "relaunch": {
+      "kind": "flag",
+      "platforms": [
+        "windows"
+      ]
+    },
+    "host-rule": {
+      "kind": "flag",
+      "platforms": [
+        "windows"
+      ]
+    },
+    "mode": {
+      "kind": "value",
+      "platforms": [
+        "windows"
+      ]
+    },
+    "host": {
+      "kind": "value",
+      "platforms": [
+        "windows"
+      ]
+    },
+    "strict": {
+      "kind": "optional-inline-value",
+      "platforms": [
+        "windows"
+      ],
+      "values": [
+        "windows"
+      ]
+    }
+  },
+  "commands": {
+    "help": {
+      "description": "Print CLI help",
+      "aliases": [
+        "-h",
+        "--help"
+      ],
+      "positional": {
+        "min": 0,
+        "max": 0
+      },
+      "options": [],
+      "output": "text"
+    },
+    "version": {
+      "description": "Print the version",
+      "aliases": [
+        "--version"
+      ],
+      "positional": {
+        "min": 0,
+        "max": 0
+      },
+      "options": [],
+      "output": "text"
+    },
+    "launch": {
+      "description": "Start an app backstage",
+      "aliases": [
+        "open"
+      ],
+      "positional": {
+        "min": 1,
+        "max": 1
+      },
+      "options": [
+        "env",
+        "timeout",
+        "dock",
+        "audio",
+        "inaudible",
+        "display",
+        "open"
+      ],
+      "output": "json",
+      "passthrough": true,
+      "windows": {
+        "addOptions": [
+          "taskbar",
+          "mode",
+          "strict",
+          "no-hook"
+        ],
+        "removeOptions": [
+          "dock"
+        ]
+      }
+    },
+    "list": {
+      "description": "List managed apps in the current session",
+      "aliases": [
+        "ps"
+      ],
+      "positional": {
+        "min": 0,
+        "max": 0
+      },
+      "options": [
+        "all"
+      ],
+      "output": "json"
+    },
+    "quit": {
+      "description": "Quit a managed app",
+      "aliases": [
+        "kill"
+      ],
+      "positional": {
+        "min": 0,
+        "max": 0
+      },
+      "options": [
+        "pid",
+        "app",
+        "force"
+      ],
+      "output": "json"
+    },
+    "move": {
+      "description": "Move a managed app to another hidden display",
+      "aliases": [],
+      "positional": {
+        "min": 0,
+        "max": 0
+      },
+      "options": [
+        "pid",
+        "app",
+        "display"
+      ],
+      "output": "json"
+    },
+    "close-display": {
+      "description": "Remove an extra hidden display",
+      "aliases": [],
+      "positional": {
+        "min": 1,
+        "max": 1
+      },
+      "options": [
+        "force"
+      ],
+      "output": "json"
+    },
+    "status": {
+      "description": "Report the current session, daemon and display status",
+      "aliases": [],
+      "positional": {
+        "min": 0,
+        "max": 0
+      },
+      "options": [],
+      "output": "json"
+    },
+    "doctor": {
+      "description": "Report status and run diagnostics",
+      "aliases": [],
+      "positional": {
+        "min": 0,
+        "max": 0
+      },
+      "options": [],
+      "output": "json"
+    },
+    "start": {
+      "description": "Start the daemon",
+      "aliases": [],
+      "positional": {
+        "min": 0,
+        "max": 0
+      },
+      "options": [],
+      "output": "json"
+    },
+    "stop": {
+      "description": "Stop the current session",
+      "aliases": [],
+      "positional": {
+        "min": 0,
+        "max": 0
+      },
+      "options": [
+        "all"
+      ],
+      "output": "json"
+    },
+    "settings": {
+      "description": "Read or update user settings",
+      "aliases": [],
+      "positional": {
+        "min": 0,
+        "max": 3
+      },
+      "options": [
+        "for",
+        "until",
+        "confirm",
+        "as-is"
+      ],
+      "output": "json",
+      "subcommands": {
+        "auto-hide": [
+          "on",
+          "off"
+        ],
+        "keep-in-menu-bar": [
+          "on",
+          "off"
+        ],
+        "start-at-login": [
+          "on",
+          "off"
+        ],
+        "hotkey": [
+          "<combo>",
+          "off",
+          "default"
+        ],
+        "auto-send": [
+          "add",
+          "remove",
+          "list"
+        ]
+      },
+      "windows": {
+        "addSubcommands": {
+          "mode": [
+            "automatic",
+            "display",
+            "isolated"
+          ],
+          "hook-dll": [
+            "on",
+            "off"
+          ]
+        }
+      }
+    },
+    "logs": {
+      "description": "Print managed app output",
+      "aliases": [],
+      "positional": {
+        "min": 0,
+        "max": 0
+      },
+      "options": [
+        "pid",
+        "app",
+        "lines"
+      ],
+      "output": "text"
+    },
+    "recover": {
+      "description": "Return stray windows to the user display",
+      "aliases": [],
+      "positional": {
+        "min": 0,
+        "max": 0
+      },
+      "options": [
+        "dry-run"
+      ],
+      "output": "json"
+    },
+    "cleanup-displays": {
+      "description": "Remove stale ColorSync displays",
+      "aliases": [],
+      "positional": {
+        "min": 0,
+        "max": 0
+      },
+      "options": [],
+      "output": "json",
+      "platforms": [
+        "macos"
+      ]
+    },
+    "show": {
+      "description": "Hand a managed app over or open a target visibly",
+      "aliases": [],
+      "positional": {
+        "min": 0,
+        "max": 1
+      },
+      "options": [
+        "pid",
+        "app"
+      ],
+      "output": "json",
+      "windows": {
+        "addOptions": [
+          "relaunch"
+        ]
+      }
+    },
+    "install": {
+      "description": "Install the agent skill and optional hooks",
+      "aliases": [],
+      "positional": {
+        "min": 0,
+        "max": 0
+      },
+      "options": [
+        "claude",
+        "codex",
+        "grok",
+        "opencode",
+        "hooks"
+      ],
+      "output": "json",
+      "windows": {
+        "addOptions": [
+          "host-rule"
+        ]
+      }
+    },
+    "uninstall": {
+      "description": "Remove the agent skill and hooks",
+      "aliases": [],
+      "positional": {
+        "min": 0,
+        "max": 0
+      },
+      "options": [
+        "claude",
+        "codex",
+        "grok",
+        "opencode"
+      ],
+      "output": "json"
+    },
+    "skill": {
+      "description": "Print the agent skill",
+      "aliases": [],
+      "positional": {
+        "min": 0,
+        "max": 0
+      },
+      "options": [],
+      "output": "markdown"
+    },
+    "hook": {
+      "description": "Classify a proposed agent tool call",
+      "aliases": [],
+      "positional": {
+        "min": 1,
+        "max": 1
+      },
+      "options": [],
+      "output": "hook",
+      "subcommands": {
+        "pre-tool-use": []
+      },
+      "windows": {
+        "addOptions": [
+          "json",
+          "host"
+        ]
+      }
+    },
+    "screenshot": {
+      "description": "Capture managed windows to a PNG",
+      "aliases": [
+        "shot"
+      ],
+      "positional": {
+        "min": 0,
+        "max": 0
+      },
+      "options": [
+        "pid",
+        "app",
+        "window",
+        "o",
+        "out",
+        "scale",
+        "full",
+        "display"
+      ],
+      "output": "json",
+      "windows": {
+        "addOptions": [
+          "mode"
+        ]
+      }
+    },
+    "tree": {
+      "description": "Read the accessibility tree",
+      "aliases": [],
+      "positional": {
+        "min": 0,
+        "max": 0
+      },
+      "options": [
+        "pid",
+        "app",
+        "window",
+        "depth",
+        "json"
+      ],
+      "output": "text-or-json"
+    },
+    "find": {
+      "description": "Find accessibility elements by role or text",
+      "aliases": [],
+      "positional": {
+        "min": 0,
+        "max": 1
+      },
+      "options": [
+        "pid",
+        "app",
+        "window",
+        "role",
+        "text"
+      ],
+      "output": "json",
+      "variants": [
+        {
+          "option": "text",
+          "positional": {
+            "min": 0,
+            "max": 0
+          }
+        }
+      ]
+    },
+    "windows": {
+      "description": "List windows and their frames",
+      "aliases": [],
+      "positional": {
+        "min": 0,
+        "max": 0
+      },
+      "options": [
+        "pid",
+        "app"
+      ],
+      "output": "json"
+    },
+    "window": {
+      "description": "Fill or resize a window",
+      "aliases": [],
+      "positional": {
+        "min": 1,
+        "max": 3
+      },
+      "options": [
+        "pid",
+        "app",
+        "window"
+      ],
+      "output": "json",
+      "variants": [
+        {
+          "first": "fill",
+          "positional": {
+            "min": 1,
+            "max": 1
+          }
+        },
+        {
+          "first": "size",
+          "positional": {
+            "min": 3,
+            "max": 3
+          }
+        }
+      ]
+    },
+    "wait": {
+      "description": "Wait for an element or sound",
+      "aliases": [],
+      "positional": {
+        "min": 0,
+        "max": 1
+      },
+      "options": [
+        "pid",
+        "app",
+        "window",
+        "role",
+        "text",
+        "timeout",
+        "gone"
+      ],
+      "output": "json",
+      "variants": [
+        {
+          "flag": "sound",
+          "positional": {
+            "min": 0,
+            "max": 0
+          },
+          "options": [
+            "pid",
+            "app",
+            "sound",
+            "gone",
+            "since",
+            "min-db",
+            "timeout"
+          ]
+        },
+        {
+          "option": "text",
+          "positional": {
+            "min": 0,
+            "max": 0
+          }
+        }
+      ]
+    },
+    "audio": {
+      "description": "Inspect or record a measured audio stream",
+      "aliases": [],
+      "positional": {
+        "min": 0,
+        "max": 0
+      },
+      "options": [
+        "pid",
+        "app"
+      ],
+      "output": "json",
+      "variants": [
+        {
+          "first": "record",
+          "positional": {
+            "min": 1,
+            "max": 1
+          },
+          "options": [
+            "pid",
+            "app",
+            "o",
+            "out",
+            "seconds"
+          ]
+        }
+      ]
+    },
+    "press": {
+      "description": "Invoke an accessibility element",
+      "aliases": [],
+      "positional": {
+        "min": 1,
+        "max": 1
+      },
+      "options": [
+        "pid",
+        "app"
+      ],
+      "output": "json"
+    },
+    "focus": {
+      "description": "Focus an accessibility element",
+      "aliases": [],
+      "positional": {
+        "min": 1,
+        "max": 1
+      },
+      "options": [
+        "pid",
+        "app"
+      ],
+      "output": "json"
+    },
+    "set": {
+      "description": "Set an accessibility element value",
+      "aliases": [],
+      "positional": {
+        "min": 2,
+        "max": 2
+      },
+      "options": [
+        "pid",
+        "app"
+      ],
+      "output": "json"
+    },
+    "action": {
+      "description": "Perform a named accessibility action",
+      "aliases": [],
+      "positional": {
+        "min": 2,
+        "max": 2
+      },
+      "options": [
+        "pid",
+        "app"
+      ],
+      "output": "json"
+    },
+    "click": {
+      "description": "Click at a point or accessibility element",
+      "aliases": [],
+      "positional": {
+        "min": 2,
+        "max": 2
+      },
+      "options": [
+        "pid",
+        "app",
+        "ref",
+        "right",
+        "double",
+        "raw",
+        "scale"
+      ],
+      "output": "json",
+      "variants": [
+        {
+          "option": "ref",
+          "positional": {
+            "min": 0,
+            "max": 0
+          }
+        }
+      ]
+    },
+    "hover": {
+      "description": "Move a background pointer to a point",
+      "aliases": [],
+      "positional": {
+        "min": 2,
+        "max": 2
+      },
+      "options": [
+        "pid",
+        "app",
+        "scale"
+      ],
+      "output": "json"
+    },
+    "drag": {
+      "description": "Drag from one display point to another",
+      "aliases": [],
+      "positional": {
+        "min": 4,
+        "max": 4
+      },
+      "options": [
+        "pid",
+        "app",
+        "scale",
+        "steps"
+      ],
+      "output": "json"
+    },
+    "scroll": {
+      "description": "Scroll at a display point",
+      "aliases": [],
+      "positional": {
+        "min": 2,
+        "max": 2
+      },
+      "options": [
+        "pid",
+        "app",
+        "scale",
+        "dx",
+        "dy"
+      ],
+      "output": "json"
+    },
+    "type": {
+      "description": "Type text into an app",
+      "aliases": [],
+      "positional": {
+        "min": 1,
+        "max": 1
+      },
+      "options": [
+        "pid",
+        "app",
+        "ref"
+      ],
+      "output": "json"
+    },
+    "key": {
+      "description": "Send one or more key combinations",
+      "aliases": [],
+      "positional": {
+        "min": 1,
+        "max": null
+      },
+      "options": [
+        "pid",
+        "app",
+        "ref"
+      ],
+      "output": "json"
+    },
+    "menu": {
+      "description": "Press an item in a menu path",
+      "aliases": [],
+      "positional": {
+        "min": 1,
+        "max": 1
+      },
+      "options": [
+        "pid",
+        "app"
+      ],
+      "output": "json"
+    }
+  }
+}
