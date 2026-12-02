@@ -290,6 +290,10 @@ mod native {
             require_console(self.inspector)?;
             self.check_originals()
                 .context("Check console topology before additional-home PLUG")?;
+            ensure!(
+                checked_layout(&self.topology, driver, slot)? == placed,
+                "The primary layout changed before additional-home PLUG"
+            );
             report_targets(driver, slot, other_slot, "before-additional", &mut None)?;
             let baseline = self.other_topology.capture_baseline(driver)?;
             let other = self
@@ -315,7 +319,11 @@ mod native {
                 "Additional home acquired an unexpected display"
             );
             let mut arrival_targets = None;
-            wait_until(DISPLAY_WAIT, || {
+            let mut previous_layout = None;
+            let both = wait_until(DISPLAY_WAIT, || {
+                let verified = self.other_topology.verify(driver, &[slot, other_slot]);
+                // Inventory reads CCD independently. Sample after verification so
+                // the successful arrival observation is included in the trace.
                 report_targets(
                     driver,
                     slot,
@@ -323,19 +331,44 @@ mod native {
                     "after-additional",
                     &mut arrival_targets,
                 )?;
-                checked_layout(&self.other_topology, driver, other_slot)
+                let layout = match verified {
+                    Ok(layout) => layout,
+                    Err(error) => {
+                        previous_layout = None;
+                        return Err(error);
+                    }
+                };
+                let stable = previous_layout.as_ref() == Some(&layout);
+                emit(
+                    "production-two-home-layout",
+                    json!({
+                        "primarySlot":slot,
+                        "additionalSlot":other_slot,
+                        "expectedPrimaryBounds":placed.bounds(slot),
+                        "observedPrimaryBounds":layout.bounds(slot),
+                        "observedAdditionalBounds":layout.bounds(other_slot),
+                        "stable":stable,
+                    }),
+                )?;
+                if stable {
+                    return Ok(layout);
+                }
+                previous_layout = Some(layout);
+                anyhow::bail!("The verified two-home CCD layout has not stabilized")
             })
-            .context("Wait for the additional home's distinct CCD desktop")?;
+            .context("Wait for both homes' distinct CCD desktops")?;
+            let primary_bounds = both.bounds(slot);
+            ensure!(
+                primary_bounds == placed.bounds(slot),
+                "Plugging the additional display moved the first home from {:?} to {:?}",
+                placed.bounds(slot),
+                primary_bounds,
+            );
             let primary = self.primary.as_mut().context("Missing primary handle")?;
             ensure!(
                 !primary.available_slots()?.contains(&u32::from(other_slot))
                     && primary.ensure(u32::from(other_slot), self.mode).is_err(),
                 "The primary home could acquire the additional home's owned slot"
-            );
-            let primary_bounds = checked_layout(&self.topology, driver, slot)?.bounds(slot);
-            ensure!(
-                primary_bounds == placed.bounds(slot),
-                "Plugging the additional display moved the first home"
             );
             let other_layout = self
                 .other_topology
