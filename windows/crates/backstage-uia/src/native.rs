@@ -1,5 +1,7 @@
+use super::search::{Fields, Search};
 use super::{Authority, Bounds, Delivery, Error, Node, Press, Request, Response};
 use backstage_launch::Window;
+use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
@@ -54,7 +56,7 @@ impl Worker {
         request: Request,
         budget: Duration,
     ) -> Result<Response, Error> {
-        let deadline = Instant::now() + budget;
+        let deadline = Instant::now().checked_add(budget).ok_or(Error::Timeout)?;
         let (events, receiver) = mpsc::channel();
         let mutating = Arc::new(AtomicBool::new(false));
         self.0
@@ -75,7 +77,20 @@ impl Worker {
                 Ok(Event::Authorize(reply)) if !remaining.is_zero() => {
                     let _ = reply.send(authority(window) && Instant::now() < deadline);
                 }
-                Ok(Event::Complete(result)) => return result,
+                Ok(Event::Complete(result)) => {
+                    if Instant::now() >= deadline {
+                        return Err(timeout(&mutating));
+                    }
+                    if result.is_ok() && !mutating.load(Ordering::Acquire) {
+                        if !authority(window) || !live_window(window) {
+                            return Err(Error::Unauthorized);
+                        }
+                        if Instant::now() >= deadline {
+                            return Err(Error::Timeout);
+                        }
+                    }
+                    return result;
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Err(Error::Unavailable),
                 _ => return Err(timeout(&mutating)),
             }
@@ -132,7 +147,11 @@ impl Client {
     }
 
     fn execute(&self, job: &Job) -> Result<Response, Error> {
-        let scope = Scope { client: self, job };
+        let scope = Scope {
+            client: self,
+            job,
+            visited: Cell::new(1),
+        };
         let hwnd = scope.authorize()?;
         if let Request::Menu(path) = &job.request {
             let parts = menu_parts(path)?;
@@ -156,17 +175,9 @@ impl Client {
                 depth.unwrap_or(12).min(MAX_DEPTH),
             )?)),
             Request::Find(role, text) => {
-                let role = role.as_deref().map(str::to_lowercase);
-                let text = text.as_deref().map(str::to_lowercase);
-                let mut matches = Vec::new();
-                scope.find(
-                    &root,
-                    &mut vec![],
-                    role.as_deref(),
-                    text.as_deref(),
-                    &mut matches,
-                )?;
-                Ok(Response::Matches(matches))
+                let mut search = Search::new(role.as_deref(), text.as_deref());
+                scope.find(&root, &mut vec![], &mut search)?;
+                Ok(Response::Matches(search.finish()))
             }
             Request::Press(reference) => {
                 let element = scope.resolve(&root, reference)?;
@@ -207,10 +218,13 @@ impl Client {
 }
 
 const MAX_DEPTH: usize = 64;
+const MAX_VISITED: usize = 4096;
+const MAX_FIELD_UNITS: usize = 4096;
 
 struct Scope<'a> {
     client: &'a Client,
     job: &'a Job,
+    visited: Cell<usize>,
 }
 
 impl Scope<'_> {
@@ -358,6 +372,11 @@ impl Scope<'_> {
         let mut child = self.related(element, true)?;
         let mut index = 0;
         while let Some(current) = child {
+            let visited = self.visited.get();
+            if visited >= MAX_VISITED {
+                return Err(Error::Timeout);
+            }
+            self.visited.set(visited + 1);
             if self.owns(&current)? && !visit(index, &current)? {
                 break;
             }
@@ -377,7 +396,7 @@ impl Scope<'_> {
         if password {
             return Ok(String::new());
         }
-        Ok(self.call(|| unsafe { element.CurrentName() })?.to_string())
+        Ok(field_text(self.call(|| unsafe { element.CurrentName() })?))
     }
 
     fn role(&self, element: &IUIAutomationElement) -> Result<String, Error> {
@@ -385,13 +404,35 @@ impl Scope<'_> {
         Ok(control_role(id))
     }
 
+    fn fields(&self, element: &IUIAutomationElement, password: bool) -> Result<Fields, Error> {
+        if password {
+            return Ok(Fields::password());
+        }
+        let name = self.name(element, false)?;
+        let description = field_text(self.call(|| unsafe { element.CurrentHelpText() })?);
+        let identifier = field_text(self.call(|| unsafe { element.CurrentAutomationId() })?);
+        let value = self
+            .pattern::<IUIAutomationValuePattern>(element, UIA_ValuePatternId)?
+            .map(|pattern| {
+                self.call(|| unsafe { pattern.CurrentValue() })
+                    .map(field_text)
+            })
+            .transpose()?;
+        Ok(Fields {
+            name,
+            description,
+            identifier,
+            value,
+            password,
+        })
+    }
+
     fn node(
         &self,
         element: &IUIAutomationElement,
         path: &[usize],
-        password: bool,
         role: String,
-        name: String,
+        fields: Fields,
     ) -> Result<Node, Error> {
         let reference = self.reference(element, path)?;
         let bounds = self.call(|| unsafe { element.CurrentBoundingRectangle() })?;
@@ -401,16 +442,6 @@ impl Scope<'_> {
         let focused = self
             .call(|| unsafe { element.CurrentHasKeyboardFocus() })?
             .as_bool();
-        let (description, identifier) = if password {
-            (String::new(), String::new())
-        } else {
-            (
-                self.call(|| unsafe { element.CurrentHelpText() })?
-                    .to_string(),
-                self.call(|| unsafe { element.CurrentAutomationId() })?
-                    .to_string(),
-            )
-        };
         let mut actions = Vec::new();
         for &(names, id) in PATTERNS {
             if self
@@ -420,31 +451,22 @@ impl Scope<'_> {
                 actions.extend_from_slice(names);
             }
         }
-        let value = if password {
-            Some("••••••".into())
-        } else if let Some(pattern) =
-            self.pattern::<IUIAutomationValuePattern>(element, UIA_ValuePatternId)?
-        {
-            Some(self.call(|| unsafe { pattern.CurrentValue() })?.to_string())
-        } else {
-            None
-        };
         Ok(Node {
             reference,
             role,
-            name,
-            value,
+            name: fields.name,
+            value: fields.value,
             bounds: Bounds {
                 left: bounds.left,
                 right: bounds.right,
                 top: bounds.top,
                 bottom: bounds.bottom,
             },
-            password,
+            password: fields.password,
             enabled,
             focused,
-            description,
-            identifier,
+            description: fields.description,
+            identifier: fields.identifier,
             actions,
             children: Vec::new(),
         })
@@ -460,9 +482,8 @@ impl Scope<'_> {
         let mut node = self.node(
             element,
             path,
-            password,
             self.role(element)?,
-            self.name(element, password)?,
+            self.fields(element, password)?,
         )?;
         if depth > 0 && !password {
             self.each_child(element, |index, child| {
@@ -479,27 +500,25 @@ impl Scope<'_> {
         &self,
         element: &IUIAutomationElement,
         path: &mut Vec<usize>,
-        role: Option<&str>,
-        text: Option<&str>,
-        matches: &mut Vec<Node>,
+        search: &mut Search,
     ) -> Result<(), Error> {
         let password = self.password(element)?;
-        let element_role = self.role(element)?;
-        let name = self.name(element, password)?;
-        if role.is_none_or(|role| element_role.to_lowercase() == role)
-            && text.is_none_or(|text| name.to_lowercase().contains(text))
-        {
-            matches.push(self.node(element, path, password, element_role, name)?);
+        let role = self.role(element)?;
+        if search.matches_role(&role) {
+            let fields = self.fields(element, password)?;
+            if search.matches_text(&fields) {
+                search.push(self.node(element, path, role, fields)?);
+            }
         }
-        if !password {
+        if !password && !search.full() {
             self.each_child(element, |index, child| {
                 if path.len() == MAX_DEPTH {
                     return Err(Error::Timeout);
                 }
                 path.push(index);
-                self.find(child, path, role, text, matches)?;
+                self.find(child, path, search)?;
                 path.pop();
-                Ok(true)
+                Ok(!search.full())
             })?;
         }
         Ok(())
@@ -788,6 +807,23 @@ fn control_role(id: UIA_CONTROLTYPE_ID) -> String {
         UIA_TreeItemControlTypeId => "TreeItem",
         UIA_WindowControlTypeId => "Window",
     )
+}
+
+fn field_text(value: BSTR) -> String {
+    let units = &*value;
+    let mut len = units.len().min(MAX_FIELD_UNITS);
+    if len < units.len() && (0xd800..=0xdbff).contains(&units[len - 1]) {
+        len -= 1;
+    }
+    String::from_utf16_lossy(&units[..len])
+}
+
+fn live_window(window: &Window) -> bool {
+    let hwnd = HWND(window.hwnd as _);
+    !hwnd.is_invalid()
+        && has_pid(hwnd, window.pid)
+        && unsafe { GetAncestor(hwnd, GA_ROOT) } == hwnd
+        && process_birth(window.pid) == Some(window.birth)
 }
 
 fn has_pid(hwnd: HWND, expected: u32) -> bool {

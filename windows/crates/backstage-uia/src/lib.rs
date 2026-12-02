@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 mod native;
+#[cfg(any(windows, test))]
+mod search;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
