@@ -16,6 +16,57 @@
 
 using Microsoft::WRL::ComPtr;
 
+enum Operation : LONG {
+    startup, capture_start, silent_start, silent_fill, capture_poll, capture_read,
+    capture_copy, capture_release, analyze, packet_output, capture_clock, renderer_clock,
+    capture_stop, renderer_stop, output_finish
+};
+
+static volatile LONG operation = startup;
+static DWORD recorderThread = 0;
+static HMODULE recorderImage = nullptr;
+
+static void mark(Operation value) noexcept {
+    if (recorderThread) InterlockedExchange(&operation, value);
+}
+
+static LONG WINAPI logUnhandled(EXCEPTION_POINTERS* pointers) noexcept {
+    if (!pointers || !pointers->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
+    const auto& fault = *pointers->ExceptionRecord;
+    if (fault.ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    char line[192]{};
+    char* cursor = line;
+    auto literal = [&cursor](const char* text) {
+        while (*text) *cursor++ = *text++;
+    };
+    auto hex = [&cursor](UINT64 value, int width) {
+        constexpr char digits[] = "0123456789abcdef";
+        for (int index = width - 1; index >= 0; --index)
+            *cursor++ = digits[(value >> (index * 4)) & 0xf];
+    };
+    literal("E11 recorder fault code=0x");
+    hex(fault.ExceptionCode, 8);
+    literal(" image=0x");
+    hex(reinterpret_cast<UINT_PTR>(recorderImage), 16);
+    literal(" pc=0x");
+    hex(reinterpret_cast<UINT_PTR>(fault.ExceptionAddress), 16);
+    literal(" operation=0x");
+    hex(GetCurrentThreadId() == recorderThread
+        ? static_cast<DWORD>(InterlockedCompareExchange(&operation, 0, 0)) : 0xffffffffu, 8);
+    if (fault.NumberParameters >= 2) {
+        literal(" access=0x");
+        hex(fault.ExceptionInformation[0], 2);
+        literal(" address=0x");
+        hex(fault.ExceptionInformation[1], 16);
+    }
+    literal("\r\n");
+    DWORD written = 0;
+    WriteFile(GetStdHandle(STD_ERROR_HANDLE), line, static_cast<DWORD>(cursor - line),
+              &written, nullptr);
+    // Leave termination and Windows crash reporting to the operating system.
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 struct Apartment {
     Apartment() {
         check(CoInitializeEx(nullptr, COINIT_MULTITHREADED), "initialize COM");
@@ -116,6 +167,7 @@ struct Endpoint {
     UINT32 framesPerWindow{};
     UINT32 sampleRate{};
     UINT32 blockAlign{};
+    std::vector<BYTE> packetCopy;
     ClockProbe captureClock;
     ClockProbe silentClock;
     ULONGLONG lastAnchor{};
@@ -129,7 +181,7 @@ struct Endpoint {
     double peakTone{};
     bool floatingPoint{};
 
-    void initialize(IMMDevice& device, unsigned long frequency, bool traceCoverage) {
+    void initialize(IMMDevice& device, unsigned long frequency, bool pinned, bool clockAnchors) {
         check(device.Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
                               reinterpret_cast<void**>(client.GetAddressOf())), "activate endpoint");
         WAVEFORMATEX* rawFormat = nullptr;
@@ -166,8 +218,14 @@ struct Endpoint {
         }
         check(client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
                                  1000000, 0, format.get(), nullptr), "initialize loopback");
+        UINT32 maximumFrames = 0;
+        check(client->GetBufferSize(&maximumFrames), "get capture buffer size");
+        const auto bufferBytes = static_cast<UINT64>(maximumFrames) * blockAlign;
+        if (!bufferBytes || bufferBytes > 16 * 1024 * 1024)
+            throw std::runtime_error("invalid recorder buffer capacity");
+        packetCopy.resize(static_cast<size_t>(bufferBytes));
         check(client->GetService(IID_PPV_ARGS(&capture)), "get loopback capture client");
-        if (traceCoverage) {
+        if (pinned) {
             check(device.Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
                                   reinterpret_cast<void**>(silentClient.GetAddressOf())),
                   "activate owned silent coverage stream");
@@ -176,8 +234,10 @@ struct Endpoint {
             check(silentClient->GetService(IID_PPV_ARGS(&silentRender)), "get silent render client");
             check(silentClient->GetBufferSize(&silentFrames), "get silent render buffer size");
             fillSilence();
-            captureClock.open(*client.Get());
-            silentClock.open(*silentClient.Get());
+            if (clockAnchors) {
+                captureClock.open(*client.Get());
+                silentClock.open(*silentClient.Get());
+            }
         }
     }
 
@@ -188,7 +248,9 @@ struct Endpoint {
 
     void observeClocks() {
         lastAnchor = GetTickCount64();
+        mark(capture_clock);
         captureClock.observe("loopback_capture", packetsDrained);
+        mark(renderer_clock);
         silentClock.observe("silent_renderer", packetsDrained);
     }
 
@@ -196,6 +258,7 @@ struct Endpoint {
         if (!silentClient) {
             return;
         }
+        mark(silent_fill);
         UINT32 padding = 0;
         check(silentClient->GetCurrentPadding(&padding), "get silent render padding");
         if (padding > silentFrames) {
@@ -267,12 +330,13 @@ struct Endpoint {
         }
     }
 
-    void drain(bool traceCoverage) {
+    void drain(bool traceCoverage, bool clockAnchors) {
         fillSilence();
-        if (traceCoverage && elapsed(lastAnchor) >= 25) {
+        if (clockAnchors && elapsed(lastAnchor) >= 25) {
             observeClocks();
         }
         UINT32 pending = 0;
+        mark(capture_poll);
         check(capture->GetNextPacketSize(&pending), "get loopback packet size");
         // Bound work per endpoint so the other endpoints get polled even under load.
         for (unsigned packets = 0; pending && packets < 32; ++packets) {
@@ -281,12 +345,33 @@ struct Endpoint {
             DWORD flags = 0;
             UINT64 position = 0;
             UINT64 qpc100ns = 0;
-            check(capture->GetBuffer(&data, &frames, &flags,
-                                     traceCoverage ? &position : nullptr,
-                                     traceCoverage ? &qpc100ns : nullptr), "read loopback packet");
-            record(data, frames, flags);
+            mark(capture_read);
+            const auto status = capture->GetBuffer(&data, &frames, &flags,
+                                                   traceCoverage ? &position : nullptr,
+                                                   traceCoverage ? &qpc100ns : nullptr);
+            if (status == AUDCLNT_S_BUFFER_EMPTY) {
+                // No packet was acquired. Poll again on the next iteration.
+                break;
+            }
+            check(status, "read loopback packet");
+            if (status != S_OK) throw std::runtime_error("unexpected loopback success status");
+            const bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
+            const auto bytes = static_cast<UINT64>(frames) * blockAlign;
+            if (!frames || bytes > packetCopy.size() || (!silent && !data)) {
+                mark(capture_release);
+                check(capture->ReleaseBuffer(0), "release unread malformed packet");
+                throw std::runtime_error("invalid loopback buffer shape");
+            }
+            if (!silent) {
+                mark(capture_copy);
+                std::memcpy(packetCopy.data(), data, static_cast<size_t>(bytes));
+            }
+            mark(capture_release);
             check(capture->ReleaseBuffer(frames), "release loopback packet");
+            mark(analyze);
+            record(packetCopy.data(), frames, flags);
             if (traceCoverage) {
+                mark(packet_output);
                 std::printf("{\"event\":\"packet\",\"position\":%llu,\"qpc_100ns\":%llu,"
                             "\"frames\":%u,\"sample_rate\":%u,\"timestamp_valid\":%s,"
                             "\"discontinuity\":%s}\n",
@@ -295,6 +380,7 @@ struct Endpoint {
                             (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) ? "true" : "false");
                 ++packetsDrained;
             }
+            mark(capture_poll);
             check(capture->GetNextPacketSize(&pending), "get loopback packet size");
         }
     }
@@ -302,13 +388,20 @@ struct Endpoint {
 
 int wmain(int argc, wchar_t** argv) {
     try {
-        if (argc < 3 || argc > 4) {
-            throw std::runtime_error("usage: audio SECONDS FIXTURE_TONE_HZ [SOLE_RENDER_ENDPOINT_ID]");
+        const bool pinned = argc >= 4;
+        const bool clockAnchors = argc == 5 && std::wcscmp(argv[4], L"--clock-anchors") == 0;
+        if (argc < 3 || (argc > 4 && !clockAnchors)) {
+            throw std::runtime_error("usage: audio SECONDS FIXTURE_TONE_HZ [SOLE_RENDER_ENDPOINT_ID [--clock-anchors]]");
         }
         // Keep the Ready row buffered until the first independent clock
         // brackets have been sampled. The controller may dispatch on Ready.
-        if (argc == 4 && std::setvbuf(stdout, nullptr, _IOFBF, 8192) != 0) {
+        if (pinned && std::setvbuf(stdout, nullptr, _IOFBF, 8192) != 0) {
             throw std::runtime_error("could not buffer initial E11 clock evidence");
+        }
+        if (pinned) {
+            recorderThread = GetCurrentThreadId();
+            recorderImage = GetModuleHandleW(nullptr);
+            SetUnhandledExceptionFilter(logUnhandled);
         }
         const auto duration = number(argv[1], 1, 600) * 1000;
         const auto frequency = number(argv[2], 300, 8000);
@@ -324,14 +417,14 @@ int wmain(int argc, wchar_t** argv) {
         if (!count) {
             throw std::runtime_error("no active render endpoints");
         }
-        if (argc == 4 && count != 1) {
+        if (pinned && count != 1) {
             throw std::runtime_error("the approved render endpoint is not the sole active endpoint");
         }
         std::vector<Endpoint> endpoints(count);
         for (UINT index = 0; index < count; ++index) {
             ComPtr<IMMDevice> device;
             check(collection->Item(index, &device), "get render endpoint");
-            if (argc == 4) {
+            if (pinned) {
                 LPWSTR id = nullptr;
                 check(device->GetId(&id), "read render endpoint identity");
                 const bool matches = id && std::wcscmp(id, argv[3]) == 0;
@@ -340,16 +433,19 @@ int wmain(int argc, wchar_t** argv) {
                     throw std::runtime_error("active render endpoint identity differs from the approved route");
                 }
             }
-            endpoints[index].initialize(*device.Get(), frequency, argc == 4);
+            endpoints[index].initialize(*device.Get(), frequency, pinned, clockAnchors);
         }
         for (auto& endpoint : endpoints) {
+            mark(capture_start);
             check(endpoint.client->Start(), "start loopback");
             if (endpoint.silentClient) {
+                mark(silent_start);
                 check(endpoint.silentClient->Start(), "start owned silent coverage stream");
                 const auto primed = GetTickCount64();
                 UINT32 pending = 0;
                 do {
                     endpoint.fillSilence();
+                    mark(capture_poll);
                     check(endpoint.capture->GetNextPacketSize(&pending), "prime loopback capture");
                     if (!pending) {
                         if (elapsed(primed) >= 1000) {
@@ -363,24 +459,27 @@ int wmain(int argc, wchar_t** argv) {
 
         const auto start = GetTickCount64();
         std::printf("{\"event\":\"ready\",\"endpoints\":%u,\"tone_hz\":%lu}\n", count, frequency);
-        if (argc == 4) {
+        if (clockAnchors) {
             endpoints[0].describeClocks();
             endpoints[0].observeClocks();
         }
         std::fflush(stdout);
         while (elapsed(start) < duration) {
             for (auto& endpoint : endpoints) {
-                endpoint.drain(argc == 4);
+                endpoint.drain(pinned, clockAnchors);
             }
             Sleep(5);
         }
         for (UINT index = 0; index < count; ++index) {
             auto& endpoint = endpoints[index];
-            endpoint.drain(argc == 4);
+            endpoint.drain(pinned, clockAnchors);
+            mark(capture_stop);
             check(endpoint.client->Stop(), "stop loopback");
             if (endpoint.silentClient) {
+                mark(renderer_stop);
                 check(endpoint.silentClient->Stop(), "stop the owned silent coverage stream");
             }
+            mark(output_finish);
             std::printf("{\"event\":\"endpoint\",\"index\":%u,\"sample_frames\":%llu,"
                         "\"windows\":%llu,\"tone_windows\":%llu,\"discontinuities\":%llu,"
                         "\"peak_tone\":%.6f}\n", index, endpoint.totalFrames, endpoint.windows,
