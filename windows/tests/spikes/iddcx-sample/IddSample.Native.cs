@@ -40,6 +40,42 @@ namespace BackstageE0
         private static extern bool SetupCopyOEMInf(string inf, string source, uint mediaType, uint style,
             StringBuilder destination, uint destinationSize, IntPtr requiredSize, IntPtr destinationComponent);
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct DeviceInterface
+        {
+            public uint Size;
+            public Guid Class;
+            public uint Flags;
+            public UIntPtr Reserved;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct DeviceInfo
+        {
+            public uint Size;
+            public Guid Class;
+            public uint DevInst;
+            public UIntPtr Reserved;
+        }
+
+        [DllImport("setupapi.dll", SetLastError = true)]
+        private static extern IntPtr SetupDiCreateDeviceInfoList(IntPtr deviceClass, IntPtr window);
+
+        [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool SetupDiOpenDeviceInterface(IntPtr devices, string path, uint flags,
+            ref DeviceInterface deviceInterface);
+
+        [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool SetupDiGetDeviceInterfaceDetail(IntPtr devices, ref DeviceInterface deviceInterface,
+            IntPtr detail, uint detailSize, out uint required, ref DeviceInfo device);
+
+        [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool SetupDiGetDeviceInstanceId(IntPtr devices, ref DeviceInfo device,
+            StringBuilder instance, uint instanceSize, out uint required);
+
+        [DllImport("setupapi.dll")]
+        private static extern bool SetupDiDestroyDeviceInfoList(IntPtr devices);
+
         public static bool IsNativeArm64()
         {
             ushort process, native;
@@ -86,6 +122,33 @@ namespace BackstageE0
                     IntPtr.Zero, IntPtr.Zero))
                 throw new Win32Exception();
             return System.IO.Path.GetFileName(destination.ToString());
+        }
+
+        public static string GetDeviceInstanceId(string interfacePath)
+        {
+            IntPtr devices = SetupDiCreateDeviceInfoList(IntPtr.Zero, IntPtr.Zero);
+            if (devices == new IntPtr(-1))
+                throw new Win32Exception();
+            try
+            {
+                var deviceInterface = new DeviceInterface { Size = (uint)Marshal.SizeOf(typeof(DeviceInterface)) };
+                if (!SetupDiOpenDeviceInterface(devices, interfacePath, 0, ref deviceInterface))
+                    throw new Win32Exception();
+
+                // Passing no detail buffer still fills DeviceInfo for an existing interface.
+                const int insufficientBuffer = 122;
+                uint required;
+                var device = new DeviceInfo { Size = (uint)Marshal.SizeOf(typeof(DeviceInfo)) };
+                if (!SetupDiGetDeviceInterfaceDetail(devices, ref deviceInterface, IntPtr.Zero, 0,
+                        out required, ref device) && Marshal.GetLastWin32Error() != insufficientBuffer)
+                    throw new Win32Exception();
+
+                var instance = new StringBuilder(512);
+                if (!SetupDiGetDeviceInstanceId(devices, ref device, instance, 512, out required))
+                    throw new Win32Exception();
+                return instance.ToString();
+            }
+            finally { SetupDiDestroyDeviceInfoList(devices); }
         }
 
         [StructLayout(LayoutKind.Sequential)]

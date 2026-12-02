@@ -5,6 +5,7 @@ param(
     [Parameter(Mandatory)][string]$PackageDirectory,
     [Parameter(Mandatory)][string]$ExpectedComputerName,
     [Parameter(Mandatory)][guid]$ExpectedMachineGuid,
+    [Parameter(Mandatory)][ValidatePattern('^(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}$')][string]$ExpectedMacAddress,
     [string]$KitRoot,
     [ValidateRange(10, 120)][int]$DisplayWaitSeconds = 30
 )
@@ -15,6 +16,12 @@ if ($env:COMPUTERNAME -ne $ExpectedComputerName -or
     [guid](Get-ItemPropertyValue -Path 'HKLM:\SOFTWARE\Microsoft\Cryptography' -Name MachineGuid) -ne $ExpectedMachineGuid) {
     throw 'The active host does not match the intended disposable guest.'
 }
+# A disk clone can share Windows' name and MachineGuid with the original VM.
+$expectedMac = $ExpectedMacAddress -replace '[:-]'
+$guestNic = @(Get-CimInstance -ClassName Win32_NetworkAdapter | Where-Object {
+    $_.MACAddress -and ($_.MACAddress -replace '[:-]') -eq $expectedMac
+})
+if ($guestNic.Count -ne 1) { throw 'The intended disposable guest NIC is missing.' }
 $computer = Get-CimInstance -ClassName Win32_ComputerSystem
 $os = Get-CimInstance -ClassName Win32_OperatingSystem
 if ($computer.Manufacturer -notmatch 'QEMU|UTM|Apple' -or $computer.Model -notmatch 'QEMU|UTM|Virtual Machine' -or
@@ -44,11 +51,10 @@ function Invoke-Native {
 }
 
 function Get-ExtendedTarget($instance) {
-    $prefix = '\\?\' + $instance.Replace('\', '#') + '#'
     [BackstageE0.Native]::ActiveTargets() | Where-Object {
-        $_.AdapterPath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -and
         -not $_.IsCloned -and ($_.Bounds.X -ne 0 -or $_.Bounds.Y -ne 0) -and
-        $_.Bounds.Width -ge 384 -and $_.Bounds.Height -ge 384
+        $_.Bounds.Width -ge 384 -and $_.Bounds.Height -ge 384 -and
+        [BackstageE0.Native]::GetDeviceInstanceId($_.AdapterPath) -eq $instance
     } | Select-Object -First 1
 }
 
@@ -210,6 +216,17 @@ try {
     $report | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $reportPath -Encoding UTF8
     Write-Host "Staged $published"
 
+    # Set up the debug overlay before WUDF loads the driver. The zero trigger leaves capture off.
+    New-Item -Path $captureKey | Out-Null
+    $captureOn = $true
+    $parameters = @{ TriggerUniqueness = 0; CaptureCount = 6; SkipFrames = 1; ScaleFactor = 100; CaptureSessionID = 0 }
+    foreach ($name in $parameters.Keys) {
+        New-ItemProperty -LiteralPath $captureKey -Name $name -PropertyType DWord -Value $parameters[$name] | Out-Null
+    }
+    New-ItemProperty -LiteralPath $captureKey -Name CaptureFolder -PropertyType String -Value $captureDirectory | Out-Null
+    New-ItemProperty -LiteralPath $graphicsKey -Name IddCxDebugCtrl -PropertyType DWord -Value 0x2200 | Out-Null
+    $debugCtrlOn = $true
+
     $report.phase = 'enumerate'
     $device = [BackstageE0.SampleDevice]::new()
     $report.device = $device.InstanceId
@@ -240,17 +257,6 @@ try {
     }
 
     $report.phase = 'capture'
-    New-Item -Path $captureKey | Out-Null
-    $captureOn = $true
-    $parameters = @{ TriggerUniqueness = 0; CaptureCount = 6; SkipFrames = 1; ScaleFactor = 100; CaptureSessionID = 0 }
-    foreach ($name in $parameters.Keys) {
-        New-ItemProperty -LiteralPath $captureKey -Name $name -PropertyType DWord -Value $parameters[$name] | Out-Null
-    }
-    New-ItemProperty -LiteralPath $captureKey -Name CaptureFolder -PropertyType String -Value $captureDirectory | Out-Null
-    # Use the documented IddCx frame-capture control mask.
-    New-ItemProperty -LiteralPath $graphicsKey -Name IddCxDebugCtrl -PropertyType DWord -Value 0x2200 | Out-Null
-    $debugCtrlOn = $true
-
     $window = [BackstageE0.PatternWindow]::new($target.Bounds)
     $window.Show()
     $firstFrame = Wait-Frame $window $target 0

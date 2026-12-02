@@ -28,10 +28,10 @@ The build checks the source hashes, preserves MSBuild binary logs, and puts driv
 
 ## Check frames
 
-Run from elevated, native Windows PowerShell in the signed-in VM console. The ARM64 run requires Secure Boot already off and TESTSIGN active in the current boot. Supply the computer name and MachineGuid recorded for the dedicated UTM guest. Obtain the latter from HKLM:\SOFTWARE\Microsoft\Cryptography while provisioning that guest.
+Run from elevated, native Windows PowerShell in the signed-in VM console. The ARM64 run requires Secure Boot already off and TESTSIGN active in the current boot. Supply the computer name and MachineGuid recorded for the dedicated guest and the MAC address assigned in its UTM configuration. The MAC address distinguishes an APFS clone from its original. Obtain MachineGuid from HKLM:\SOFTWARE\Microsoft\Cryptography while provisioning the guest.
 
 ~~~cmd
-powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File C:\BackstageE0\Invoke-IddSample.ps1 -PackageDirectory C:\BackstageE0\build\ARM64 -ExpectedComputerName GUEST-NAME -ExpectedMachineGuid GUEST-GUID
+powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File C:\BackstageE0\Invoke-IddSample.ps1 -PackageDirectory C:\BackstageE0\build\ARM64 -ExpectedComputerName GUEST-NAME -ExpectedMachineGuid GUEST-GUID -ExpectedMacAddress GUEST-MAC
 ~~~
 
 The script signs the package using a local test certificate, checks its catalog, stages it, and verifies which INF Windows selected for the new devnode. It matches an extended display path to that devnode. If Windows leaves all sample monitors disconnected or mirrored, extend one of the sample monitors in the guest's Display Settings while the script waits for a path. Use -DisplayWaitSeconds 120 for that run.
