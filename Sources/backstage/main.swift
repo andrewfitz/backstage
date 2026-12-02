@@ -657,6 +657,8 @@ func run() throws {
     }
 
     switch cmd {
+    case "__session":
+        emit(try Session.probe(FileHandle.standardInput.readDataToEndOfFile()))
     case "__menu-thumbnail":
         try runMenuThumbnail(args)
     case "__guard-selftest":

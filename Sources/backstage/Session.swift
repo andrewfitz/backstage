@@ -65,11 +65,30 @@ struct Session {
     }
 
     static func derive(_ env: [String: String]) throws -> Session {
+        try derive(env, daemonRelaunch: env["BACKSTAGE_USER_LAUNCH"] == "1"
+            && readJSON(Paths.daemon, DaemonInfo.self)?.pid == getppid(),
+            ancestors: ancestors,
+            inherited: { processEnvironmentValue($0, key: $1) },
+            terminal: {
+                let sid = getsid(0)
+                guard hasControllingTerminal(), sid > 1, sid != getpid(), let birth = processBirth(sid) else {
+                    return nil
+                }
+                return (sid, birth)
+            })
+    }
+
+    private static func derive(
+        _ env: [String: String],
+        daemonRelaunch: @autoclosure () -> Bool,
+        ancestors: () -> [Ancestor],
+        inherited: (pid_t, String) -> String?,
+        terminal: () -> (pid_t, UInt64)?
+    ) throws -> Session {
         if let name = env["BACKSTAGE_SESSION"], !name.isEmpty {
             guard name != legacy else { throw CLIError("BACKSTAGE_SESSION=legacy is reserved for apps launched before sessions existed") }
             // The daemon relaunching an app an auto-send rule covers launches it as the user's.
-            let daemonRelaunch = env["BACKSTAGE_USER_LAUNCH"] == "1" && readJSON(Paths.daemon, DaemonInfo.self)?.pid == getppid()
-            guard !isUser(name) || daemonRelaunch else { throw CLIError("BACKSTAGE_SESSION=user is reserved for apps the user sent backstage") }
+            guard !isUser(name) || daemonRelaunch() else { throw CLIError("BACKSTAGE_SESSION=user is reserved for apps the user sent backstage") }
             guard !name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
                 throw CLIError("BACKSTAGE_SESSION must not contain control characters")
             }
@@ -93,7 +112,7 @@ struct Session {
             // came from an outer agent. Unreadable environments (another user) are trusted.
             func own(_ key: String) -> String? {
                 guard let id = variable(key) else { return nil }
-                return processEnvironmentValue(agent.pid, key: key) == id ? nil : id
+                return inherited(agent.pid, key) == id ? nil : id
             }
             if let v = sessionVariables.first(where: { $0.kind == kind }), let id = own(v.key),
                v.key != "CLAUDE_CODE_SESSION_ID" || env["CLAUDE_PID"].map({ Int32($0) == agent.pid }) ?? true {
@@ -101,8 +120,7 @@ struct Session {
             }
             return Session(id: "\(kind):\(agent.pid)-\(agent.birth)", source: "agent process")
         }
-        let sid = getsid(0)
-        if hasControllingTerminal(), sid > 1, sid != getpid(), let birth = processBirth(sid) {
+        if let (sid, birth) = terminal() {
             return Session(id: "tty:\(sid)-\(birth)", source: "terminal session")
         }
         if let other = chain.first(where: { !$0.skipped }) {
@@ -135,10 +153,13 @@ struct Session {
         return knownAgents.first { n == $0 || n.hasPrefix($0 + "-") || n.hasPrefix($0 + ".") }
     }
 
+    static func isInterpreter(_ name: String) -> Bool {
+        interpreters.contains { name == $0 || name.hasPrefix($0 + "3") || name.hasPrefix($0 + "-") }
+    }
+
     /// The agent an interpreter runs: a path component of one of its first arguments
     /// (`node …/bin/gemini`, `node …/@anthropic-ai/claude-code/cli.js`, `python -m aider`).
-    static func interpretedAgent(_ pid: pid_t) -> String? {
-        guard let argv = processArguments(pid, includeEnvironment: false)?.argv else { return nil }
+    static func interpretedAgent(_ argv: [String]) -> String? {
         for arg in argv.dropFirst().prefix(4) where !arg.hasPrefix("-") {
             if let agent = arg.split(separator: "/").lazy.compactMap({ agentName(String($0)) }).first { return agent }
         }
@@ -161,8 +182,10 @@ struct Session {
             let comm = withUnsafeBytes(of: info.pbi_comm) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
             let n = (name.isEmpty ? comm : name).lowercased()
             var agent = agentName(n)
-            if agent == nil, interpreters.contains(where: { n == $0 || n.hasPrefix($0 + "3") || n.hasPrefix($0 + "-") }) {
-                agent = interpretedAgent(pid)
+            if agent == nil, isInterpreter(n) {
+                if let argv = processArguments(pid, includeEnvironment: false)?.argv {
+                    agent = interpretedAgent(argv)
+                }
             }
             chain.append(Ancestor(pid: pid, birth: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec, name: n, agent: agent))
             if agent != nil { break }
@@ -175,6 +198,40 @@ struct Session {
         var info = proc_bsdinfo()
         let size = Int32(MemoryLayout.size(ofValue: info))
         return proc_pidinfo(getpid(), PROC_PIDTBSDINFO, 0, &info, size) == size && info.pbi_flags & UInt32(PROC_FLAG_CONTROLT) != 0
+    }
+
+    /// Offline conformance feeds the same resolver a snapshot instead of reading live processes.
+    static func probe(_ data: Data) throws -> [String: String] {
+        struct Snapshot: Decodable {
+            struct Process: Decodable {
+                let pid: pid_t
+                let birth: UInt64
+                let name: String
+                let argv: [String]?
+                let env: [String: String]?
+            }
+            struct Console: Decodable {
+                let pid: pid_t
+                let birth: UInt64
+            }
+            let env: [String: String]
+            let ancestors: [Process]
+            let console: Console?
+        }
+
+        let snapshot = try JSONDecoder().decode(Snapshot.self, from: data)
+        let session = try derive(snapshot.env, daemonRelaunch: false, ancestors: {
+            snapshot.ancestors.map { process in
+                let name = process.name.lowercased()
+                let agent = agentName(name) ?? (isInterpreter(name) ? process.argv.flatMap(interpretedAgent) : nil)
+                return Ancestor(pid: process.pid, birth: process.birth, name: name, agent: agent)
+            }
+        }, inherited: { pid, key in
+            snapshot.ancestors.first { $0.pid == pid }?.env?[key]
+        }, terminal: {
+            snapshot.console.map { ($0.pid, $0.birth) }
+        })
+        return ["id": session.id, "from": session.source]
     }
 }
 
