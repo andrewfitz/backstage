@@ -41,6 +41,9 @@ internal static class ChildSessionProbe
 
         try
         {
+            if (args[0] == "--scheduled-medium-worker")
+                return LimitedNativeViewer.RunScheduledWorker(args);
+
             if (args[0] == "--viewer" || args[0] == "--viewer-diagnose")
             {
                 if (args.Length != 1)
@@ -84,11 +87,13 @@ internal static class ChildSessionProbe
             const string explicitSizeOption = "--desktop-1024x768";
             const string limitedOption = "--native-host-limited=";
             const string shellOption = "--native-host-shell=";
+            const string scheduledOption = "--native-host-scheduled=";
             bool explicitDesktopSize = args[args.Length - 1] == explicitSizeOption;
             int argumentCount = args.Length - (explicitDesktopSize ? 1 : 0);
             string hostOption = argumentCount > 0 ? args[argumentCount - 1] : "";
             bool useShellToken = hostOption.StartsWith(shellOption, StringComparison.Ordinal);
-            string protectedOption = useShellToken ? shellOption : limitedOption;
+            bool useScheduledWorker = hostOption.StartsWith(scheduledOption, StringComparison.Ordinal);
+            string protectedOption = useScheduledWorker ? scheduledOption : useShellToken ? shellOption : limitedOption;
             string[] limitedDigests = hostOption.StartsWith(protectedOption, StringComparison.Ordinal) ?
                 hostOption.Substring(protectedOption.Length).Split(',') : null;
             bool nativeHost = hostOption == "--native-host" || limitedDigests != null;
@@ -97,6 +102,8 @@ internal static class ChildSessionProbe
             if (nativeHost)
                 --argumentCount;
             bool mutating = args[0] == "Connect" || args[0] == "EnableTemporarily";
+            if (useScheduledWorker && (args[0] != "EnableTemporarily" || !explicitDesktopSize))
+                return Fail("invalid_scheduled_worker_mode", null);
             if (limitedDigests != null && (!mutating || limitedDigests.Length != 2 ||
                 !IsSha256Digest(limitedDigests[0]) || !IsSha256Digest(limitedDigests[1])))
                 return Fail("invalid_limited_kit_digests_or_mode", null);
@@ -129,7 +136,7 @@ internal static class ChildSessionProbe
                     return Fail("previous_probe_interrupted", null);
                 }
 
-                try { return RunProbe(args[0], expected, nativeHost, explicitDesktopSize ? explicitSizeOption : null, limitedDigests, useShellToken); }
+                try { return RunProbe(args[0], expected, nativeHost, explicitDesktopSize ? explicitSizeOption : null, limitedDigests, useShellToken, useScheduledWorker); }
                 finally { gate.ReleaseMutex(); }
             }
         }
@@ -139,7 +146,7 @@ internal static class ChildSessionProbe
         }
     }
 
-    private static bool IsSha256Digest(string value)
+    internal static bool IsSha256Digest(string value)
     {
         if (value.Length != 64) return false;
         foreach (char digit in value)
@@ -211,7 +218,8 @@ internal static class ChildSessionProbe
         return 0;
     }
 
-    private static int RunProbe(string mode, GuestPins pins, bool nativeHost, string desktopSizeOption, string[] limitedDigests, bool useShellToken)
+    private static int RunProbe(string mode, GuestPins pins, bool nativeHost, string desktopSizeOption, string[] limitedDigests,
+                                bool useShellToken, bool useScheduledWorker)
     {
         uint parent = ParentSession();
         bool wasEnabled = ChildSessionsEnabled();
@@ -235,6 +243,8 @@ internal static class ChildSessionProbe
         bool diagnose = mode == "Diagnose";
         if (previousChild != NoSession)
             return Fail("preexisting_child_session", null);
+        if (useScheduledWorker && wasEnabled)
+            return Fail("scheduled_worker_requires_disabled_wts_baseline", null);
         Dictionary<uint, int> baseline = RequireSingleConsole(parent);
         if (!wasEnabled && !diagnose && mode != "EnableTemporarily")
             return Fail("child_sessions_disabled", null);
@@ -265,7 +275,7 @@ internal static class ChildSessionProbe
                 string attemptPath = Path.Combine(recoveryRoot, runId);
                 if (useLimitedViewer)
                 {
-                    limited = new LimitedNativeViewer(runId, attemptPath, desktopSizeOption, limitedDigests, parent, useShellToken);
+                    limited = new LimitedNativeViewer(runId, attemptPath, desktopSizeOption, limitedDigests, parent, useShellToken, useScheduledWorker);
                     LimitedNativeViewer.CreateRecoveryDirectory(recoveryRoot);
                     LimitedNativeViewer.CreateRecoveryDirectory(attemptPath);
                 }
@@ -304,12 +314,15 @@ internal static class ChildSessionProbe
 
             if (limited != null)
             {
-                Trace("limited_viewer_token_source", "\"source\":\"" + (useShellToken ? "console_explorer" : "linked_token") + "\"");
+                string tokenSource = useScheduledWorker ? "interactive_limited_task" : useShellToken ? "console_explorer" : "linked_token";
+                Trace("limited_viewer_token_source", "\"source\":\"" + tokenSource + "\"");
                 limited.Launch();
                 Trace("limited_viewer_verified", "\"integrity\":\"medium\",\"elevated\":false");
+                if (useScheduledWorker)
+                    Trace("scheduled_worker_and_job_verified", "\"same_logon\":true,\"kill_on_close\":true,\"active_process_limit\":1");
                 Func<int> protectedPrepare = () =>
                 {
-                    limited.VerifyShellStillCurrent();
+                    limited.VerifyBeforeConnect();
                     return prepare();
                 };
                 result = ObserveNativeConnection(poll => WatchLimitedViewer(limited, poll), () => limited.HasExited,
@@ -329,9 +342,10 @@ internal static class ChildSessionProbe
             {
                 try
                 {
-                    viewerStarted = limited.ProcessCreated;
+                    viewerStarted = limited.ProcessCreated || limited.ScheduledTaskNeedsJoin;
                     viewerExited = limited.Stop();
-                    if (viewerExited && viewerStarted) Trace("limited_viewer_process_exited", null);
+                    if (viewerExited && limited.ProcessCreated) Trace("limited_viewer_process_exited", null);
+                    if (viewerExited && limited.ScheduledTaskNeedsJoin) Trace("scheduled_worker_task_joined_and_removed", null);
                 }
                 catch (Exception error) { result = Fail("limited_viewer_process_cleanup", error); }
                 finally
