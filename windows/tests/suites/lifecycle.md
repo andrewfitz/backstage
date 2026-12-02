@@ -3,8 +3,8 @@
 Run this Windows live suite with a dedicated Backstage state directory and a
 repeat-launchable fixture that accepts a normal close request. The native Win32
 fixture is suitable. Display mode needs the hidden-display backend and isolated
-mode needs a configured child desktop. The runner handles these prerequisites
-and creates both test sessions. After the runner admits a mode, command
+mode needs a configured child desktop. Prepare the selected backend in the
+disposable guest. The runner creates both test sessions. Unexpected command
 refusals, timeouts, and incorrect results fail the suite.
 
 | Source | Windows assertion |

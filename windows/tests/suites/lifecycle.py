@@ -1,41 +1,19 @@
 """Exercise Windows launch, ownership, and session cleanup through the CLI."""
 
 from contextlib import contextmanager
-import ctypes
-from ctypes import wintypes
 
-from support import Suite, require
+from support import ProcessWait, Suite, require
 
 
 @contextmanager
 def process_exit_probe(pid):
     """Hold a wait-only handle so the exit check survives PID reuse."""
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
-    kernel.OpenProcess.restype = wintypes.HANDLE
-    kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
-    kernel.WaitForSingleObject.restype = wintypes.DWORD
-    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
-    kernel.CloseHandle.restype = wintypes.BOOL
-
-    synchronize = 0x00100000
-    handle = kernel.OpenProcess(synchronize, False, pid)
-    if not handle:
-        raise OSError(f"cannot observe test PID {pid}: {ctypes.WinError(ctypes.get_last_error())}")
-
-    def exited():
-        result = kernel.WaitForSingleObject(handle, 0)
-        if result == 0:  # WAIT_OBJECT_0
-            return True
-        if result == 258:  # WAIT_TIMEOUT
-            return False
-        raise OSError(f"cannot wait on test PID {pid}: {ctypes.WinError(ctypes.get_last_error())}")
-
+    process = ProcessWait(pid)
     try:
-        require(not exited(), f"test PID {pid} already exited")
-        yield exited
+        require(not process.exited(), f"test PID {pid} already exited")
+        yield process.exited
     finally:
-        kernel.CloseHandle(handle)
+        process.close()
 
 
 def inventory(suite, session="a", *, all_sessions=False):
