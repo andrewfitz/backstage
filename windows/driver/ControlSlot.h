@@ -6,6 +6,49 @@ namespace backstage {
 
 enum class SlotPhase { Free, Arriving, Present, Departing };
 
+// Access under the control lock. A surprise-removed device cannot restart.
+struct ControlAdmission {
+    uint64_t generation;
+    std::size_t inlineCount;
+    bool running;
+    bool removed;
+
+    bool Open()
+    {
+        if (removed || inlineCount != 0) {
+            return false;
+        }
+        running = true;
+        return true;
+    }
+
+    void Close()
+    {
+        if (running) {
+            running = false;
+            ++generation;
+        }
+    }
+
+    void Remove()
+    {
+        removed = true;
+        Close();
+    }
+
+    uint64_t BeginInline()
+    {
+        ++inlineCount;
+        return generation;
+    }
+
+    bool FinishInline(uint64_t entered)
+    {
+        --inlineCount;
+        return running && entered == generation;
+    }
+};
+
 // The caller serializes these transitions. Only the operation that reserves
 // Arriving or Departing can finish it.
 struct ControlSlot {
@@ -23,13 +66,17 @@ struct ControlSlot {
         *this = {newMode, newLease, file, ownerIdentity, 0, 0, SlotPhase::Arriving};
     }
 
-    bool FinishArrival(bool arrived)
+    bool FinishArrival(bool arrived, bool admitted, uint64_t now)
     {
         if (!arrived) {
             *this = {};
             return false;
         }
         phase = SlotPhase::Present;
+        if (!admitted) {
+            owner = nullptr;
+            deadline = now;
+        }
         return owner != nullptr;
     }
 
