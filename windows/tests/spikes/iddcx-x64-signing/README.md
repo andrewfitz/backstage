@@ -20,7 +20,7 @@ Use a fresh trial directory for each signer. Prepare signs the DLL, regenerates 
 
 ## Valid certificate trials
 
-Run the probe from the unlocked console or from an elevated interactive scheduled task. If the sample's displays come up mirrored or disconnected, extend one of the sample displays in the guest's Display Settings while the probe is waiting.
+Run the probe from the unlocked console or from an elevated interactive scheduled task. Extend exactly one sample monitor in the guest's Display Settings while the probe waits if needed. Keep the original console display active and disconnect the remaining sample monitors. The frame probe requires one active target on the sample adapter because the IddCx dump target index has no documented mapping to the display configuration target ID.
 
 1. Boot the disposable x64 VM with Secure Boot off and TESTSIGN active. Run the signing control.
 
@@ -55,10 +55,14 @@ Collect each mode's result.json and matched PNGs from its subdirectory. Compare 
 
 ## Cleanup
 
-Each trial closes its own software-device handle and checks that its instance disappeared. It removes its exact OEM package only if the INF and stored catalog match the trial, with no forced device uninstall. A successful Secure Boot trial explicitly retained for expiry leaves only the staged package and public trust for the next boot. For interrupted trials or to discard retained state, run this on the same disposable guest.
+Each trial records its new device instance, closes the handle, and removes the exact disconnected instance before checking its absence. It verifies the original console paths, modes and placement and removes the OEM package only when its INF and stored catalog match. Signer preflight checks both certificate stores before importing anything. The trial records each import in trial.json and rolls back only those entries. Device, package and certificate cleanup are attempted independently.
+
+A successful Secure Boot trial explicitly retained for expiry keeps the staged package and public trust for the next boot. For interrupted trials or to discard retained state, run this on the same disposable guest.
 
 ~~~powershell
 & $probe @identity -Mode Cleanup
 ~~~
 
-Recover an interrupted Prepare from the guest checkpoint if it ended before writing trial.json. Keep the trial evidence directory for the E1 write-up.
+Recover an interrupted Prepare from the guest checkpoint if it ended before writing trial.json. Use the checkpoint for older trial residue without recorded device or certificate ownership. Keep the trial evidence directory for the E1 write-up.
+
+Run Test-IddSampleTrust.ps1 to verify signer and rollback behavior with mocked certificate stores. It runs independently of the VM.
