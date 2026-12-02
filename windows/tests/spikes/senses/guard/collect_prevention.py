@@ -5,8 +5,10 @@ import ctypes
 from pathlib import Path
 import json
 import os
+from queue import SimpleQueue
 import subprocess
 import sys
+from threading import Thread
 from time import monotonic, sleep
 from uuid import uuid4
 
@@ -62,20 +64,74 @@ def signal(control, name):
     print(marker, flush=True)
 
 
-def start(path, command, processes, *, commands=False):
+NO_CONSOLE = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def start(path, command, processes):
     with path.open("xb") as output:
         process = subprocess.Popen(
             [str(part) for part in command],
-            stdin=subprocess.PIPE if commands else subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
             stdout=output,
-            text=True,
+            creationflags=NO_CONSOLE,
         )
     processes.append(process)
     return process
 
 
+def pump(stream, destination, errors):
+    try:
+        with stream, destination:
+            while data := stream.read1(4096):
+                destination.write(data)
+                destination.flush()
+    except OSError as error:
+        errors.put(error)
+
+
+def start_launcher(path, command, processes):
+    # The launcher duplicates and explicitly inherits three pipe handles.
+    # Regular file handles and a console handle are rejected by the launcher.
+    output = path.open("xb")
+    try:
+        diagnostic = path.with_suffix(".stderr.log").open("xb")
+        try:
+            process = subprocess.Popen(
+                [str(part) for part in command],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                creationflags=NO_CONSOLE,
+            )
+        except OSError:
+            diagnostic.close()
+            raise
+    except OSError:
+        output.close()
+        raise
+
+    processes.append(process)
+    errors = SimpleQueue()
+    workers = tuple(
+        Thread(target=pump, args=(stream, destination, errors), daemon=True)
+        for stream, destination in ((process.stdout, output), (process.stderr, diagnostic))
+    )
+    for worker in workers:
+        worker.start()
+    return process, workers, errors
+
+
+def finish_launcher_streams(workers, errors):
+    for worker in workers:
+        worker.join(timeout=5)
+        if worker.is_alive():
+            raise OSError("fixture launcher stream did not reach EOF")
+    if not errors.empty():
+        raise OSError("could not save the fixture launcher stream") from errors.get()
+
+
 def send(process, command):
-    process.stdin.write(command + "\n")
+    process.stdin.write((command + "\n").encode("ascii"))
     process.stdin.flush()
 
 
@@ -96,16 +152,18 @@ def collect(args):
     keys_path = directory / "keys.jsonl"
     events_path = directory / "events.jsonl"
     processes = []
+    launcher_streams = None
 
     def await_marker(name, running, deadline):
         wait_for(name, deadline, (control / name).is_file, running)
 
     try:
-        fixture = start(
+        fixture, workers, errors = start_launcher(
             fixture_path,
             (args.launcher, "--run-nonce", nonce, "--mode", mode, "--x", args.x, "--y", args.y),
-            processes, commands=True,
+            processes,
         )
+        launcher_streams = workers, errors
         fixture_ready = wait_for("fixture ready", monotonic() + 15, lambda:
                                  lookup(fixture_path, lambda row: row["event"] == "ready"),
                                  (fixture,))
@@ -162,8 +220,11 @@ def collect(args):
         if events.wait(timeout=duration + 3) != 0:
             raise OSError("event recorder exited unsuccessfully")
         send(fixture, "done")
-        if fixture.wait(timeout=10) != 0:
-            raise OSError("fixture launcher exited unsuccessfully")
+        fixture_exit = fixture.wait(timeout=10)
+        finish_launcher_streams(*launcher_streams)
+        launcher_streams = None
+        if fixture_exit != 0:
+            raise OSError(f"fixture launcher exited with code {fixture_exit}; see fixture.stderr.log")
         if keys.wait(timeout=80) != 0:
             raise OSError("key recorder exited unsuccessfully")
         for path in (keys_path, fixture_path, events_path):
@@ -181,6 +242,8 @@ def collect(args):
             if process.poll() is None:
                 process.terminate()
                 process.wait(timeout=10)
+        if launcher_streams:
+            finish_launcher_streams(*launcher_streams)
 
 
 def main():
