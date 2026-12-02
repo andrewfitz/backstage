@@ -1,0 +1,62 @@
+# Native startup verification for Phase 2b
+
+Use the same signed-in Windows account for both commands in a pinned,
+disposable Windows 11 guest. Start from its unlocked console with the display
+on. Use the trusted test distribution, including `backstage.exe` and
+`backstage-tray.exe` side by side in a directory writable only by its trusted
+maintainer. Run from the checkout root with a native Python that already has
+the dependencies from `conformance/requirements.txt`.
+
+In the account's ordinary medium-integrity console, run:
+
+```powershell
+$probeArgs = @(
+  '--binary', 'C:\BackstageTests\startup-bin\backstage.exe',
+  '--expected-computer-name', '<provisioned guest name>',
+  '--expected-machine-guid', '<provisioned MachineGuid>',
+  '--expected-mac-address', '<assigned NIC MAC>'
+)
+python .\windows\tests\spikes\startup\run.py prepare @probeArgs
+```
+
+Keep the printed trial directory. Prepare generates a private
+`BACKSTAGE_HOME`, starts the daemon once to let it register its normal
+interactive task, stops it through the exact home, and checks that the
+inactive task definition matches the test executable, current SID and home.
+
+In an **existing elevated console for the same signed-in account**, set the
+same `$probeArgs` and run:
+
+```powershell
+$trial = '<printed trial directory>'
+python .\windows\tests\spikes\startup\run.py verify --trial $trial @probeArgs
+```
+
+The high-token trial checks that the daemon is initially absent, launches two
+concurrent `backstage start` commands, and requires both JSON replies to name
+the single live tray process for that exact home. Native token queries confirm
+that the daemon has the console user's SID and an unelevated medium-integrity
+token. A Windows input desktop query observes `Default` independently of
+Backstage. The probe saves schema-validated `status` and `doctor` output and
+checks the console power and guard fields when present. Missing fields yield
+exit 3 and are listed in `verify.json`. An explicit `qualified: false` is
+recorded as reported and requires a reason. The probe does not exercise
+cursor or focus containment.
+
+The two elevated starts receive a synthetic caller-environment sentinel.
+The probe checks returned bytes and files in the trial directory for that
+value, including UTF-16 encodings. This covers the startup portion of the
+environment-isolation check. Propagation into a launched app requires a
+separate fixture.
+
+Verification uses the exact-home daemon stop, waits for its processes to
+exit, deletes the verified per-home task with `SuiteTask.ps1`, and checks
+that the task is absent. Evidence and the temporary directory are retained.
+If the trial was prepared but verification was cancelled before it started,
+run the same command with `cleanup` in place of `verify`.
+
+Portable assertions:
+
+```powershell
+python -m unittest discover -s windows/tests/spikes/startup -v
+```

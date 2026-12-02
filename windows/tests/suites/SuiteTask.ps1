@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('Preflight', 'Cleanup')][string]$Operation,
+    [ValidateSet('Preflight', 'Inspect', 'Cleanup')][string]$Operation,
     [ValidatePattern('^[0-9a-f]{1,16}$')][string]$HomeSuffix,
     [string]$SuiteHome,
     [string]$Executable
@@ -58,6 +58,8 @@ function Invoke-SuiteTask($Folder, [string]$UserSid, [string]$Operation,
         throw "The scheduled task action does not match the fixture's Backstage home and daemon: \$name"
     }
     if ($task.State -in 2, 4) { throw "The disposable Backstage task is active: \$name" }
+
+    if ($Operation -eq 'Inspect') { return 'verified' }
 
     $Folder.DeleteTask($name, 0)
     if ($null -ne (Get-ExactTask $Folder $name)) { throw "The disposable Backstage task still exists: \$name" }
