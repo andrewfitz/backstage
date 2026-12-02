@@ -26,7 +26,7 @@ backstage show                        # you asked to see it: handed over, state 
 ```
 
 It ships with an [agent skill](dist/skills/backstage/SKILL.md) and an optional hook for
-**Claude Code, Codex, Grok, Cursor and OpenCode**, which teach agents to keep their own testing
+**Claude Code, Codex, Grok Build and OpenCode**, which teach agents to keep their own testing
 hidden and to put things on your screen only when you ask.
 
 <p align="center">
@@ -78,7 +78,7 @@ Then:
    without an administrator password. Otherwise choose **Install Command-Line Tool…** in the menu.
    The link leads into the app, so updates keep it current.
 4. **Your coding agents:** `backstage install --hooks` adds the skill and hook for Claude Code,
-   Codex, Grok, Cursor and OpenCode.
+   Codex, Grok Build and OpenCode.
 
 Everything agents run goes through the app, so the permissions belong to Backstage alone, never to
 each terminal or agent host.
@@ -230,21 +230,23 @@ apply from the moment you log in.
 ### Installing the skill and hook
 
 ```bash
-backstage install --hooks     # every agent found (or pick: --claude --codex --grok --cursor --opencode)
+backstage install --hooks     # every agent found (or pick: --claude --codex --grok --opencode)
 backstage uninstall
 ```
 
 - **Skill:** written to `skills/backstage/SKILL.md` in `~/.claude`, `~/.codex`, `~/.grok`,
-  `~/.cursor` and `~/.config/opencode`. Cursor and OpenCode also read `~/.claude/skills`, so
-  with Claude installed they see the skill twice (the copies are identical). After upgrading
+  `~/.cursor` (the Grok Build app) and `~/.config/opencode`. Grok Build and OpenCode also read
+  `~/.claude/skills`, so with Claude installed they see the skill more than once (the copies are
+  identical). After upgrading
   backstage, run `backstage install` again to refresh it.
-- **Hook (`--hooks`):** a shell hook, merged into Claude Code's `settings.json`, Codex's
-  `hooks.json` and Grok's `config.toml` (`PreToolUse`) and Cursor's `hooks.json`
-  (`beforeShellExecution`). For OpenCode it's a plugin, `~/.config/opencode/plugins/backstage.js`,
+- **Hook (`--hooks`):** a shell hook, merged into Claude Code's `settings.json` and Codex's
+  `hooks.json` (`PreToolUse`) and the Grok Build app's `~/.cursor/hooks.json`
+  (`beforeShellExecution`). For Grok Build's `grok` it's a file of its own,
+  `~/.grok/hooks/backstage.json`. For OpenCode it's a plugin, `~/.config/opencode/plugins/backstage.js`,
   that runs the same check. Your existing entries are kept, a `.backstage-bak` backup is made,
   and running install again is safe. Restart agent sessions afterwards. Codex asks you to review
   a new or changed hook when the next session starts, and runs it only once you trust it; Grok
-  only runs hooks for folders you've trusted.
+  Build runs your hooks only in folders you've trusted (`/hooks-trust`).
 
 ### Your work or mine?
 
@@ -260,9 +262,9 @@ The agent decides, because it knows what you asked for. The hook makes sure it d
 
 The hook blocks the raw ways of popping things onto your screen and points the agent to `launch`
 or `show`: `open …`, running `Foo.app/Contents/MacOS/Foo`, and `osascript` that activates or
-opens an app, also inside `bash -c` and past `sudo`/`env`. Claude Code, Codex and Grok get exit
-code 2 with the reason ("deny and tell the model"); Cursor gets `{"permission": "deny"}` with the
-reason; OpenCode's plugin denies the permission with it.
+opens an app, also inside `bash -c` and past `sudo`/`env`. Claude Code, Codex and Grok Build's `grok` get
+exit code 2 with the reason ("deny and tell the model"); the Grok Build app gets
+`{"permission": "deny"}` with the reason; OpenCode's plugin denies the permission with it.
 
 - To get past the hook for something you asked for: `BACKSTAGE_SHOW=1 <command>`.
 - To turn it off: `BACKSTAGE_HOOK=off`.

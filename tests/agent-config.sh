@@ -74,25 +74,26 @@ with tempfile.TemporaryDirectory(prefix="backstage agent's home ") as temp:
         run("install", "--" + agent, "--hooks", success=False)
         assert config.is_symlink() and not target.exists()
 
-    grok = home / ".grok/config.toml"
-    grok.parent.mkdir()
-    for original in [b'', b'name = "local"\n', b'name = "local"',
-                     b'name = "local"\r\n', b'name = "local"\r\nother = true']:
-        grok.write_bytes(original)
-        run("install", "--grok", "--hooks")
-        installed = grok.read_bytes()
-        run("install", "--grok", "--hooks")
-        assert grok.read_bytes() == installed
-        assert grok.read_text().count("[[hooks.PreToolUse]]") == 1
-        command = next(line.split(" = ", 1)[1] for line in grok.read_text().splitlines()
-                       if line.lstrip().startswith("command = "))
-        assert shlex.split(json.loads(command), comments=True) == [str(cli), "hook", "pre-tool-use"]
-        run("uninstall", "--grok")
-        assert grok.read_bytes() == original
-    incomplete = b'# >>> backstage hook (managed by `backstage install`) >>>\nowner = "me"\n'
-    grok.write_bytes(incomplete)
-    run("uninstall", "--grok", success=False)
-    assert grok.read_bytes() == incomplete
+    # Grok Build's terminal agent: the hook is a file of our own in ~/.grok/hooks.
+    hook_file = home / ".grok/hooks/backstage.json"
+    run("install", "--grok", "--hooks")
+    installed = hook_file.read_bytes()
+    run("install", "--grok", "--hooks")
+    assert hook_file.read_bytes() == installed
+    pre = json.loads(installed)["hooks"]["PreToolUse"]
+    assert len(pre) == 1 and pre[0]["matcher"] == "Bash|run_terminal_command|run_terminal_cmd"
+    assert shlex.split(pre[0]["hooks"][0]["command"], comments=True) == [str(cli), "hook", "pre-tool-use"]
+    assert not (home / ".grok/config.toml").exists()
+    # A hook of the user's own added to that file survives uninstall; ours goes.
+    data = json.loads(hook_file.read_text())
+    data["hooks"]["PreToolUse"].append({"matcher": "Bash", "hooks": [{"type": "command", "command": "mine"}]})
+    hook_file.write_text(json.dumps(data))
+    run("uninstall", "--grok")
+    assert [h["command"] for g in json.loads(hook_file.read_text())["hooks"]["PreToolUse"] for h in g["hooks"]] == ["mine"]
+    hook_file.unlink()
+    run("install", "--grok", "--hooks")
+    run("uninstall", "--grok")
+    assert not hook_file.exists()
 
     settings = state / "settings.json"
     settings.write_text("{this is malformed")

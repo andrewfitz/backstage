@@ -65,6 +65,12 @@ check 0 'ls build/MyApp.app/Contents/MacOS/'
 check 0 'swift build -c release'
 check 0 'xcodebuild -scheme MyApp build'
 check 0 'python3 -c "import os; print(os.open)"'
+# A command-line tool inside an app's bundle (UTM's utmctl) is not the app.
+fake="$scratch/Fake Tool.app"
+mkdir -p "$fake/Contents/MacOS"
+printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleExecutable</key><string>Fake</string></dict></plist>\n' > "$fake/Contents/Info.plist"
+check 0 "\"$fake/Contents/MacOS/faketool\" list"
+check 2 "\"$fake/Contents/MacOS/Fake\" --flag"
 # A here-document's body is text: only an unquoted one's substitutions run.
 check 0 $'cat >> notes.md <<\'EOF\'\nRun /Applications/Foo.app/Contents/MacOS/Foo, or:\nopen -a Safari\nEOF'
 check 0 $'cat > notes.md <<EOF\nopen -a Safari ($HOME)\nEOF'
@@ -147,19 +153,19 @@ jq -e '.model == "opus" and (.hooks.Stop|length)==1 and ([.hooks.PreToolUse[].ho
 n=$(jq '[.hooks.PreToolUse[] | select(.matcher|test("exec_command")) | .hooks[] | select(.command|test("backstage-managed-hook"))] | length' "$H/.codex/hooks.json")
 [ "$n" = 1 ] && ok "codex hook present once" || bad "codex hook count $n"
 jq -e '.hooks.PostToolUse[0].hooks[0].command == "keep-me"' "$H/.codex/hooks.json" >/dev/null && ok "codex hooks preserved" || bad "codex hooks damaged"
-n=$(grep -c 'backstage-managed-hook' "$H/.grok/config.toml")
-[ "$n" = 1 ] && ok "grok hook present once" || bad "grok hook count $n"
-grep -q 'theme = "dark"' "$H/.grok/config.toml" && ok "grok config preserved" || bad "grok config damaged"
+n=$(jq '[.hooks.PreToolUse[] | select(.matcher|test("run_terminal_cmd")) | .hooks[] | select(.command|test("backstage-managed-hook"))] | length' "$H/.grok/hooks/backstage.json")
+[ "$n" = 1 ] && ok "grok build hook present once, in its own file" || bad "grok hook count $n"
+[ "$(cat "$H/.grok/config.toml")" = "$(printf 'model = "grok-4"\n\n[ui]\ntheme = "dark"')" ] && ok "grok config untouched" || bad "grok config changed"
 [ -f "$H/.claude/settings.json.backstage-bak" ] && ok "backup written" || bad "no backup"
 n=$(jq '[.hooks.beforeShellExecution[] | select(.command|test(" hook pre-tool-use"))] | length' "$H/.cursor/hooks.json")
-[ "$n" = 1 ] && ok "cursor hook present once" || bad "cursor hook count $n"
-jq -e '.version == 1 and .hooks.afterFileEdit[0].command == "./hooks/format.sh"' "$H/.cursor/hooks.json" >/dev/null && ok "cursor hooks preserved" || bad "cursor hooks damaged"
-# The installed Cursor command must work when run as Cursor would: through a shell, from ~/.cursor.
+[ "$n" = 1 ] && ok "grok build app hook present once" || bad "grok build app hook count $n"
+jq -e '.version == 1 and .hooks.afterFileEdit[0].command == "./hooks/format.sh"' "$H/.cursor/hooks.json" >/dev/null && ok "grok build app hooks preserved" || bad "grok build app hooks damaged"
+# The installed Grok Build app command must work when run as the app would: through a shell, from ~/.cursor.
 cursor_cmd=$(jq -r '.hooks.beforeShellExecution[0].command' "$H/.cursor/hooks.json")
 printf '%s' "$cursor_cmd" > "$scratch/cursor-hook.sh"
 printf '%s' '{"hook_event_name":"beforeShellExecution","command":"open -a Safari"}' > "$scratch/cursor-in.json"
 (cd "$H/.cursor" && /bin/sh "$scratch/cursor-hook.sh" < "$scratch/cursor-in.json") | jq -e '.permission == "deny"' > /dev/null \
-    && ok "the installed Cursor command denies open" || bad "installed Cursor command: $cursor_cmd"
+    && ok "the installed Grok Build app command denies open" || bad "installed Grok Build app command: $cursor_cmd"
 plugin="$H/.config/opencode/plugins/backstage.js"
 head -1 "$plugin" | grep -q '^// backstage-managed-plugin' && ok "opencode plugin installed" || bad "opencode plugin missing"
 if command -v node > /dev/null; then
@@ -176,13 +182,14 @@ HOME=$H "$bin" uninstall > "$H/out3.json" || bad "uninstall failed"
 for d in .claude .codex .grok .cursor .config/opencode; do [ ! -e "$H/$d/skills/backstage" ] || bad "$d skill not removed"; done
 [ ! -e "$plugin" ] && ok "opencode plugin removed" || bad "opencode plugin left behind"
 jq -e '(.hooks.beforeShellExecution == null) and .hooks.afterFileEdit[0].command == "./hooks/format.sh"' "$H/.cursor/hooks.json" >/dev/null \
-    && ok "cursor hook removed, the rest kept" || bad "cursor hooks after uninstall: $(cat "$H/.cursor/hooks.json")"
+    && ok "grok build app hook removed, the rest kept" || bad "grok build app hooks after uninstall: $(cat "$H/.cursor/hooks.json")"
 # A plugin of the user's own at that path is never overwritten or removed.
 echo '// my own plugin' > "$plugin"
 HOME=$H "$bin" install --opencode --hooks > /dev/null 2>&1 && bad "install overwrote a different plugin" || ok "install refuses a different plugin"
 HOME=$H "$bin" uninstall --opencode > /dev/null
 grep -q 'my own plugin' "$plugin" && ok "uninstall keeps a different plugin" || bad "uninstall removed a different plugin"
-grep -rq 'backstage-managed-hook' "$H/.claude/settings.json" "$H/.codex/hooks.json" "$H/.grok/config.toml" && bad "hook left behind" || ok "uninstall removed skills + hooks"
+grep -rq 'backstage-managed-hook' "$H/.claude/settings.json" "$H/.codex/hooks.json" "$H/.grok" && bad "hook left behind" || ok "uninstall removed skills + hooks"
+[ ! -e "$H/.grok/hooks/backstage.json" ] && ok "grok build hook file removed" || bad "grok build hook file left behind"
 jq -e '([.hooks.PreToolUse[].hooks[].command] == ["/usr/local/bin/other-guard"]) and .model == "opus"' "$H/.claude/settings.json" >/dev/null \
     && ok "claude settings intact after uninstall" || bad "claude settings after uninstall"
 grep -q 'theme = "dark"' "$H/.grok/config.toml" && ok "grok config intact after uninstall" || bad "grok after uninstall"

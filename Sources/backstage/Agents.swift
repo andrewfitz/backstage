@@ -5,13 +5,13 @@ import ApplicationServices
 // MARK: - PreToolUse hook
 
 /// Shell tools across agents: Claude `Bash`, Codex `exec_command`/`shell`/`local_shell`,
-/// Grok `Bash`/`run_terminal_command`, Cursor `Shell`.
+/// Grok Build `Bash`/`run_terminal_command` (terminal) and `Shell` (app).
 let shellToolNames: Set<String> = ["Bash", "exec_command", "shell", "local_shell", "run_terminal_command", "run_terminal_cmd", "Shell"]
 
 /// Pull the shell command out of a hook payload (snake_case or camelCase; string or argv array).
 func hookCommand(_ payload: [String: Any]) -> String? {
-    // Cursor's beforeShellExecution: `{"hook_event_name": "beforeShellExecution", "command": …}`.
-    if isCursorShellHook(payload) { return payload["command"] as? String }
+    // The Grok Build app's beforeShellExecution: `{"hook_event_name": "beforeShellExecution", "command": …}`.
+    if isGrokAppShellHook(payload) { return payload["command"] as? String }
     let tool = (payload["tool_name"] ?? payload["toolName"]) as? String ?? ""
     guard shellToolNames.contains(tool), let input = (payload["tool_input"] ?? payload["toolInput"]) as? [String: Any] else { return nil }
     for key in ["command", "cmd"] {
@@ -25,7 +25,7 @@ func hookCommand(_ payload: [String: Any]) -> String? {
     return nil
 }
 
-func isCursorShellHook(_ payload: [String: Any]) -> Bool {
+func isGrokAppShellHook(_ payload: [String: Any]) -> Bool {
     payload["hook_event_name"] as? String == "beforeShellExecution"
 }
 
@@ -199,7 +199,8 @@ func screenIntrusion(_ command: String, depth: Int = 0) -> String? {
             return "`open` brings an app, file or URL to the front of the user's screen"
         }
         // Backstage.app's own CLI lives in its bundle: running it is backstage, not an app's window.
-        if exe.contains(".app/Contents/MacOS/"), name != "backstage" {
+        // So do other apps' command-line tools (UTM's utmctl): only the app's main executable opens it.
+        if exe.contains(".app/Contents/MacOS/"), name != "backstage", !isBundledTool(exe) {
             return "running an app bundle's executable directly opens its windows on the user's screen"
         }
         if name == "osascript" {
@@ -210,6 +211,18 @@ func screenIntrusion(_ command: String, depth: Int = 0) -> String? {
         }
     }
     return nil
+}
+
+/// An executable in an app's `Contents/MacOS` that isn't the app itself (its `CFBundleExecutable`),
+/// such as a command-line tool shipped in the bundle. False when the bundle can't be read.
+func isBundledTool(_ path: String) -> Bool {
+    guard let r = path.range(of: ".app/Contents/MacOS/") else { return false }
+    let bundle = String(path[..<r.lowerBound]) + ".app"
+    let rest = path[r.upperBound...]
+    guard !rest.contains("/"),
+          let info = NSDictionary(contentsOfFile: bundle + "/Contents/Info.plist"),
+          let main = info["CFBundleExecutable"] as? String else { return false }
+    return String(rest) != main
 }
 
 /// The agent runs inside a desktop app that offers computer-use tools: the Claude desktop app
@@ -235,20 +248,20 @@ func hookDenyMessage(_ why: String, _ command: String, env: [String: String] = P
 /// `backstage hook pre-tool-use`: read the agent's hook payload on stdin, and exit 2 with a
 /// reason on stderr to deny. Exit 2 + stderr means "deny" in Claude Code, Codex and Grok alike.
 /// Fails open: unparseable input or other tools are allowed.
-/// Cursor's beforeShellExecution instead reads a JSON decision from stdout, for allow as well as
+/// The Grok Build app's beforeShellExecution instead reads a JSON decision from stdout, for allow as well as
 /// deny (it treats output that isn't valid JSON as a block).
 func runPreToolUseHook() -> Never {
     let data = FileHandle.standardInput.readDataToEndOfFile()
     let payload = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-    let cursor = payload.map(isCursorShellHook) ?? false
+    let grokApp = payload.map(isGrokAppShellHook) ?? false
     func allow() -> Never {
-        if cursor { emitCompact(["permission": "allow"]) }
+        if grokApp { emitCompact(["permission": "allow"]) }
         exit(0)
     }
     if ProcessInfo.processInfo.environment["BACKSTAGE_HOOK"] == "off" { allow() }
     guard let payload, let command = hookCommand(payload), let why = screenIntrusion(command) else { allow() }
     let message = hookDenyMessage(why, command)
-    if cursor {
+    if grokApp {
         emitCompact(["permission": "deny", "user_message": "backstage blocked this: \(why)", "agent_message": message])
         exit(0)
     }
@@ -405,27 +418,36 @@ func homeDir() -> URL {
 }
 
 enum Agent: String, CaseIterable {
-    case claude, codex, grok, cursor, opencode
+    /// Grok Build is two agents: its terminal agent (`grok`, ~/.grok) and its desktop app, which
+    /// keeps its hooks and skills in ~/.cursor. `--grok` installs for both.
+    case claude, codex, grok, grokApp = "grok-app", opencode
     var root: URL {
-        self == .opencode ? homeDir().appendingPathComponent(".config/opencode") : homeDir().appendingPathComponent("." + rawValue)
+        switch self {
+        case .opencode: return homeDir().appendingPathComponent(".config/opencode")
+        case .grokApp: return homeDir().appendingPathComponent(".cursor")
+        default: return homeDir().appendingPathComponent("." + rawValue)
+        }
     }
-    /// Every agent reads skills from `<root>/skills/<name>/SKILL.md` (Cursor: ~/.cursor/skills;
-    /// OpenCode: ~/.config/opencode/skills).
+    /// The install/uninstall flag that selects it.
+    var flag: String { self == .grokApp ? "grok" : rawValue }
+    /// Every agent reads skills from `<root>/skills/<name>/SKILL.md` (the Grok Build app:
+    /// ~/.cursor/skills; OpenCode: ~/.config/opencode/skills).
     var skillDir: URL { root.appendingPathComponent("skills/backstage") }
     var hookMatcher: String {
         switch self {
         case .claude: return "Bash"
         case .codex: return "Bash|exec_command|shell|local_shell"
         case .grok: return "Bash|run_terminal_command|run_terminal_cmd"
-        case .cursor, .opencode: return ""   // a shell-only event (Cursor) or a plugin (OpenCode)
+        case .grokApp, .opencode: return ""   // a shell-only event (the Grok Build app) or a plugin (OpenCode)
         }
     }
     var hookFile: URL {
         switch self {
         case .claude: return root.appendingPathComponent("settings.json")
         case .codex: return root.appendingPathComponent("hooks.json")
-        case .grok: return root.appendingPathComponent("config.toml")
-        case .cursor: return root.appendingPathComponent("hooks.json")
+        // Grok Build's personal hooks folder: a file of our own.
+        case .grok: return root.appendingPathComponent("hooks/backstage.json")
+        case .grokApp: return root.appendingPathComponent("hooks.json")
         case .opencode: return root.appendingPathComponent("plugins/backstage.js")
         }
     }
@@ -449,16 +471,13 @@ private let ownershipComment = " # backstage-managed-hook"
 private func ownedHook(_ hook: [String: Any]) -> Bool {
     guard hook["type"] as? String == "command", let cmd = hook["command"] as? String else { return false }
     if cmd.hasSuffix(hookSuffix + ownershipComment) { return true }
-    // The original installer emitted an absolute, unquoted path with this exact suffix.
+    // The Grok Build app's command: a plain absolute path with no comment (see grokAppHookCommand).
     guard cmd.hasSuffix(hookSuffix) else { return false }
     let path = String(cmd.dropLast(hookSuffix.count))
     return path.hasPrefix("/") && path.hasSuffix("/backstage") &&
         path.rangeOfCharacter(from: .whitespacesAndNewlines) == nil &&
         path.rangeOfCharacter(from: CharacterSet(charactersIn: ";&|<>`$()#\n\r")) == nil
 }
-let tomlBegin = "# >>> backstage hook (managed by `backstage install`) >>>"
-let tomlEnd = "# <<< backstage hook <<<"
-private let tomlBeginAfterMissingNewline = tomlBegin + " (added separator)"
 
 /// Atomic replacement must target the file behind a user-managed symlink.
 func configurationTarget(_ url: URL) throws -> URL {
@@ -501,7 +520,9 @@ private func withAgentLock<T>(_ agent: Agent, create: Bool, _ body: () throws ->
 }
 
 /// Add/remove our PreToolUse entry in a Claude-style JSON hooks file, leaving everything else intact.
-private func editJSONHooks(_ url: URL, matcher: String, command: String?) throws -> String {
+/// `ownFile`: a file of backstage's own (Grok Build's `hooks/backstage.json`): no backup, created
+/// with its folder, and deleted when nothing else is left in it.
+private func editJSONHooks(_ url: URL, matcher: String, command: String?, ownFile: Bool = false) throws -> String {
     let target = try configurationTarget(url)
     var root: [String: Any] = [:]
     let source = try configurationData(target)
@@ -535,14 +556,23 @@ private func editJSONHooks(_ url: URL, matcher: String, command: String?) throws
     }
     hooks["PreToolUse"] = pre.isEmpty ? nil : pre
     root["hooks"] = hooks.isEmpty ? nil : hooks
-    if source != nil { try backup(target) }
+    if ownFile {
+        if command == nil, root.keys.allSatisfy({ $0 == "description" }) {
+            try FileManager.default.removeItem(at: target)
+            return "removed hook"
+        }
+        if command != nil, root["description"] == nil { root["description"] = grokHookDescription }
+        try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+    } else if source != nil {
+        try backup(target)
+    }
     let out = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .withoutEscapingSlashes])
     try out.write(to: target, options: .atomic)
     return command == nil ? "removed hook" : (removed ? "updated hook" : "added hook")
 }
 
-/// Cursor's hooks.json: `{"version": 1, "hooks": {"beforeShellExecution": [{"command": …}]}}`.
-private func editCursorHooks(_ url: URL, command: String?) throws -> String {
+/// The Grok Build app's ~/.cursor/hooks.json: `{"version": 1, "hooks": {"beforeShellExecution": [{"command": …}]}}`.
+private func editGrokAppHooks(_ url: URL, command: String?) throws -> String {
     let target = try configurationTarget(url)
     var root: [String: Any] = [:]
     let source = try configurationData(target)
@@ -574,9 +604,9 @@ private func editCursorHooks(_ url: URL, command: String?) throws -> String {
     return command == nil ? "removed hook" : (removed ? "updated hook" : "added hook")
 }
 
-/// Cursor's command, without the trailing shell comment the others carry, in case Cursor runs it
-/// without a shell: a plain absolute path is recognised as ours by `ownedHook` anyway.
-private func cursorHookCommand(_ binary: String) -> String {
+/// The Grok Build app's command, without the trailing shell comment the others carry, in case it
+/// runs the command without a shell: a plain absolute path is recognised as ours by `ownedHook`.
+private func grokAppHookCommand(_ binary: String) -> String {
     let plain = binary.hasPrefix("/") && binary.rangeOfCharacter(from: .whitespacesAndNewlines) == nil
         && binary.rangeOfCharacter(from: CharacterSet(charactersIn: ";&|<>`$()#'\"\n\r")) == nil
     return plain ? binary + hookSuffix : "'\(binary.replacingOccurrences(of: "'", with: "'\\''"))'" + hookSuffix + ownershipComment
@@ -650,77 +680,20 @@ private func editOpenCodePlugin(_ url: URL, binary: String?) throws -> String {
 /// Adds (`command` non-nil) or removes the agent's hook.
 private func editHook(_ agent: Agent, command: String?, binary: String) throws -> String {
     switch agent {
-    case .grok: return try editTOMLHooks(agent.hookFile, matcher: agent.hookMatcher, command: command)
-    case .cursor: return try editCursorHooks(agent.hookFile, command: command.map { _ in cursorHookCommand(binary) })
+    case .grok: return try editJSONHooks(agent.hookFile, matcher: agent.hookMatcher, command: command, ownFile: true)
+    case .grokApp: return try editGrokAppHooks(agent.hookFile, command: command.map { _ in grokAppHookCommand(binary) })
     case .opencode: return try editOpenCodePlugin(agent.hookFile, binary: command == nil ? nil : binary)
     case .claude, .codex: return try editJSONHooks(agent.hookFile, matcher: agent.hookMatcher, command: command)
     }
 }
 
-/// Same for Grok's config.toml, using a marked block so it can be removed cleanly.
-private func editTOMLHooks(_ url: URL, matcher: String, command: String?) throws -> String {
-    let target = try configurationTarget(url)
-    let source = try configurationData(target)
-    guard var text = String(data: source ?? Data(), encoding: .utf8) else {
-        throw CLIError("invalid UTF-8 in \(url.path)")
-    }
-    var removed = false
-    let lines = text.components(separatedBy: "\n")
-    let markers = lines.map { $0.hasSuffix("\r") ? String($0.dropLast()) : $0 }
-    let starts = markers.indices.filter { markers[$0] == tomlBegin || markers[$0] == tomlBeginAfterMissingNewline }
-    let ends = markers.indices.filter { markers[$0] == tomlEnd }
-    if !starts.isEmpty || !ends.isEmpty {
-        guard starts.count == 1, ends.count == 1, starts[0] < ends[0] else {
-            throw CLIError("incomplete or duplicate backstage hook markers in \(url.path)")
-        }
-        var kept = lines
-        kept.removeSubrange(starts[0]...ends[0])
-        if starts[0] > 0, kept.count == starts[0] || (kept.count == starts[0] + 1 && kept.last == "") {
-            // The block is at EOF. Restore the original ending, even if an editor removed
-            // the newline after the closing marker.
-            if markers[starts[0]] == tomlBeginAfterMissingNewline {
-                if kept.count > starts[0] { kept.removeLast() }
-                if let last = kept.indices.last, kept[last].hasSuffix("\r") { kept[last].removeLast() }
-            } else if kept.count == starts[0] {
-                kept.append("")
-            }
-        }
-        text = kept.joined(separator: "\n")
-        removed = true
-    }
-    if let command {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = .withoutEscapingSlashes
-        func q(_ s: String) throws -> String {
-            String(decoding: try encoder.encode(s), as: UTF8.self).replacingOccurrences(of: "\u{7f}", with: "\\u007f")
-        }
-        let newline = text.contains("\r\n") ? "\r\n" : "\n"
-        let needsSeparator = !text.isEmpty && text.utf8.last != 0x0a
-        if needsSeparator { text += newline }
-        let block = """
-        \(needsSeparator ? tomlBeginAfterMissingNewline : tomlBegin)
-        [[hooks.PreToolUse]]
-        matcher = \(try q(matcher))
-          [[hooks.PreToolUse.hooks]]
-          type = "command"
-          command = \(try q(command))
-          timeout = 5
-        \(tomlEnd)
-
-        """
-        text += block.replacingOccurrences(of: "\n", with: newline)
-    } else if !removed {
-        return "no backstage hook present"
-    }
-    let output = Data(text.utf8)
-    if output == source { return "hook already installed" }
-    if source != nil { try backup(target) }
-    try output.write(to: target, options: .atomic)
-    return command == nil ? "removed hook" : (removed ? "updated hook" : "added hook")
-}
+let grokHookDescription = "backstage: keeps agents from opening apps on your screen. Written by `backstage install --hooks`, removed by `backstage uninstall`."
 
 func selectedAgents(_ args: Args) -> [Agent] {
-    let picked = Agent.allCases.filter { args.has($0.rawValue) }
+    // `--grok` always covers the terminal agent; the app only where it's set up (~/.cursor).
+    let picked = Agent.allCases.filter {
+        args.has($0.flag) && ($0 != .grokApp || FileManager.default.fileExists(atPath: $0.root.path))
+    }
     if !picked.isEmpty { return picked }
     // Default: every agent that's set up on this machine.
     return Agent.allCases.filter { FileManager.default.fileExists(atPath: $0.root.path) }
@@ -736,7 +709,7 @@ func isBackstageSkill(_ text: String) -> Bool {
 func cmdInstall(_ args: Args) throws -> [String: Any] {
     let agents = selectedAgents(args)
     guard !agents.isEmpty else {
-        throw CLIError("no agent config dirs found (~/.claude, ~/.codex, ~/.grok, ~/.cursor, ~/.config/opencode); pass --claude/--codex/--grok/--cursor/--opencode")
+        throw CLIError("no agent config dirs found (~/.claude, ~/.codex, ~/.grok, ~/.cursor, ~/.config/opencode); pass --claude/--codex/--grok/--opencode")
     }
     let binary = selfCommandPath()
     let path = binary.replacingOccurrences(of: "'", with: "'\\''")
@@ -786,7 +759,7 @@ func cmdInstall(_ args: Args) throws -> [String: Any] {
     if args.has("hooks") {
         out["hookCommand"] = command
         out["note"] = "Restart running agent sessions to pick up hooks. Codex runs a new or changed hook only after you trust it (its next session asks). "
-            + "Grok only runs hooks it trusts: run /hooks-list in Grok to check. "
+            + "Grok Build runs your hooks only in folders you've trusted (/hooks-trust); /hooks shows what loaded. "
             + "OpenCode loads its plugin when it starts."
     } else {
         out["note"] = "Skills only. Add --hooks to also block agents from opening apps on your screen directly."

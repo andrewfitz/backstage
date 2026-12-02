@@ -60,11 +60,11 @@ error. Sessions keep cooperating agents out of each other's way; they aren't a s
 boundary. The session is worked out per command, first match wins:
 
 1. `BACKSTAGE_SESSION=<name>`, if set and non-empty. `legacy` and `user` are reserved.
-2. The nearest agent process above the command (claude, codex, grok, cursor-agent, gemini,
+2. The nearest agent process above the command (claude, codex, grok, gemini,
    opencode, aider, amp, goose, including one run by `node`, `python`, `bun` or `deno`, which
    is recognised from its arguments), using that agent's own session variable if it sets one
    in its shells: `CLAUDE_CODE_SESSION_ID` (Claude Code; checked against `CLAUDE_PID`),
-   `CODEX_THREAD_ID` (Codex), `GROK_SESSION_ID` (Grok). A variable only counts for the
+   `CODEX_THREAD_ID` (Codex), `GROK_SESSION_ID` (Grok Build). A variable only counts for the
    nearest agent, and only if that agent set it rather than inheriting it. So an agent started
    from another agent's shell gets its own session, even one of the same kind.
 3. Otherwise that agent process itself: its name, PID and start time.
@@ -87,8 +87,8 @@ for example `BACKSTAGE_SESSION=review-1 backstage launch …`. Agents run every 
 a fresh shell, so an `export` doesn't carry over to the next command; use the prefix every
 time. **Codex subagents get their own sessions:** each has its own `CODEX_THREAD_ID` (checked
 in a live session; `CODEX_SESSION_ID` is shared by a session's subagents, so it isn't used).
-`GROK_SESSION_ID` hasn't been checked in a live Grok session; if Grok doesn't set it in its
-shells, its process is used instead.
+`GROK_SESSION_ID` hasn't been checked in a live Grok Build session; if `grok` doesn't set it in
+its shells, its process is used instead.
 
 **Limits.** `env -i` and `sudo` drop the agent's variables, so a command run through them
 lands in a different session (the agent process's, e.g. `claude:<pid>-<start>`) from the
@@ -813,11 +813,13 @@ this from root; `doctor` says when it's worth running (`leftoverDisplays`).
 
 ## Agent integration
 
-### `install [--claude] [--codex] [--grok] [--cursor] [--opencode] [--hooks]`
+### `install [--claude] [--codex] [--grok] [--opencode] [--hooks]`
 Writes the skill to `<agent dir>/skills/backstage/SKILL.md` (`~/.claude`, `~/.codex`, `~/.grok`,
-`~/.cursor`, `~/.config/opencode`). With no agent flags, it installs for every agent whose
-config directory exists. (Cursor and OpenCode also read `~/.claude/skills`, so with Claude
-installed they see the same skill twice; the copies are identical.)
+`~/.cursor`, `~/.config/opencode`). `--grok` is Grok Build: its terminal agent (`grok`, in
+`~/.grok`) and its desktop app (which keeps its hooks and skills in `~/.cursor`). With no agent
+flags, it installs for every agent whose config directory exists. (Grok Build and OpenCode also
+read `~/.claude/skills`, so with Claude installed they see the same skill more than once; the
+copies are identical.)
 
 `--hooks` also adds the PreToolUse hook to each agent's config, keeping your existing entries
 and backing the file up to `*.backstage-bak` first:
@@ -826,22 +828,25 @@ and backing the file up to `*.backstage-bak` first:
 |---|---|---|
 | Claude Code | `~/.claude/settings.json` | `Bash` |
 | Codex | `~/.codex/hooks.json` | `Bash`, `exec_command`, `shell`, `local_shell` |
-| Grok | `~/.grok/config.toml` | `Bash`, `run_terminal_command`, `run_terminal_cmd` |
-| Cursor | `~/.cursor/hooks.json` | the `beforeShellExecution` event (every shell command) |
+| Grok Build (`grok`) | `~/.grok/hooks/backstage.json`, a file of backstage's own | `Bash`, `run_terminal_command`, `run_terminal_cmd` |
+| Grok Build (app) | `~/.cursor/hooks.json` | the `beforeShellExecution` event (every shell command) |
 | OpenCode | `~/.config/opencode/plugins/backstage.js` | a plugin whose permission hook checks each `shell` command |
 
-Cursor gets its decision as JSON on stdout (`{"permission": "allow"}` or `"deny"` with
+The Grok Build app gets its decision as JSON on stdout (`{"permission": "allow"}` or `"deny"` with
 `user_message` and `agent_message`). The OpenCode plugin runs `backstage hook pre-tool-use` for
 each shell command and denies the call with the hook's message; it's a file of backstage's own
 (first line `// backstage-managed-plugin`), and install refuses to replace a different file there.
 
 Running install again is safe. Restart agent sessions afterwards (OpenCode loads plugins when it
 starts). Codex runs a new or changed hook only after you trust it: the next session asks you to
-review it (**Review hooks**, or **Trust all and continue**). Grok only runs hooks in trusted
-folders; check with `/hooks-list`.
+review it (**Review hooks**, or **Trust all and continue**). Grok Build runs your hooks only in
+folders you've trusted (`/hooks-trust`); `/hooks` shows what loaded. `grok inspect` lists the
+app's entry in `~/.cursor/hooks.json` as a hook it won't run; `grok` uses its own file instead.
+`--grok` installs for the app only if `~/.cursor` exists.
 
-### `uninstall [--claude] [--codex] [--grok] [--cursor] [--opencode]`
-Removes the skill and only backstage's own hook entries (and its OpenCode plugin file).
+### `uninstall [--claude] [--codex] [--grok] [--opencode]`
+Removes the skill and only backstage's own hook entries (and its OpenCode plugin file, and
+Grok Build's `hooks/backstage.json` once nothing else is in it).
 
 ### `skill`
 Prints the skill. `make dist` writes it to `dist/skills/backstage/SKILL.md`.
@@ -849,12 +854,13 @@ Prints the skill. `make dist` writes it to `dist/skills/backstage/SKILL.md`.
 ### `hook pre-tool-use`
 The hook entry point. It reads the agent's hook JSON on stdin, and for a shell command that
 would put something on the user's screen it exits 2 with the reason on stderr (a "deny" in
-Claude Code, Codex and Grok). For Cursor's `beforeShellExecution` it always answers in JSON on
+Claude Code, Codex and Grok Build's `grok`). For the Grok Build app's `beforeShellExecution` it always answers in JSON on
 stdout instead (`{"permission": "allow"}`, or `"deny"` with `user_message` and `agent_message`),
 and OpenCode's plugin calls it with a Claude-style payload and turns a deny into a permission
 denial. It blocks:
 - `open …`, except `open --help`
-- running `Something.app/Contents/MacOS/…` directly
+- running an app's own executable (`Something.app/Contents/MacOS/Something`) directly; a command-line
+  tool shipped in the bundle (UTM's `utmctl`) is allowed
 - `osascript` that activates, launches or opens an app
 
 It also looks inside `bash -c`, `sh -c` and `zsh -c`, and past `sudo`/`env`/`nohup` and

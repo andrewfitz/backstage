@@ -172,7 +172,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
 
     /// How agents are named to people. An app's `agent` is the launching process's name: one of
     /// these for a known agent, anything else (Terminal, python3…) otherwise.
-    static let agentNames = ["claude": "Claude", "codex": "Codex", "grok": "Grok", "cursor-agent": "Cursor", "gemini": "Gemini",
+    static let agentNames = ["claude": "Claude", "codex": "Codex", "grok": "Grok Build", "gemini": "Gemini",
                              "opencode": "OpenCode", "aider": "Aider", "amp": "Amp", "goose": "Goose"]
 
     /// One sentence for the top of the menu and the tooltip: who is using how many apps.

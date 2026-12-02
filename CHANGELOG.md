@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.5.2
+
+- **Grok Build** (which replaced Cursor on 30 November) is one agent: `backstage install --grok`
+  covers its terminal agent, `grok`, and its desktop app. `grok`'s hook is now a file of its own,
+  `~/.grok/hooks/backstage.json`, instead of a block in `~/.grok/config.toml` (Grok rewrites
+  that file and drops the block's markers). `--cursor` is gone, and the menu names Grok Build's
+  sessions "Grok Build". Only the current Grok Build is supported: a hook an older backstage put
+  in `config.toml` isn't removed for you.
+- The hook allows command-line tools that ship inside an app bundle, such as UTM's `utmctl`:
+  only running the app's own executable (its `CFBundleExecutable`) is blocked.
+
 ## 1.5.1
 
 - The hook no longer reads a here-document's body as commands, so writing text that mentions

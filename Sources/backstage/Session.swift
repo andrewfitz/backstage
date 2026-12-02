@@ -116,7 +116,7 @@ struct Session {
     static let sessionVariables: [(kind: String, key: String)] = [
         ("claude", "CLAUDE_CODE_SESSION_ID"), ("codex", "CODEX_THREAD_ID"), ("grok", "GROK_SESSION_ID"),
     ]
-    static let knownAgents = ["claude", "codex", "grok", "cursor-agent", "gemini", "opencode", "aider", "amp", "goose"]
+    static let knownAgents = ["claude", "codex", "grok", "gemini", "opencode", "aider", "amp", "goose"]
     /// Runtimes that npm/pip-installed agents run under; their arguments name the agent.
     static let interpreters = ["node", "python", "bun", "deno"]
     static let skippedProcesses: Set<String> = ["zsh", "bash", "sh", "fish", "dash", "env", "sudo", "login", "nohup", "timeout",
