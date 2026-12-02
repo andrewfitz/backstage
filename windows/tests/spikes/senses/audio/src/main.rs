@@ -1,3 +1,4 @@
+mod coverage;
 mod guest;
 mod sessions;
 mod windows_test;
@@ -14,6 +15,7 @@ use std::time::Duration;
 use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::core::Interface;
 
+use coverage::Coverage;
 use sessions::{Apartment, Session, Sessions, qpc};
 use windows_test::{fixture_window, play, require_test_desktop, verify_worker_parent};
 
@@ -45,6 +47,14 @@ enum RecorderEvent {
     Ready {
         endpoints: usize,
         tone_hz: u32,
+    },
+    Packet {
+        position: u64,
+        qpc_100ns: u64,
+        frames: u32,
+        sample_rate: u32,
+        timestamp_valid: bool,
+        discontinuity: bool,
     },
     Endpoint {
         index: usize,
@@ -127,10 +137,23 @@ impl Recording {
         Ok(Some(serde_json::from_str(&line)?))
     }
 
-    fn finish(mut self) -> Result<Vec<u64>> {
+    fn finish(mut self, command_qpc: i64, completed_qpc: i64, frequency: i64) -> Result<Vec<u64>> {
+        let mut coverage = Coverage::default();
         let mut detections = vec![None; self.inventory];
         loop {
             match self.next()? {
+                Some(RecorderEvent::Packet {
+                    position,
+                    qpc_100ns,
+                    frames,
+                    sample_rate,
+                    timestamp_valid: true,
+                    discontinuity,
+                }) if detections[0].is_none() => {
+                    coverage
+                        .packet(position, qpc_100ns, frames, sample_rate, discontinuity)
+                        .ok_or("invalid timestamped loopback packet")?;
+                }
                 Some(RecorderEvent::Endpoint {
                     index,
                     sample_frames,
@@ -139,8 +162,9 @@ impl Recording {
                     discontinuities,
                     peak_tone,
                 }) if index < self.inventory
-                    && discontinuities == 0
+                    && discontinuities == coverage.discontinuities
                     && windows > 0
+                    && sample_frames == coverage.frames
                     && tone_windows <= windows
                     && windows <= sample_frames
                     && peak_tone.is_finite()
@@ -155,6 +179,15 @@ impl Recording {
         }
         if self.next()?.is_some() || !self.child.0.wait()?.success() {
             return Err("recorder completed with extra data or a failure".into());
+        }
+        // The fixture's synchronous command plays a 200 ms WAV. A nominal
+        // success that returned before that duration does not prove stimulus.
+        if (i128::from(completed_qpc) - i128::from(command_qpc)) * 5 < i128::from(frequency)
+            || !coverage.covers(command_qpc, completed_qpc, frequency)
+        {
+            return Err(
+                "loopback packets do not cover the complete measured fixture stimulus".into(),
+            );
         }
         detections
             .into_iter()
@@ -272,7 +305,8 @@ fn measure(
     let meter: Option<IAudioMeterInformation> = session.control.cast().ok();
     let mut peak = None::<f32>;
     sessions.require_sole_endpoint(&session.endpoint)?;
-    let command_qpc = play(pid)?;
+    let tone = play(pid)?;
+    let command_qpc = tone.start_qpc;
     for _ in 0..30 {
         if let Some(meter) = &meter {
             let reading = unsafe { meter.GetPeakValue()? };
@@ -280,7 +314,8 @@ fn measure(
         }
         std::thread::sleep(Duration::from_millis(8));
     }
-    let detections = recording.finish()?;
+    let completed_qpc = tone.finish()?;
+    let detections = recording.finish(command_qpc, completed_qpc, sessions::qpc_frequency()?)?;
     sessions.assert_same_endpoints()?;
     sessions.assert_same_session(session)?;
     if session.muted()? != mute || session.volume()? != volume {
@@ -288,6 +323,7 @@ fn measure(
     }
     emit(json!({
         "event": "tone", "recording": output.file_name(), "command_qpc": command_qpc,
+        "completed_qpc": completed_qpc,
         "session_peak": peak, "mute": mute, "volume": volume,
         "endpoint_tone_windows": detections
     }))?;
@@ -312,7 +348,7 @@ fn run(mode: &str, endpoint: &str, output: PathBuf) -> Result<()> {
     let output = output.canonicalize()?;
     let isolated_fixture = output.join("BackstageWin32Fixture.exe");
     fs::copy(fixture, &isolated_fixture)?;
-    let mut fixture = OwnedChild(Command::new(isolated_fixture).spawn()?);
+    let mut fixture = OwnedChild(Command::new(isolated_fixture).arg("--e11-audio").spawn()?);
     let pid = fixture.0.id();
     let _ = fixture_window(pid)?;
     let qpc_frequency = sessions::qpc_frequency()?;
@@ -326,7 +362,8 @@ fn run(mode: &str, endpoint: &str, output: PathBuf) -> Result<()> {
     }
     let first = Recording::start(&recorder, &output.join("first-tone.jsonl"), endpoint)?;
     sessions.require_sole_endpoint(endpoint)?;
-    let command_qpc = play(pid)?;
+    let tone = play(pid)?;
+    let command_qpc = tone.start_qpc;
     let (endpoint_index, notification_qpc) =
         notices.receiver.recv_timeout(Duration::from_secs(2))?;
     let session = sessions.await_owned(pid)?;
@@ -338,7 +375,7 @@ fn run(mode: &str, endpoint: &str, output: PathBuf) -> Result<()> {
 
     // Only the exact fixture session is ever written. Discard its capture routing if
     // enumeration changes. The scope guard also restores settings after a failed phase.
-    let mut restore = sessions::Restore::new(&session, original_mute, original_volume);
+    let mut restore = sessions::Restore::new(&sessions, &session, original_mute, original_volume);
     let journal = output.join("mute-journal.json");
     if mode == "race" {
         Journal::write(&journal, &session, pid, original_mute)?;
@@ -352,11 +389,15 @@ fn run(mode: &str, endpoint: &str, output: PathBuf) -> Result<()> {
     if mode == "race" && !session.muted()? {
         return Err("session mute did not read back during the first-tone race".into());
     }
-    let first_detections = first.finish()?;
+    let completed_qpc = tone.finish()?;
+    if mute_qpc.is_some_and(|mute| mute >= completed_qpc) {
+        return Err("first-tone race mute arrived after fixture playback completed".into());
+    }
+    let first_detections = first.finish(command_qpc, completed_qpc, qpc_frequency)?;
     sessions.assert_same_endpoints()?;
     sessions.assert_same_session(&session)?;
     emit(json!({
-        "event": "first_tone", "command_qpc": command_qpc,
+        "event": "first_tone", "command_qpc": command_qpc, "completed_qpc": completed_qpc,
         "session_notification_qpc": notification_qpc, "mute_qpc": mute_qpc,
         "endpoint_index": endpoint_index, "endpoint_tone_windows": first_detections
     }))?;
@@ -394,11 +435,7 @@ fn run(mode: &str, endpoint: &str, output: PathBuf) -> Result<()> {
             return Err("fixture tone reached a render endpoint while session mute was set".into());
         }
 
-        renewed.set_mute(original_mute)?;
-        if renewed.muted()? != original_mute {
-            return Err("restart recovery did not restore the original mute".into());
-        }
-        restore.mute_written = false;
+        restore.restore_mute(&restarted)?;
         emit(json!({"event": "restored", "mute": renewed.muted()?}))?;
 
         restore.volume_written = true;

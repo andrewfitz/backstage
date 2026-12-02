@@ -98,29 +98,63 @@ pub fn fixture_window(pid: u32) -> Result<HWND> {
     }
 }
 
-pub fn play(pid: u32) -> Result<i64> {
+pub struct Tone {
+    pub start_qpc: i64,
+    worker: std::thread::JoinHandle<std::io::Result<i64>>,
+}
+
+impl Tone {
+    pub fn finish(self) -> Result<i64> {
+        Ok(self
+            .worker
+            .join()
+            .map_err(|_| "tone dispatch worker panicked")??)
+    }
+}
+
+pub fn play(pid: u32) -> Result<Tone> {
     let window = fixture_window(pid)?;
     let button = unsafe { FindWindowExW(Some(window), None, w!("Button"), w!("Play Tone"))? };
     let control_id = unsafe { GetDlgCtrlID(button) };
     if control_id <= 0 || pid_of(window) != pid || pid_of(button) != pid {
         return Err("Play Tone control does not belong to the owned fixture".into());
     }
-    let tick = qpc()?;
-    let result = unsafe {
-        SendMessageTimeoutW(
-            window,
-            WM_COMMAND,
-            WPARAM(control_id as usize),
-            LPARAM(button.0 as isize),
-            SMTO_ABORTIFHUNG,
-            1_000,
-            None,
-        )
-    };
-    if result.0 == 0 {
-        return Err("Play Tone command timed out or was rejected".into());
-    }
-    Ok(tick)
+    let window = window.0 as usize;
+    let button = button.0 as usize;
+    let (started, starting) = std::sync::mpsc::sync_channel(1);
+    let worker = std::thread::Builder::new()
+        .name("e11-fixture-tone".into())
+        .spawn(move || {
+            let window = HWND(window as *mut _);
+            let button = HWND(button as *mut _);
+            if pid_of(window) != pid || pid_of(button) != pid {
+                return Err(std::io::Error::other(
+                    "the owned tone control changed before dispatch",
+                ));
+            }
+            let start = qpc().map_err(std::io::Error::other)?;
+            started.send(start).map_err(std::io::Error::other)?;
+            let mut fixture_completed = 0;
+            let result = unsafe {
+                SendMessageTimeoutW(
+                    window,
+                    WM_COMMAND,
+                    WPARAM(control_id as usize),
+                    LPARAM(button.0 as isize),
+                    SMTO_ABORTIFHUNG,
+                    1_000,
+                    Some(&mut fixture_completed),
+                )
+            };
+            if result.0 == 0 || fixture_completed != 1 {
+                return Err(std::io::Error::other(
+                    "owned synchronous fixture tone was not completed",
+                ));
+            }
+            qpc().map_err(std::io::Error::other)
+        })?;
+    let start_qpc = starting.recv_timeout(Duration::from_secs(1))?;
+    Ok(Tone { start_qpc, worker })
 }
 
 fn parent_of(snapshot: HANDLE, target: u32) -> Result<u32> {

@@ -46,8 +46,12 @@ struct Bin {
 struct Endpoint {
     ComPtr<IAudioClient> client;
     ComPtr<IAudioCaptureClient> capture;
+    ComPtr<IAudioClient> silentClient;
+    ComPtr<IAudioRenderClient> silentRender;
+    UINT32 silentFrames{};
     std::vector<std::array<Bin, 3>> channels;
     UINT32 framesPerWindow{};
+    UINT32 sampleRate{};
     UINT32 windowFrames{};
     UINT32 bytesPerSample{};
     unsigned long long totalFrames{};
@@ -57,7 +61,7 @@ struct Endpoint {
     double peakTone{};
     bool floatingPoint{};
 
-    void initialize(IMMDevice& device, unsigned long frequency) {
+    void initialize(IMMDevice& device, unsigned long frequency, bool traceCoverage) {
         check(device.Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
                               reinterpret_cast<void**>(client.GetAddressOf())), "activate endpoint");
         WAVEFORMATEX* rawFormat = nullptr;
@@ -81,7 +85,8 @@ struct Endpoint {
             || format->nSamplesPerSec <= 2 * (frequency + 100)) {
             throw std::runtime_error("unsupported endpoint channel layout or sample rate");
         }
-        framesPerWindow = format->nSamplesPerSec / 50;
+        sampleRate = format->nSamplesPerSec;
+        framesPerWindow = sampleRate / 50;
         channels.resize(format->nChannels);
         for (auto& bins : channels) {
             for (size_t i = 0; i < bins.size(); ++i) {
@@ -93,6 +98,34 @@ struct Endpoint {
         check(client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
                                  1000000, 0, format.get(), nullptr), "initialize loopback");
         check(client->GetService(IID_PPV_ARGS(&capture)), "get loopback capture client");
+        if (traceCoverage) {
+            check(device.Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                                  reinterpret_cast<void**>(silentClient.GetAddressOf())),
+                  "activate owned silent coverage stream");
+            check(silentClient->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1000000, 0,
+                                          format.get(), nullptr), "initialize silent coverage stream");
+            check(silentClient->GetService(IID_PPV_ARGS(&silentRender)), "get silent render client");
+            check(silentClient->GetBufferSize(&silentFrames), "get silent render buffer size");
+            fillSilence();
+        }
+    }
+
+    void fillSilence() {
+        if (!silentClient) {
+            return;
+        }
+        UINT32 padding = 0;
+        check(silentClient->GetCurrentPadding(&padding), "get silent render padding");
+        if (padding > silentFrames) {
+            throw std::runtime_error("invalid silent render buffer padding");
+        }
+        const auto available = silentFrames - padding;
+        if (available) {
+            BYTE* data = nullptr;
+            check(silentRender->GetBuffer(available, &data), "get silent render buffer");
+            check(silentRender->ReleaseBuffer(available, AUDCLNT_BUFFERFLAGS_SILENT),
+                  "submit silent render frames");
+        }
     }
 
     double sample(const BYTE* data) const {
@@ -152,7 +185,8 @@ struct Endpoint {
         }
     }
 
-    void drain() {
+    void drain(bool traceCoverage) {
+        fillSilence();
         UINT32 pending = 0;
         check(capture->GetNextPacketSize(&pending), "get loopback packet size");
         // Bound work per endpoint so the other endpoints get polled even under load.
@@ -160,9 +194,21 @@ struct Endpoint {
             BYTE* data = nullptr;
             UINT32 frames = 0;
             DWORD flags = 0;
-            check(capture->GetBuffer(&data, &frames, &flags, nullptr, nullptr), "read loopback packet");
+            UINT64 position = 0;
+            UINT64 qpc100ns = 0;
+            check(capture->GetBuffer(&data, &frames, &flags,
+                                     traceCoverage ? &position : nullptr,
+                                     traceCoverage ? &qpc100ns : nullptr), "read loopback packet");
             record(data, frames, flags);
             check(capture->ReleaseBuffer(frames), "release loopback packet");
+            if (traceCoverage) {
+                std::printf("{\"event\":\"packet\",\"position\":%llu,\"qpc_100ns\":%llu,"
+                            "\"frames\":%u,\"sample_rate\":%u,\"timestamp_valid\":%s,"
+                            "\"discontinuity\":%s}\n",
+                            position, qpc100ns, frames, sampleRate,
+                            (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) ? "false" : "true",
+                            (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) ? "true" : "false");
+            }
             check(capture->GetNextPacketSize(&pending), "get loopback packet size");
         }
     }
@@ -203,10 +249,25 @@ int wmain(int argc, wchar_t** argv) {
                     throw std::runtime_error("active render endpoint identity differs from the approved route");
                 }
             }
-            endpoints[index].initialize(*device.Get(), frequency);
+            endpoints[index].initialize(*device.Get(), frequency, argc == 4);
         }
         for (auto& endpoint : endpoints) {
             check(endpoint.client->Start(), "start loopback");
+            if (endpoint.silentClient) {
+                check(endpoint.silentClient->Start(), "start owned silent coverage stream");
+                const auto primed = GetTickCount64();
+                UINT32 pending = 0;
+                do {
+                    endpoint.fillSilence();
+                    check(endpoint.capture->GetNextPacketSize(&pending), "prime loopback capture");
+                    if (!pending) {
+                        if (elapsed(primed) >= 1000) {
+                            throw std::runtime_error("no loopback packets from the silent coverage stream");
+                        }
+                        Sleep(5);
+                    }
+                } while (!pending);
+            }
         }
 
         const auto start = GetTickCount64();
@@ -214,14 +275,17 @@ int wmain(int argc, wchar_t** argv) {
         std::fflush(stdout);
         while (elapsed(start) < duration) {
             for (auto& endpoint : endpoints) {
-                endpoint.drain();
+                endpoint.drain(argc == 4);
             }
             Sleep(5);
         }
         for (UINT index = 0; index < count; ++index) {
             auto& endpoint = endpoints[index];
-            endpoint.drain();
+            endpoint.drain(argc == 4);
             check(endpoint.client->Stop(), "stop loopback");
+            if (endpoint.silentClient) {
+                check(endpoint.silentClient->Stop(), "stop the owned silent coverage stream");
+            }
             std::printf("{\"event\":\"endpoint\",\"index\":%u,\"sample_frames\":%llu,"
                         "\"windows\":%llu,\"tone_windows\":%llu,\"discontinuities\":%llu,"
                         "\"peak_tone\":%.6f}\n", index, endpoint.totalFrames, endpoint.windows,
