@@ -11,6 +11,8 @@ function Wait-IddSampleFrame {
         $Window,
         $Target,
         [ValidateRange(0, 1)][int]$Phase,
+        [ValidateRange(1, 2147483647)][int]$Trigger,
+        [ValidateRange(5, 120)][int]$FrameWaitSeconds = 15,
         [string]$CaptureKey,
         [string]$CaptureDirectory,
         [Collections.IDictionary]$Report,
@@ -19,16 +21,22 @@ function Wait-IddSampleFrame {
     )
 
     $fingerprint = '^(?<target>S0_Ad(?<luid>[0-9a-f]{1,16})_T(?<index>[0-9a-f]+))_Frame(?<frame>\d+)_\d+_\d+\.(?<format>png|jxr)$'
+    $observation = [ordered]@{ phase = $Phase; trigger = $Trigger; filesSeen = 0; dumpsSeen = 0 }
+    $Report.capturePhases += $observation
     if ($UseFrameCue) { Assert-FrameCuePlacement $Window $Target }
     $Window.PaintFrame($Phase)
-    New-ItemProperty -LiteralPath $CaptureKey -Name TriggerUniqueness -PropertyType DWord -Value ($Phase + 1) -Force | Out-Null
-    $deadline = [DateTime]::UtcNow.AddSeconds(15)
+    New-ItemProperty -LiteralPath $CaptureKey -Name TriggerUniqueness -PropertyType DWord -Value $Trigger -Force | Out-Null
+    $deadline = [DateTime]::UtcNow.AddSeconds($FrameWaitSeconds)
     do {
         if ($UseFrameCue) { Assert-FrameCuePlacement $Window $Target }
         $Window.PaintFrame($Phase)
         $matchedFrame = $null
-        foreach ($file in Get-ChildItem -LiteralPath $CaptureDirectory -File) {
+        $files = @(Get-ChildItem -LiteralPath $CaptureDirectory -File)
+        $observation.filesSeen = $files.Count
+        $observation.dumpsSeen = 0
+        foreach ($file in $files) {
             if ($file.Name -notmatch $fingerprint) { continue }
+            $observation.dumpsSeen++
             $targetKey = $Matches.target
             $dumpAdapterLuid = [Convert]::ToUInt64($Matches.luid, 16)
             $dumpTargetIndex = $Matches.index
@@ -70,7 +78,7 @@ function Wait-IddSampleFrame {
         if ($matchedFrame) { return $matchedFrame }
         Start-Sleep -Milliseconds 85
     } while ([DateTime]::UtcNow -lt $deadline)
-    throw "No matching IddCx swap-chain image for phase $Phase. CCD adapter $($Report.ccdAdapterLuid). Observed dump targets: $($Report.observedDumpTargets -join ', ')."
+    throw "No matching IddCx swap-chain image for phase $Phase (trigger $Trigger, $($observation.dumpsSeen) dumps in $($observation.filesSeen) files). CCD adapter $($Report.ccdAdapterLuid). Observed dump targets: $($Report.observedDumpTargets -join ', ')."
 }
 
 function Measure-IddSampleFrames {
@@ -81,25 +89,30 @@ function Measure-IddSampleFrames {
         [string]$CaptureKey,
         [string]$CaptureDirectory,
         [Collections.IDictionary]$Report,
+        [ValidateRange(5, 120)][int]$FrameWaitSeconds = 15,
         [switch]$UseFrameCue
     )
 
     $Report.ccdAdapterLuid = ('0x{0:X}' -f $Target.AdapterLuid)
     $Report.observedDumpTargets = @()
+    $Report.capturePhases = @()
+    # IddCx can remember the last uniqueness value past a probe run.
+    $firstTrigger = [int](1 + ([BitConverter]::ToUInt32([guid]::NewGuid().ToByteArray(), 0) % 2147483646))
     $capture = @{
         Window = $Window
         Target = $Target
         CaptureKey = $CaptureKey
         CaptureDirectory = $CaptureDirectory
         Report = $Report
+        FrameWaitSeconds = $FrameWaitSeconds
         UseFrameCue = $UseFrameCue
     }
 
     $Window.Show()
     Assert-SampleTargetUnchanged -Target $Target -InstanceId $InstanceId -UseFrameCue:$UseFrameCue
-    $first = Wait-IddSampleFrame @capture -Phase 0
+    $first = Wait-IddSampleFrame @capture -Phase 0 -Trigger $firstTrigger
     Assert-SampleTargetUnchanged -Target $Target -InstanceId $InstanceId -UseFrameCue:$UseFrameCue
-    $second = Wait-IddSampleFrame @capture -Phase 1 -PreviousFrame $first
+    $second = Wait-IddSampleFrame @capture -Phase 1 -Trigger ($firstTrigger + 1) -PreviousFrame $first
     Assert-SampleTargetUnchanged -Target $Target -InstanceId $InstanceId -UseFrameCue:$UseFrameCue
     if ($UseFrameCue) { Assert-FrameCuePlacement $Window $Target }
     if ($first.sha256 -eq $second.sha256) { throw 'The two pattern frames have the same digest.' }

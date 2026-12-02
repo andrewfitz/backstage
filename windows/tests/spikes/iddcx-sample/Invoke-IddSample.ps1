@@ -9,7 +9,8 @@ param(
     [string]$KitRoot,
     [ValidateSet('Software', 'Root')][string]$Enumeration = 'Software',
     [switch]$UseFrameCue,
-    [ValidateRange(10, 120)][int]$DisplayWaitSeconds = 30
+    [ValidateRange(10, 120)][int]$DisplayWaitSeconds = 30,
+    [ValidateRange(5, 120)][int]$FrameWaitSeconds = 15
 )
 
 Set-StrictMode -Version Latest
@@ -259,7 +260,8 @@ try {
     if ($UseFrameCue) { $report.frameCue = $frameCue }
     $window = [BackstageE0.PatternWindow]::new($target.Bounds, $frameCue)
     $frames = @(Measure-IddSampleFrames -Window $window -Target $target -InstanceId $ownedInstance `
-        -CaptureKey $captureKey -CaptureDirectory $captureDirectory -Report $report -UseFrameCue:$UseFrameCue)
+        -CaptureKey $captureKey -CaptureDirectory $captureDirectory -Report $report -UseFrameCue:$UseFrameCue `
+        -FrameWaitSeconds $FrameWaitSeconds)
     $frameFiles = @($frames | ForEach-Object { Join-Path $captureDirectory $_.filename })
     Move-Item -LiteralPath $frameFiles -Destination $runDirectory
     $report.frames = $frames

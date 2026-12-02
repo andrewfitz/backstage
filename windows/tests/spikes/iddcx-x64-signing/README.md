@@ -22,6 +22,8 @@ Use a fresh trial directory for each signer. Prepare signs the DLL, regenerates 
 
 Run the probe from the unlocked console or from an elevated interactive scheduled task. E1 uses the E0 frame cue to identify an extended sample output when several sample monitors are active. It verifies the two patterns from JPEG XR or PNG dumps under one dump key, even if Windows reports a different adapter identifier for that key. The probe keeps the existing display layout. If all sample monitors are inactive or mirrored, extend a sample monitor in Display Settings while the probe waits and keep the original console output active.
 
+Use -FrameWaitSeconds to extend the per-phase capture wait. The report records each trigger and its observed file counts.
+
 1. Boot the disposable x64 VM with Secure Boot off and TESTSIGN active. Run the signing control.
 
    ~~~powershell

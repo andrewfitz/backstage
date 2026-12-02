@@ -12,6 +12,7 @@ param(
     [string]$PackageDirectory,
     [string]$KitRoot,
     [datetime]$CertificateExpiry,
+    [ValidateRange(5, 120)][int]$FrameWaitSeconds = 15,
     [switch]$RetainForExpiry,
     [switch]$RequireMemoryIntegrity
 )
@@ -143,6 +144,7 @@ function Test-Frames($instance, [string]$captureDirectory) {
             CaptureKey = $captureKey
             CaptureDirectory = $captureDirectory
             Report = $result
+            FrameWaitSeconds = $FrameWaitSeconds
         }
         foreach ($frame in (Measure-IddSampleFrames @measure -UseFrameCue)) {
             $frame.number = $frame.frameNumber

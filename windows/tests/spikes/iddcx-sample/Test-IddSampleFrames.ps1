@@ -66,21 +66,24 @@ try {
         }
     }
     if ($result.ccdAdapterLuid -ne '0x763727' -or $result.observedDumpTargets.Count -ne 3 -or
-        ($triggers -join ',') -ne '1,2' -or $rechecks.Count -ne 3 -or $rechecks -contains $false) {
+        $triggers.Count -ne 2 -or $triggers[0] -le 0 -or $triggers[1] -ne ($triggers[0] + 1) -or
+        ($result.capturePhases.trigger -join ',') -ne ($triggers -join ',') -or
+        $result.capturePhases[1].filesSeen -ne 5 -or $result.capturePhases[1].dumpsSeen -ne 5 -or
+        $rechecks.Count -ne 3 -or $rechecks -contains $false) {
         throw 'Capture metadata, triggers, or topology checks were lost.'
     }
 
     New-Frame 'S0_Ad7635B8_T1_Frame110_120126_231318.jxr' 'cue-0'
     $rejected = $false
     try {
-        Wait-IddSampleFrame -Window $window -Target $target -CaptureDirectory $fixtureDirectory -CaptureKey 'mock registry' -Report $result -Phase 1 -PreviousFrame $frames[0] -UseFrameCue
+        Wait-IddSampleFrame -Window $window -Target $target -CaptureDirectory $fixtureDirectory -CaptureKey 'mock registry' -Report $result -Phase 1 -Trigger 21 -PreviousFrame $frames[0] -UseFrameCue
     } catch {
         $rejected = $_.Exception.Message -match 'different IddCx dump target'
     }
     if (-not $rejected) { throw 'A copy of the earlier cue under a different dump key passed.' }
 
     [IO.File]::WriteAllText((Join-Path $fixtureDirectory 'S0_Ad763727_T2_Frame101_120126_231318.png'), 'cue-0')
-    $plain = Wait-IddSampleFrame -Window $window -Target $target -CaptureDirectory $fixtureDirectory -CaptureKey 'mock registry' -Report $result -Phase 0
+    $plain = Wait-IddSampleFrame -Window $window -Target $target -CaptureDirectory $fixtureDirectory -CaptureKey 'mock registry' -Report $result -Phase 0 -Trigger 22
     if ($plain.format -ne 'png' -or $plain.dumpAdapterLuid -ne $result.ccdAdapterLuid) {
         throw 'Plain color verification accepted a decoded cue from a different adapter LUID.'
     }
