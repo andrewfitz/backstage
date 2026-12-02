@@ -64,7 +64,7 @@ mod native {
         Ok(())
     }
 
-    fn exercise(output: &mut File) -> io::Result<()> {
+    fn exercise(output: &mut impl Write) -> io::Result<()> {
         if unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) } == 0
         {
             return Err(io::Error::last_os_error());
@@ -148,7 +148,11 @@ mod native {
     }
 
     pub fn run() -> io::Result<()> {
-        let output = std::env::var("BACKSTAGE_FIXTURE_OBSERVATION").map_err(io::Error::other)?;
+        let output = match std::env::var("BACKSTAGE_FIXTURE_OBSERVATION") {
+            Ok(output) => output,
+            Err(std::env::VarError::NotPresent) => return exercise(&mut io::stdout().lock()),
+            Err(error) => return Err(io::Error::other(error)),
+        };
         let handle = usize::from_str_radix(&output, 16).map_err(io::Error::other)?;
         if handle == 0 || handle == usize::MAX {
             return Err(io::Error::other("invalid observation handle"));

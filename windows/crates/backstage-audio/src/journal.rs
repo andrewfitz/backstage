@@ -1,5 +1,6 @@
 use backstage_launch::ProcessIdentity;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashSet, VecDeque};
 use std::fs::{File, OpenOptions, read};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -25,6 +26,8 @@ pub(super) struct Entry {
 pub(super) struct Journal {
     path: PathBuf,
     entries: Vec<Entry>,
+    historical: HashSet<Key>,
+    recovery: VecDeque<Key>,
     // Lock the sidecar for the entire lifetime, including atomic replacements.
     _lock: File,
 }
@@ -50,7 +53,7 @@ impl Journal {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(error) => return Err(error),
         };
-        let mut keys = std::collections::HashSet::new();
+        let mut keys = HashSet::new();
         if entries.iter().any(|entry| {
             entry.before
                 || !entry.written
@@ -58,16 +61,23 @@ impl Journal {
                 || entry.process.created_at == 0
                 || entry.key.endpoint.is_empty()
                 || entry.key.instance.is_empty()
-                || !keys.insert(&entry.key)
+                || !keys.insert(entry.key.clone())
         }) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid audio mute journal",
             ));
         }
+        let recovery = entries
+            .iter()
+            .filter(|entry| entry.pinned_creator)
+            .map(|entry| entry.key.clone())
+            .collect();
         Ok(Self {
             path,
             entries,
+            historical: keys,
+            recovery,
             _lock: lock,
         })
     }
@@ -80,6 +90,27 @@ impl Journal {
         self.entries.iter().any(|entry| entry.key == *key)
     }
 
+    pub fn is_historical(&self, key: &Key) -> bool {
+        self.historical.contains(key)
+    }
+
+    pub fn recovery_count(&self) -> usize {
+        self.recovery.len()
+    }
+
+    pub fn next_recovery(&self) -> Option<Entry> {
+        let key = self.recovery.front()?;
+        self.entries.iter().find(|entry| entry.key == *key).cloned()
+    }
+
+    pub fn advance_recovery(&mut self) {
+        if let Some(key) = self.recovery.pop_front()
+            && self.historical.contains(&key)
+        {
+            self.recovery.push_back(key);
+        }
+    }
+
     pub fn insert(&mut self, entry: Entry) -> io::Result<()> {
         let mut updated = self.entries.clone();
         updated.push(entry);
@@ -89,7 +120,9 @@ impl Journal {
     pub fn remove(&mut self, key: &Key) -> io::Result<()> {
         let mut updated = self.entries.clone();
         updated.retain(|entry| entry.key != *key);
-        self.save(updated)
+        self.save(updated)?;
+        self.historical.remove(key);
+        Ok(())
     }
 
     fn save(&mut self, entries: Vec<Entry>) -> io::Result<()> {

@@ -125,7 +125,7 @@ fn guard_session(
     authority: &impl Fn(ProcessIdentity) -> bool,
     report: &mut Coverage,
 ) -> Result<()> {
-    if session.creator() != process {
+    if session.creator() != process || journal.is_historical(&key) {
         return Ok(());
     }
     let entry = Entry {
@@ -179,6 +179,34 @@ fn restore_session(
         }
     }
     Ok(())
+}
+
+fn recover_batch<S: Session>(
+    journal: &mut Journal,
+    limit: usize,
+    mut find_session: impl FnMut(&Entry) -> Result<Option<S>>,
+) -> Result<RestoreReport> {
+    let mut report = RestoreReport::default();
+    let mut first_error = None;
+    for _ in 0..limit.min(journal.recovery_count()) {
+        let Some(entry) = journal.next_recovery() else {
+            break;
+        };
+        let result = find_session(&entry).and_then(|session| {
+            restore_session(
+                journal,
+                &entry,
+                session.as_ref(),
+                &|process| process == entry.process,
+                &mut report,
+            )
+        });
+        journal.advance_recovery();
+        if let Err(error) = result {
+            first_error.get_or_insert(error);
+        }
+    }
+    first_error.map_or(Ok(report), Err)
 }
 
 #[cfg(test)]

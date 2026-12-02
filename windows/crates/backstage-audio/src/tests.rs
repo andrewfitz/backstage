@@ -1,6 +1,7 @@
 use super::*;
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const PROCESS: ProcessIdentity = ProcessIdentity {
@@ -44,20 +45,21 @@ impl Drop for StateDirectory {
     }
 }
 
+#[derive(Clone)]
 struct FakeSession {
     creator: ProcessIdentity,
-    mute: Cell<bool>,
-    writes: RefCell<Vec<bool>>,
-    fail_write: Cell<bool>,
+    mute: Rc<Cell<bool>>,
+    writes: Rc<RefCell<Vec<bool>>>,
+    fail_write: Rc<Cell<bool>>,
 }
 
 impl Default for FakeSession {
     fn default() -> Self {
         Self {
             creator: PROCESS,
-            mute: Cell::default(),
-            writes: RefCell::default(),
-            fail_write: Cell::default(),
+            mute: Rc::default(),
+            writes: Rc::default(),
+            fail_write: Rc::default(),
         }
     }
 }
@@ -140,6 +142,93 @@ fn recovery_after_uncertain_mute_write_uses_durable_previous_value() {
     assert_eq!(*session.writes.borrow(), [true, false]);
     drop(journal);
     assert!(directory.open().entries().is_empty());
+}
+
+#[test]
+fn restart_recovers_the_surviving_adopted_process_without_current_ownership() {
+    let directory = StateDirectory::new();
+    let survivor = FakeSession::default();
+    let mut before_crash = directory.open();
+    assert_eq!(guard(&mut before_crash, &survivor).unwrap().muted, 1);
+    drop(before_crash);
+
+    let mut restarted = directory.open();
+    assert_eq!(
+        guard(&mut restarted, &survivor).unwrap(),
+        Coverage::default()
+    );
+    let replacement = FakeSession {
+        creator: ProcessIdentity {
+            created_at: PROCESS.created_at + 1,
+            ..PROCESS
+        },
+        ..FakeSession::default()
+    };
+    replacement.mute.set(true);
+    let unresolved = recover_batch(&mut restarted, 1, |entry| {
+        assert_eq!(entry.key, key());
+        assert_eq!(entry.process, PROCESS);
+        Ok(Some(replacement.clone()))
+    })
+    .unwrap();
+    assert_eq!(unresolved.pending, 1);
+    assert!(replacement.writes.borrow().is_empty());
+    assert_eq!(*survivor.writes.borrow(), [true]);
+
+    let exact = recover_batch(&mut restarted, 1, |_| Ok(Some(survivor.clone()))).unwrap();
+    assert_eq!(exact.restored, 1);
+    assert_eq!(*survivor.writes.borrow(), [true, false]);
+    assert!(restarted.entries().is_empty());
+    drop(restarted);
+    assert!(directory.open().entries().is_empty());
+}
+
+#[test]
+fn recovery_rotates_pending_entries_and_leaves_live_guards_muted() {
+    let directory = StateDirectory::new();
+    let blocked_key = key();
+    let recoverable_key = Key {
+        instance: "another historical session".into(),
+        ..key()
+    };
+    let current_key = Key {
+        instance: "live worker session".into(),
+        ..key()
+    };
+    let blocked = FakeSession::default();
+    let recoverable = FakeSession::default();
+    let current = FakeSession::default();
+    let guard_key = |journal: &mut Journal, session: &FakeSession, key| {
+        guard_session(
+            journal,
+            session,
+            key,
+            PROCESS,
+            &|id| id == PROCESS,
+            &mut Coverage::default(),
+        )
+        .unwrap();
+    };
+    let mut journal = directory.open();
+    guard_key(&mut journal, &blocked, blocked_key.clone());
+    guard_key(&mut journal, &recoverable, recoverable_key.clone());
+    drop(journal);
+    let mut journal = directory.open();
+    guard_key(&mut journal, &current, current_key.clone());
+
+    let replay = |journal: &mut Journal| {
+        recover_batch(journal, 1, |entry| {
+            assert_ne!(entry.key, current_key);
+            Ok((entry.key == recoverable_key).then(|| recoverable.clone()))
+        })
+        .unwrap()
+    };
+    assert_eq!(replay(&mut journal).pending, 1);
+    assert_eq!(replay(&mut journal).restored, 1);
+    assert_eq!(replay(&mut journal).pending, 1);
+    assert!(journal.is_historical(&blocked_key));
+    assert!(journal.contains(&current_key));
+    assert_eq!(*current.writes.borrow(), [true]);
 }
 
 #[test]

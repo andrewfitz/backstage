@@ -29,3 +29,13 @@ uses performance counters to verify their ordering around the first window.
 It checks style restoration on release, rejection of invalid versions, process
 identities, machines, and nonexact monitor bounds, and job cleanup after a
 readiness timeout.
+
+The launch crate also exercises the fixture through Backstage's own suspended
+launch and handover code. Use the same disposable desktop and staged native
+fixture. The test creates its own temporary project and opt-in, sends the
+normal protocol, and captures fixture output through standard logging.
+
+```powershell
+$env:BACKSTAGE_E13_FIXTURE_EXE = (Resolve-Path target/debug/examples/fixture.exe).Path
+cargo test --manifest-path ../Cargo.toml --locked -p backstage-launch native_fixture_runs_through_launcher_ready_and_release -- --ignored
+```

@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 mod native;
 #[cfg(windows)]
 pub use native::{
-    AdoptedWindow, AppOwnership, ManagedProcess, WindowRestore, foreground_window, launch_display,
-    order_windows, process_image, process_is_elevated,
+    AdoptedWindow, AppOwnership, CooperativeHook, ManagedProcess, WindowRestore, foreground_window,
+    launch_display, launch_display_guarded, order_windows, process_image, process_is_elevated,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,21 +102,38 @@ pub struct LaunchOptions {
 
 /// The hook transport owns architecture checks, signature verification and acknowledgement.
 pub trait Hook: Send + Sync {
-    /// Recognize a supported unsigned or test-signed executable. Unknown signatures return false.
-    fn eligible(&self, executable: &Path) -> Result<bool, LaunchError>;
-    fn attach(
+    /// Recognize a verified, explicitly opted-in executable under its project root.
+    fn eligible(&self, executable: &Path, project_root: &Path) -> Result<bool, LaunchError>;
+    fn prepare(
         &self,
+        executable: &Path,
+        project_root: &Path,
+        monitor: Monitor,
+        taskbar: bool,
+    ) -> Result<Box<dyn PreparedHook>, LaunchError>;
+}
+
+pub trait PreparedHook {
+    /// Child command-read and acknowledgment-write pipe handles, in that order.
+    fn inherited_handles(&self) -> [usize; 2];
+
+    /// Close the parent's child endpoints, verify the suspended process, and send its request.
+    /// The process handle is borrowed for this call.
+    fn bind(
+        self: Box<Self>,
         process: ProcessIdentity,
         process_handle: usize,
-        thread_handle: usize,
-        monitor: Monitor,
-        options: &LaunchOptions,
     ) -> Result<Box<dyn HookSession>, LaunchError>;
 }
 
 pub trait HookSession: Send {
+    fn wait_ready(
+        &mut self,
+        verify: &dyn Fn() -> Result<(), LaunchError>,
+    ) -> Result<(), LaunchError>;
+    /// Wait for a correlated acknowledgment. Retries may await the original reply only
+    /// after the release command has been sent.
     fn release(&mut self) -> Result<(), LaunchError>;
-    fn restore(&mut self) -> Result<(), LaunchError>;
     /// An implementation that supports several monitors updates the hook's placement target here.
     fn move_to(&mut self, _: Monitor) -> Result<(), LaunchError> {
         Err(LaunchError::Refused(

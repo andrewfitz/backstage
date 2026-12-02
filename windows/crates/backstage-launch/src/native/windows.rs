@@ -722,6 +722,23 @@ pub struct WindowRestore {
     pub ex_style: u32,
 }
 
+fn restore_owner_matches(hwnd: HWND, owner: WindowOwner) -> Result<bool, LaunchError> {
+    let same_thread = || {
+        let mut pid = 0;
+        let thread = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        thread == owner.thread && thread != 0 && pid == owner.process.pid
+    };
+    if !same_thread() {
+        return Ok(false);
+    }
+    let process = match query_process(owner.process.pid) {
+        Ok(process) => process,
+        Err(_) if !same_thread() => return Ok(false),
+        Err(failure) => return Err(failure),
+    };
+    Ok(process_identity(process.raw(), owner.process.pid)? == owner.process && same_thread())
+}
+
 impl WindowRestore {
     /// Restore only the window and owner recorded before sending it backstage.
     pub fn restore(self) -> Result<(), LaunchError> {
@@ -747,7 +764,7 @@ impl WindowRestore {
             process: self.process,
             thread: self.thread,
         };
-        if window_owner(hwnd, None) != Some(owner) {
+        if !restore_owner_matches(hwnd, owner)? {
             return Ok(());
         }
         let current = WindowInfo::read(hwnd, owner)?;
@@ -761,7 +778,34 @@ impl WindowRestore {
         } else {
             current.window.bounds
         };
-        change_window(&current, style, bounds, 0)
+        if bounds != current.window.bounds {
+            return change_window(&current, style, bounds, 0);
+        }
+        if style != current.ex_style {
+            set_style(&current, style)?;
+            let hwnd = current.verify()?;
+            checked(
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        null_mut(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_ASYNCWINDOWPOS
+                            | SWP_NOZORDER
+                            | SWP_NOOWNERZORDER
+                            | SWP_NOACTIVATE
+                            | SWP_NOMOVE
+                            | SWP_NOSIZE
+                            | SWP_FRAMECHANGED,
+                    )
+                },
+                "refresh restored window styles",
+            )?;
+        }
+        Ok(())
     }
 
     pub fn show_if_hidden(self) -> Result<(), LaunchError> {
@@ -770,7 +814,7 @@ impl WindowRestore {
             process: self.process,
             thread: self.thread,
         };
-        if window_owner(hwnd, None) == Some(owner) && unsafe { IsWindowVisible(hwnd) } == 0 {
+        if restore_owner_matches(hwnd, owner)? && unsafe { IsWindowVisible(hwnd) } == 0 {
             change_visibility(hwnd, owner, true)?;
         }
         Ok(())
@@ -994,8 +1038,8 @@ impl Tracker {
         job: Arc<Handle>,
         monitor: Monitor,
         monitor_identity: MonitorIdentity,
-        reveal_first: bool,
         taskbar: bool,
+        permit_reveal: Arc<AtomicBool>,
     ) -> Result<Self, LaunchError> {
         let state = Arc::new(Mutex::new(Tracking {
             monitor,
@@ -1052,7 +1096,8 @@ impl Tracker {
                             break;
                         };
                         if tracking.active
-                            && let Err(error) = tracking.scan(&job, reveal_first, taskbar)
+                            && permit_reveal.load(Ordering::Acquire)
+                            && let Err(error) = tracking.scan(&job, true, taskbar, &|| Ok(()))
                         {
                             // The process tree must not continue when even hiding it has failed.
                             tracking.active = false;
@@ -1076,13 +1121,25 @@ impl Tracker {
             thread: Some(thread),
         };
         setup
-            .recv()
+            .recv_timeout(Duration::from_secs(2))
             .map_err(|_| LaunchError::Invalid("window tracker stopped during setup".into()))??;
         Ok(tracker)
     }
 
     pub fn has_window(&self) -> Result<bool, LaunchError> {
         Ok(self.lock()?.has_window)
+    }
+
+    pub(super) fn place_startup(
+        &self,
+        job: &Handle,
+        taskbar: bool,
+        may_reveal: bool,
+        verify: &dyn Fn() -> Result<(), LaunchError>,
+    ) -> Result<(), LaunchError> {
+        let mut tracking = self.lock()?;
+        verify()?;
+        tracking.scan(job, may_reveal, taskbar, verify)
     }
 
     pub fn lock(&self) -> Result<MutexGuard<'_, Tracking>, LaunchError> {
@@ -1115,15 +1172,42 @@ impl Drop for Tracker {
 pub struct Tracking {
     monitor: Monitor,
     monitor_identity: MonitorIdentity,
-    originals: HashMap<usize, WindowInfo>,
+    originals: HashMap<usize, StyleWrite>,
     hidden: Option<HashMap<usize, WindowOwner>>,
-    seen: HashSet<u32>,
+    seen: HashSet<(u32, u64)>,
     active: bool,
     has_window: bool,
 }
 
+struct StyleWrite {
+    owner: WindowOwner,
+    before: u32,
+    written: u32,
+    bits: u32,
+}
+
+impl StyleWrite {
+    fn record(&mut self, before: u32, written: u32) {
+        let touched = before ^ written;
+        self.before = (self.before & !touched) | (before & touched);
+        self.written = (self.written & !touched) | (written & touched);
+        self.bits |= touched;
+    }
+
+    fn restore(&self, current: u32) -> u32 {
+        let owned = self.bits & !(current ^ self.written);
+        (current & !owned) | (self.before & owned)
+    }
+}
+
 impl Tracking {
-    fn scan(&mut self, job: &Handle, reveal_first: bool, taskbar: bool) -> Result<(), LaunchError> {
+    fn scan(
+        &mut self,
+        job: &Handle,
+        may_reveal: bool,
+        taskbar: bool,
+        verify: &dyn Fn() -> Result<(), LaunchError>,
+    ) -> Result<(), LaunchError> {
         let monitor = self.monitor;
         if self.hidden.is_some()
             || validate_monitor(monitor, false).ok() != Some(self.monitor_identity)
@@ -1135,17 +1219,18 @@ impl Tracking {
             window_owner(*handle as HWND, Some(job)) == Some(original.owner)
         });
         self.has_window = false;
-        for mut info in windows {
+        for info in windows {
             let handle = info.window.hwnd;
-            let first = !self.seen.contains(&info.window.pid);
+            let process = (info.window.pid, info.window.birth);
+            let first = !self.seen.contains(&process);
             let reveal =
-                reveal_first && first && !info.window.visible && !info.window.title.is_empty();
+                may_reveal && first && !info.window.visible && !info.window.title.is_empty();
             if !info.window.visible && !reveal {
                 continue;
             }
             if unsafe { IsIconic(handle as HWND) } != 0 {
                 self.has_window = true;
-                self.seen.insert(info.window.pid);
+                self.seen.insert(process);
                 continue;
             }
             let bounds = fit(
@@ -1153,30 +1238,46 @@ impl Tracking {
                 monitor,
                 !intersects(info.window.bounds, monitor),
             );
-            let style = if reveal_first {
-                managed_style(info.ex_style, taskbar)
-            } else {
-                info.ex_style
-            };
-            if (bounds != info.window.bounds || style != info.ex_style || reveal)
-                && let Err(error) = change_window(
-                    &info,
-                    style,
-                    bounds,
-                    if reveal { SWP_SHOWWINDOW } else { 0 },
-                )
-            {
+            let style = managed_style(info.ex_style, taskbar);
+            let placement = (|| {
+                verify()?;
+                if bounds != info.window.bounds || style != info.ex_style {
+                    // Apply the managed position and style while the first window
+                    // is still hidden. Revalidate again at the separate reveal.
+                    change_window(&info, style, bounds, 0)?;
+                }
+                if reveal {
+                    let positioned = WindowInfo::read(info.verify()?, info.owner)?;
+                    if positioned.window.bounds != bounds
+                        || validate_monitor(monitor, false)? != self.monitor_identity
+                    {
+                        return Err(LaunchError::Refused(
+                            "the hidden window changed before reveal",
+                        ));
+                    }
+                    verify()?;
+                    move_window(&positioned, bounds, SWP_SHOWWINDOW)?;
+                }
+                Ok(())
+            })();
+            if let Err(error) = placement {
                 if window_owner(handle as HWND, Some(job)) != Some(info.owner) {
                     continue;
                 }
                 return Err(error);
             }
             self.has_window = true;
-            self.seen.insert(info.window.pid);
-            if reveal_first {
-                // The first hidden window becomes a regular visible window when released.
-                info.window.visible = true;
-                self.originals.entry(handle).or_insert(info);
+            self.seen.insert(process);
+            if style != info.ex_style {
+                self.originals
+                    .entry(handle)
+                    .or_insert(StyleWrite {
+                        owner: info.owner,
+                        before: 0,
+                        written: 0,
+                        bits: 0,
+                    })
+                    .record(info.ex_style, style);
             }
         }
         Ok(())
@@ -1274,9 +1375,7 @@ impl Tracking {
                 self.originals
                     .get(&info.window.hwnd)
                     .filter(|saved| saved.owner == info.owner)
-                    .map_or(info.ex_style, |saved| {
-                        (info.ex_style & !EX_STYLE_MASK) | (saved.ex_style & EX_STYLE_MASK)
-                    })
+                    .map_or(info.ex_style, |saved| saved.restore(info.ex_style))
             } else {
                 info.ex_style
             };
@@ -1332,6 +1431,30 @@ fn restore_windows(mut error: LaunchError, changed: Vec<WindowInfo>) -> LaunchEr
         }
     }
     error
+}
+
+#[cfg(test)]
+#[test]
+fn tracker_restores_only_style_bits_it_wrote() {
+    let owner = WindowOwner {
+        process: ProcessIdentity {
+            pid: 5,
+            created_at: 7,
+        },
+        thread: 9,
+    };
+    let mut style = StyleWrite {
+        owner,
+        before: 0,
+        written: 0,
+        bits: 0,
+    };
+    style.record(WS_EX_NOACTIVATE, WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW);
+    let after_hook_release_and_user_edit = WS_EX_TOOLWINDOW | WS_EX_APPWINDOW;
+    assert_eq!(
+        style.restore(after_hook_release_and_user_edit),
+        WS_EX_APPWINDOW
+    );
 }
 
 #[cfg(test)]

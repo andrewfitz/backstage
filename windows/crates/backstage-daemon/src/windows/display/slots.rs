@@ -32,6 +32,13 @@ pub(super) struct OwnedDisplay {
     pub(super) plugged: bool,
     pub(super) bounds: Monitor,
     pub(super) version: Option<(u64, u64)>,
+    pending_unplug: Option<PendingUnplug>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingUnplug {
+    Suspend,
+    Close,
 }
 
 struct PolicyInputs {
@@ -237,11 +244,16 @@ impl DisplayBackend {
             (primary, apps, pending)
         };
 
-        let previous = self.host.monitor(slot)?;
+        let previous = if apps.is_empty() {
+            None
+        } else {
+            Some(self.verified_lease(slot)?)
+        };
         let mut moved = Vec::new();
+        let mut unplug_failed = false;
         let migration = (|| {
             if !apps.is_empty() {
-                let primary_monitor = self.host.monitor(primary)?;
+                let destination = self.verified_lease(primary)?;
                 for (id, registered) in apps {
                     let mut transfer = self.transfer_app(id)?;
                     let app = transfer.app();
@@ -249,31 +261,62 @@ impl DisplayBackend {
                         return Err(BackendError::new("app placement changed during close"));
                     }
                     if app.native.live() {
-                        app.native.move_to(primary_monitor)?;
+                        if self.verified_lease(primary)? != destination {
+                            return Err(suspended());
+                        }
+                        app.native.move_to(destination.0)?;
                         app.slot = primary;
                         moved.push((id, transfer));
                     }
                 }
             }
-            if !self.unplug_slot(slot, moved.len(), Some(slot))? {
+            let unplug = self.unplug_slot(slot, moved.len(), Some(slot));
+            // A cleanup failure does not tell us whether the lease survived.
+            unplug_failed = unplug.is_err();
+            if !unplug? {
                 return Err(placement_in_progress());
             }
             Ok(())
         })();
-        if let Err(failure) = migration {
-            let mut rollback = Ok(());
-            for (_, transfer) in &mut moved {
+        if let Err(mut failure) = migration {
+            let mut remaining = Vec::new();
+            for (id, transfer) in &mut moved {
                 let app = transfer.app();
-                let restore = app.native.move_to(previous).map(|()| app.slot = slot);
-                rollback = rollback.and(restore);
+                if !unplug_failed
+                    && let Some(previous) = previous
+                    && self
+                        .verified_lease(slot)
+                        .is_ok_and(|current| current == previous)
+                    && app.native.move_to(previous.0).is_ok()
+                {
+                    app.slot = slot;
+                } else {
+                    remaining.push(id.pid);
+                }
             }
-            return rollback.and(Err(failure));
+            if !remaining.is_empty() {
+                failure.details.insert("moved".into(), json!(remaining));
+                failure.details.insert("movedTo".into(), json!(primary));
+            }
+            return Err(failure);
         }
         self.state()?.slots.remove(&slot);
         Ok(json!({
             "ok": true, "display": slot, "closed": true, "movedTo": primary,
             "moved": moved.iter().map(|(id, _)| id.pid).collect::<Vec<_>>()
         }))
+    }
+
+    fn verified_lease(&self, slot: u32) -> BackendResult<(Monitor, (u64, u64))> {
+        let before = self.host.display_version(slot)?;
+        if !self.host.health()?.allows_pixels() {
+            return Err(suspended());
+        }
+        let monitor = self.host.monitor(slot)?;
+        if self.host.display_version(slot)? != before {
+            return Err(suspended());
+        }
+        Ok((monitor, before))
     }
 
     fn policy_inputs(&self, context: &OperationContext) -> BackendResult<PolicyInputs> {
@@ -332,6 +375,12 @@ impl DisplayBackend {
         console_version: u64,
     ) -> BackendResult<Monitor> {
         let slot = grant.slot;
+        if existing
+            .as_ref()
+            .is_some_and(|record| record.pending_unplug.is_some())
+        {
+            return Err(BackendError::new("display unplug cleanup is pending"));
+        }
         let existing = existing.filter(|record| record.plugged && !grant.create);
         let plugging = existing.is_none();
         if plugging {
@@ -363,6 +412,7 @@ impl DisplayBackend {
             plugged: true,
             bounds: monitor,
             version: None,
+            pending_unplug: None,
         });
         record.plugged = true;
         record.bounds = monitor;
@@ -390,6 +440,12 @@ impl DisplayBackend {
 
     pub(super) fn reap_slots(&self) -> BackendResult<()> {
         let _transition = self.slot_transitions.lock().map_err(lock_error)?;
+        {
+            let state = self.state()?;
+            if !state.pixels_available() || state.slots.is_empty() {
+                return Ok(());
+            }
+        }
         let primary = self.host.primary_slot();
         let wall = wall_epoch();
         let slots = {
@@ -403,11 +459,14 @@ impl DisplayBackend {
                 .slots
                 .iter_mut()
                 .filter_map(|(&slot, record)| {
-                    if slot == primary {
-                        return None;
-                    }
                     if used.contains(&slot) {
                         record.last_used = Instant::now();
+                        return None;
+                    }
+                    if record.pending_unplug == Some(PendingUnplug::Close) {
+                        return (!pending.contains(&slot)).then_some(slot);
+                    }
+                    if slot == primary {
                         return None;
                     }
                     let reserved = record
@@ -555,7 +614,9 @@ impl DisplayBackend {
             state
                 .slots
                 .iter()
-                .filter_map(|(&slot, record)| record.plugged.then_some(slot))
+                .filter_map(|(&slot, record)| {
+                    (record.plugged || record.pending_unplug.is_some()).then_some(slot)
+                })
                 .collect::<Vec<_>>()
         };
         for slot in slots {
@@ -571,6 +632,12 @@ impl DisplayBackend {
         let leases = self.state()?.slots.clone();
         let mut monitors = BTreeMap::new();
         for (slot, record) in leases {
+            if record.pending_unplug.is_some() && !self.unplug_slot(slot, 0, None)? {
+                return Err(placement_in_progress());
+            }
+            if record.pending_unplug == Some(PendingUnplug::Close) {
+                continue;
+            }
             let monitor = if record.plugged {
                 self.host.monitor(slot)?
             } else {
@@ -600,6 +667,9 @@ impl DisplayBackend {
         let mut changed = BTreeMap::new();
         let mut monitors = BTreeMap::new();
         for (slot, record) in leases {
+            if record.pending_unplug == Some(PendingUnplug::Close) {
+                continue;
+            }
             let monitor = self.host.monitor(slot)?;
             let version = self.host.display_version(slot)?;
             if !record.plugged || monitor != record.bounds {
@@ -698,10 +768,23 @@ impl DisplayBackend {
         let result = self.host.unplug(slot);
         let mut state = self.state()?;
         state.unplugging = false;
-        if result.is_err()
-            && let Some(record) = state.slots.get_mut(&slot)
-        {
-            record.plugged = true;
+        if let Some(record) = state.slots.get_mut(&slot) {
+            record.version = None;
+            if result.is_err() {
+                // The driver may have removed the lease before later cleanup
+                // failed. Retain the cleanup obligation without publishing it.
+                if record.pending_unplug.is_none() {
+                    record.pending_unplug = Some(if own_placement.is_some() {
+                        PendingUnplug::Close
+                    } else {
+                        PendingUnplug::Suspend
+                    });
+                }
+            } else if record.pending_unplug == Some(PendingUnplug::Close) {
+                state.slots.remove(&slot);
+            } else {
+                record.pending_unplug = None;
+            }
         }
         result.map(|()| true)
     }
@@ -746,7 +829,9 @@ mod tests {
         console: AtomicBool,
         version: AtomicU64,
         lease_version: AtomicU64,
+        primary_calls: AtomicU64,
         fail_secondary: AtomicBool,
+        fail_unplug_after_remove: AtomicBool,
         slots: Mutex<std::collections::BTreeMap<u32, Monitor>>,
     }
 
@@ -775,6 +860,7 @@ mod tests {
             Ok(vec![1, 8])
         }
         fn primary_slot(&self) -> u32 {
+            self.primary_calls.fetch_add(1, Ordering::AcqRel);
             1
         }
 
@@ -817,6 +903,9 @@ mod tests {
 
         fn unplug(&self, slot: u32) -> BackendResult<()> {
             self.slots.lock().unwrap().remove(&slot);
+            if self.fail_unplug_after_remove.swap(false, Ordering::AcqRel) {
+                return Err(BackendError::new("simulated cleanup failure after unplug"));
+            }
             Ok(())
         }
 
@@ -845,6 +934,81 @@ mod tests {
         ) -> BackendResult<Box<dyn ManagedAudio>> {
             panic!("this test does not change audio")
         }
+    }
+
+    #[test]
+    fn close_cleanup_failure_does_not_republish_or_replug_the_removed_lease() {
+        let home = tempfile::tempdir().unwrap();
+        let host = Arc::new(Host::default());
+        host.console.store(true, Ordering::Release);
+        let backend = DisplayBackend::new(home.path().into(), host.clone(), None).unwrap();
+        let mut context = OperationContext {
+            session: "agent".into(),
+            ..Default::default()
+        };
+        context
+            .settings
+            .insert("BACKSTAGE_EXTRA_DISPLAYS".into(), "8".into());
+        let owner = AppOwner::Agent(context.session.clone());
+        backend
+            .reserve(Some(DisplayRequest::New), &context, &owner)
+            .unwrap();
+        let argv = vec!["close-display".into(), "8".into()];
+        let args = Args::parse(&argv).unwrap();
+        let request = CommandRequest {
+            context,
+            command: "close-display".into(),
+            argv,
+            targets: Vec::new(),
+            display: Some(8),
+        };
+
+        host.fail_unplug_after_remove.store(true, Ordering::Release);
+        let failure = backend.close_display(&request, &args).unwrap_err();
+        assert_eq!(failure.error, "simulated cleanup failure after unplug");
+        assert!(host.monitor(8).is_err());
+        {
+            let state = backend.state().unwrap();
+            let slot = &state.slots[&8];
+            assert!(!slot.plugged);
+            assert!(slot.version.is_none());
+            assert!(slot.pending_unplug == Some(PendingUnplug::Close));
+        }
+        assert!(
+            backend
+                .reserve(Some(DisplayRequest::Existing(8)), &request.context, &owner)
+                .is_err()
+        );
+        assert!(host.monitor(8).is_err());
+        backend.reconcile_slots().unwrap();
+        backend.reap_slots().unwrap();
+        assert!(!backend.state().unwrap().slots.contains_key(&8));
+        assert!(host.monitor(8).is_err());
+    }
+
+    #[test]
+    fn idle_reaping_skips_driver_discovery_for_empty_and_suspended_state() {
+        let home = tempfile::tempdir().unwrap();
+        let host = Arc::new(Host::default());
+        host.console.store(true, Ordering::Release);
+        let backend = DisplayBackend::new(home.path().into(), host.clone(), None).unwrap();
+        for _ in 0..5 {
+            backend.reap_slots().unwrap();
+        }
+        assert_eq!(host.primary_calls.load(Ordering::Acquire), 0);
+
+        let context = OperationContext {
+            session: "agent".into(),
+            ..Default::default()
+        };
+        let owner = AppOwner::Agent(context.session.clone());
+        backend.reserve(None, &context, &owner).unwrap();
+        backend.state().unwrap().suspension.resume_failed();
+        let after_reserve = host.primary_calls.load(Ordering::Acquire);
+        for _ in 0..5 {
+            backend.reap_slots().unwrap();
+        }
+        assert_eq!(host.primary_calls.load(Ordering::Acquire), after_reserve);
     }
 
     #[test]

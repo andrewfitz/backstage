@@ -2,6 +2,8 @@
 
 use std::{
     collections::BTreeSet,
+    fs,
+    io::{self, Write},
     path::Path,
     sync::{
         Arc,
@@ -9,7 +11,7 @@ use std::{
         mpsc::{self, SyncSender, TrySendError},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use backstage_audio::Audio;
@@ -20,6 +22,8 @@ use crate::windows::display::{AudioScope, ManagedAudio};
 
 const QUEUE_CAPACITY: usize = 16;
 const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
+const RECOVERY_INTERVAL: Duration = Duration::from_secs(2);
+const RECOVERY_BATCH: usize = 8;
 
 #[derive(Clone)]
 pub(super) struct AudioAdapter {
@@ -54,6 +58,14 @@ impl AudioAdapter {
         thread::Builder::new()
             .name("backstage-wasapi".into())
             .spawn(move || {
+                if let Some(parent) = journal_path
+                    .parent()
+                    .filter(|path| !path.as_os_str().is_empty())
+                    && let Err(error) = fs::create_dir_all(parent)
+                {
+                    let _ = ready.send(Err(audio_error(error)));
+                    return;
+                }
                 let mut audio = match Audio::open(journal_path) {
                     Ok(audio) => audio,
                     Err(error) => {
@@ -64,9 +76,32 @@ impl AudioAdapter {
                 if ready.send(Ok(())).is_err() {
                     return;
                 }
-                for request in pending {
-                    let result = request.run(&mut audio);
-                    let _ = request.reply.send(result);
+                let mut next_recovery = Instant::now();
+                let mut last_error = None;
+                loop {
+                    if Instant::now() >= next_recovery {
+                        let error = audio
+                            .recover_pending(RECOVERY_BATCH)
+                            .err()
+                            .map(|error| error.to_string());
+                        if error != last_error
+                            && let Some(error) = error.as_deref()
+                        {
+                            let _ = writeln!(io::stderr().lock(), "WASAPI audio recovery: {error}");
+                        }
+                        last_error = error;
+                        next_recovery = Instant::now() + RECOVERY_INTERVAL;
+                    }
+                    match pending
+                        .recv_timeout(next_recovery.saturating_duration_since(Instant::now()))
+                    {
+                        Ok(request) => {
+                            let result = request.run(&mut audio);
+                            let _ = request.reply.send(result);
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => (),
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
                 }
             })
             .map_err(audio_error)?;

@@ -185,7 +185,8 @@ impl Session for WasapiSession {
         if unsafe { volume.GetMute()? }.as_bool() != expected {
             return Ok(Change::Changed);
         }
-        if !authority(entry.process) || !self.creator.is_alive() {
+        if !self.eligible(entry.process, &entry.key.instance, authority) || !self.creator.is_alive()
+        {
             return Ok(Change::Unavailable);
         }
         unsafe { volume.SetMute(value, &MUTE_CONTEXT)? };
@@ -376,7 +377,8 @@ pub struct Audio {
 impl Audio {
     /// Open a journal in the daemon's private state directory and discover
     /// active render endpoints. The parent directory must already exist.
-    /// The caller should attempt recovery before starting new guard passes.
+    /// The caller should start replaying historical entries with
+    /// `recover_pending` before running new guard passes.
     pub fn open(journal_path: impl AsRef<Path>) -> Result<Self> {
         let journal = Journal::open(journal_path.as_ref())?;
         let apartment = Apartment::new()?;
@@ -393,6 +395,22 @@ impl Audio {
         };
         audio.refresh()?;
         Ok(audio)
+    }
+
+    /// Replay at most `limit` exact mute records opened from the previous
+    /// controller. Entries admitted by this controller cannot enter this pass.
+    /// Unavailable processes, sessions, or endpoints remain in the journal.
+    pub fn recover_pending(&mut self, limit: usize) -> Result<RestoreReport> {
+        if limit == 0 || self.journal.recovery_count() == 0 {
+            return Ok(RestoreReport::default());
+        }
+        self.refresh()?;
+        let endpoints = &self.endpoints;
+        recover_batch(&mut self.journal, limit, |entry| {
+            endpoints
+                .get(&entry.key.endpoint)
+                .map_or(Ok(None), |endpoint| endpoint.find_recovery_session(entry))
+        })
     }
 
     /// Enumerate active endpoints, consume session notifications, and apply
@@ -445,9 +463,9 @@ impl Audio {
         Ok(report)
     }
 
-    /// Restore eligible entries for one process, or all entries when the
-    /// process is omitted. A pending entry can be retried without an audio
-    /// write until both the exact session and its owner can be revalidated.
+    /// Restore eligible entries created by this controller for one process,
+    /// or all such entries when the process is omitted. A pending entry can
+    /// be retried until both the exact session and its owner can be revalidated.
     /// The release authority can cover previously owned process identities
     /// after their window disappears. It authorizes only journaled undo.
     pub fn restore(
@@ -472,7 +490,10 @@ impl Audio {
             .journal
             .entries()
             .iter()
-            .filter(|entry| process.is_none_or(|process| process == entry.process))
+            .filter(|entry| {
+                !self.journal.is_historical(&entry.key)
+                    && process.is_none_or(|process| process == entry.process)
+            })
             .cloned()
             .collect::<Vec<_>>();
         if entries.is_empty() {

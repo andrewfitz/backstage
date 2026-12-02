@@ -63,7 +63,7 @@ impl Daemon {
                     })
                     .map(target)
                     .collect();
-                let result = self.execute(
+                let mut result = self.execute(
                     mode,
                     CommandRequest {
                         context,
@@ -73,11 +73,22 @@ impl Daemon {
                         display,
                     },
                     cancellation,
-                )?;
-                if args.command == "close-display" && result_ok(&result) {
-                    self.record_rehomes(&targets, &result)?;
+                );
+                if args.command == "close-display" {
+                    match &mut result {
+                        Ok(result) if result_ok(result) => self.record_rehomes(&targets, result)?,
+                        Err(failure) => {
+                            if let Err(registry) = self.record_rehomes(&targets, &failure.as_json())
+                            {
+                                failure
+                                    .details
+                                    .insert("registryError".into(), json!(registry.error));
+                            }
+                        }
+                        Ok(_) => {}
+                    }
                 }
-                result
+                result?
             }
             "screenshot" if args.has("full") => {
                 self.full_screenshot(args, request, context, cancellation)?

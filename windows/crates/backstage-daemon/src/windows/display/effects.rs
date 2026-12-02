@@ -518,6 +518,16 @@ impl UserWindowJournal {
         *self = updated;
         Ok(())
     }
+
+    fn restore_owned(&self, path: &Path) -> BackendResult<()> {
+        self.before
+            .restore_if_owned(self.written)
+            .map_err(launch_error)?;
+        if self.hidden {
+            self.before.show_if_hidden().map_err(launch_error)?;
+        }
+        remove_file(path)
+    }
 }
 
 pub(super) struct UserWindow {
@@ -600,12 +610,16 @@ impl UserWindow {
     }
 
     fn refresh(&mut self) -> BackendResult<()> {
-        self.current.written = self.window.current_record().map_err(launch_error)?;
+        // Move and resize write geometry only. A later user style edit remains theirs.
+        self.current.written.bounds = self.window.current_record().map_err(launch_error)?.bounds;
         write_json(&self.journal, &self.current).map_err(error)
     }
 
     pub(super) fn set_visible(&mut self, visible: bool) -> BackendResult<()> {
         if !visible && !self.current.hidden {
+            if !self.window.window().map_err(launch_error)?.visible {
+                return Ok(());
+            }
             self.current
                 .record_hidden(&self.journal, true)
                 .map_err(error)?;
@@ -623,6 +637,10 @@ impl UserWindow {
         self.window.restore().map_err(launch_error)?;
         self.set_visible(true)?;
         self.clear_journal()
+    }
+
+    pub(super) fn restore_owned(&mut self) -> BackendResult<()> {
+        self.current.restore_owned(&self.journal)
     }
 
     pub(super) fn clear_journal(&mut self) -> BackendResult<()> {
@@ -659,14 +677,7 @@ pub(super) fn restore_journals(home: &Path) -> BackendResult<()> {
             continue;
         }
         if let Some(entry) = read_json::<UserWindowJournal>(&path).map_err(error)? {
-            entry
-                .before
-                .restore_if_owned(entry.written)
-                .map_err(launch_error)?;
-            if entry.hidden {
-                entry.before.show_if_hidden().map_err(launch_error)?;
-            }
-            remove_file(&path)?;
+            entry.restore_owned(&path)?;
         }
     }
     Ok(())
@@ -682,6 +693,106 @@ fn covers(window: Monitor, output: Monitor) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a private signed-in Windows desktop"]
+    fn automatic_restore_preserves_later_user_geometry_and_visibility() {
+        use std::ptr::null_mut;
+        use windows_sys::{
+            Win32::{
+                Foundation::HWND,
+                UI::WindowsAndMessaging::{
+                    CreateWindowExW, DestroyWindow, SW_HIDE, SWP_NOACTIVATE, SWP_NOZORDER,
+                    SetWindowPos, ShowWindow, WS_CAPTION, WS_EX_NOACTIVATE, WS_POPUP, WS_VISIBLE,
+                },
+            },
+            core::w,
+        };
+
+        struct FixtureWindow(HWND);
+        impl Drop for FixtureWindow {
+            fn drop(&mut self) {
+                unsafe { DestroyWindow(self.0) };
+            }
+        }
+
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!("Backstage automatic restore test"),
+                WS_CAPTION | WS_POPUP | WS_VISIBLE,
+                16,
+                16,
+                240,
+                100,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            )
+        };
+        assert!(!hwnd.is_null());
+        let _window = FixtureWindow(hwnd);
+        let window = AdoptedWindow::prepare(hwnd as usize).unwrap();
+        let before = window.journal_record();
+
+        let place = |x, y, width, height| {
+            assert_ne!(
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        null_mut(),
+                        x,
+                        y,
+                        width,
+                        height,
+                        SWP_NOACTIVATE | SWP_NOZORDER,
+                    )
+                },
+                0
+            );
+        };
+        place(80, 80, 240, 100);
+        let written = window.current_record().unwrap();
+        assert_ne!(written.bounds, before.bounds);
+        let home = tempfile::tempdir().unwrap();
+        let journal = window_journal_dir(home.path()).join("restore.json");
+        let current = UserWindowJournal {
+            before,
+            written,
+            hidden: false,
+        };
+        write_json(&journal, &current).unwrap();
+        let mut attachment = UserWindow {
+            window,
+            journal,
+            current,
+        };
+
+        place(120, 140, 330, 160);
+        unsafe { ShowWindow(hwnd, SW_HIDE) };
+        let user_bounds = attachment.window().unwrap().bounds;
+        attachment.set_visible(false).unwrap();
+        assert!(!attachment.current.hidden);
+
+        let mut app = super::super::DisplayApp {
+            owner: AppOwner::User,
+            slot: 1,
+            registered: Instant::now(),
+            native: super::super::NativeApp::User(attachment),
+            audio: None,
+        };
+        app.restore_for_shutdown().unwrap();
+        let actual = app.native.windows().unwrap().pop().unwrap();
+        assert_eq!(actual.bounds, user_bounds);
+        assert!(!actual.visible);
+        assert!(
+            !window_journal_dir(home.path())
+                .join("restore.json")
+                .exists()
+        );
+    }
 
     #[test]
     fn failed_visibility_journal_write_does_not_mark_the_window_hidden() {
