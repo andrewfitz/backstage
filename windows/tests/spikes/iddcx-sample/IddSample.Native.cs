@@ -1,0 +1,406 @@
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Drawing;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Windows.Forms;
+
+namespace BackstageE0
+{
+    public static class Native
+    {
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool IsWow64Process2(IntPtr process, out ushort processMachine, out ushort nativeMachine);
+
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr GetCurrentProcess();
+
+        [DllImport("kernel32.dll")]
+        public static extern uint WTSGetActiveConsoleSessionId();
+
+        [DllImport("ntdll.dll")]
+        private static extern int NtQuerySystemInformation(int type, [In, Out] uint[] info, uint length, out uint resultLength);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
+
+        [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool GetUserObjectInformation(IntPtr desktop, int index, StringBuilder name,
+            uint bytes, out uint needed);
+
+        [DllImport("user32.dll")]
+        private static extern bool CloseDesktop(IntPtr desktop);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+
+        [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool SetupCopyOEMInf(string inf, string source, uint mediaType, uint style,
+            StringBuilder destination, uint destinationSize, IntPtr requiredSize, IntPtr destinationComponent);
+
+        public static bool IsNativeArm64()
+        {
+            ushort process, native;
+            if (!IsWow64Process2(GetCurrentProcess(), out process, out native))
+                throw new Win32Exception();
+            return process == 0 && native == 0xaa64;
+        }
+
+        public static uint CodeIntegrityOptions()
+        {
+            const int systemCodeIntegrityInformation = 103;
+            uint[] info = { 8, 0 };
+            uint returned;
+            int status = NtQuerySystemInformation(systemCodeIntegrityInformation, info, 8, out returned);
+            if (status != 0 || returned != 8)
+                throw new InvalidOperationException("Cannot read runtime Code Integrity. NTSTATUS " + status.ToString("X8"));
+            return info[1];
+        }
+
+        public static string InputDesktopName()
+        {
+            const uint desktopReadObjects = 1;
+            const int objectName = 2;
+            IntPtr desktop = OpenInputDesktop(0, false, desktopReadObjects);
+            if (desktop == IntPtr.Zero)
+                throw new Win32Exception();
+            try
+            {
+                var name = new StringBuilder(256);
+                uint needed;
+                if (!GetUserObjectInformation(desktop, objectName, name, 512, out needed))
+                    throw new Win32Exception();
+                return name.ToString();
+            }
+            finally { CloseDesktop(desktop); }
+        }
+
+        public static string StagePackage(string inf)
+        {
+            const uint sourceIsDirectory = 1;
+            const uint noOverwrite = 8;
+            var destination = new StringBuilder(1024);
+            if (!SetupCopyOEMInf(inf, null, sourceIsDirectory, noOverwrite, destination, 1024,
+                    IntPtr.Zero, IntPtr.Zero))
+                throw new Win32Exception();
+            return System.IO.Path.GetFileName(destination.ToString());
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Luid
+        {
+            public uint Low;
+            public int High;
+
+            public ulong Value { get { return ((ulong)(uint)High << 32) | Low; } }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct PathSource
+        {
+            public Luid Adapter;
+            public uint Id, ModeIndex, Status;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct PathTarget
+        {
+            public Luid Adapter;
+            public uint Id, ModeIndex, Technology, Rotation, Scaling;
+            public uint RateNumerator, RateDenominator, ScanlineOrder, Available, Status;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct DisplayPath
+        {
+            public PathSource Source;
+            public PathTarget Target;
+            public uint Flags;
+        }
+
+        [StructLayout(LayoutKind.Explicit, Size = 64)]
+        private struct DisplayMode
+        {
+            [FieldOffset(0)] public uint InfoType;
+            [FieldOffset(16)] public uint Width;
+            [FieldOffset(20)] public uint Height;
+            [FieldOffset(28)] public int X;
+            [FieldOffset(32)] public int Y;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct DeviceInfoHeader
+        {
+            public uint Type, Size;
+            public Luid Adapter;
+            public uint Id;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct AdapterName
+        {
+            public DeviceInfoHeader Header;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string Path;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct TargetBaseType
+        {
+            public DeviceInfoHeader Header;
+            public uint Technology;
+        }
+
+        [DllImport("user32.dll")]
+        private static extern int GetDisplayConfigBufferSizes(uint flags, out uint paths, out uint modes);
+
+        [DllImport("user32.dll")]
+        private static extern int QueryDisplayConfig(uint flags, ref uint pathCount, [Out] DisplayPath[] paths,
+            ref uint modeCount, [Out] DisplayMode[] modes, IntPtr topology);
+
+        [DllImport("user32.dll")]
+        private static extern int DisplayConfigGetDeviceInfo(ref AdapterName name);
+
+        [DllImport("user32.dll")]
+        private static extern int DisplayConfigGetDeviceInfo(ref TargetBaseType target);
+
+        public sealed class Target
+        {
+            public ulong AdapterLuid { get; internal set; }
+            public string AdapterPath { get; internal set; }
+            public uint TargetId { get; internal set; }
+            public uint BaseTechnology { get; internal set; }
+            public Rectangle Bounds { get; internal set; }
+            public bool IsCloned { get; internal set; }
+        }
+
+        private static string GetAdapterPath(Luid adapter)
+        {
+            var name = new AdapterName();
+            name.Header.Type = 4; // DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME
+            name.Header.Size = (uint)Marshal.SizeOf(typeof(AdapterName));
+            name.Header.Adapter = adapter;
+            int error = DisplayConfigGetDeviceInfo(ref name);
+            if (error != 0)
+                throw new Win32Exception(error, "Cannot read display adapter name.");
+            return name.Path;
+        }
+
+        private static uint GetBaseTechnology(PathTarget path)
+        {
+            var target = new TargetBaseType();
+            target.Header.Type = 6; // DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_BASE_TYPE
+            target.Header.Size = (uint)Marshal.SizeOf(typeof(TargetBaseType));
+            target.Header.Adapter = path.Adapter;
+            target.Header.Id = path.Id;
+            int error = DisplayConfigGetDeviceInfo(ref target);
+            if (error != 0)
+                throw new Win32Exception(error, "Cannot read display target technology.");
+            return target.Technology;
+        }
+
+        public static Target[] ActiveTargets()
+        {
+            const uint onlyActivePaths = 2;
+            const uint sourceMode = 1;
+            const int insufficientBuffer = 122;
+            for (int attempt = 0; attempt < 5; attempt++)
+            {
+                uint pathCount, modeCount;
+                int error = GetDisplayConfigBufferSizes(onlyActivePaths, out pathCount, out modeCount);
+                if (error != 0)
+                    throw new Win32Exception(error, "Cannot size the active display paths.");
+                var paths = new DisplayPath[pathCount];
+                var modes = new DisplayMode[modeCount];
+                error = QueryDisplayConfig(onlyActivePaths, ref pathCount, paths, ref modeCount, modes, IntPtr.Zero);
+                if (error == insufficientBuffer)
+                    continue;
+                if (error != 0)
+                    throw new Win32Exception(error, "Cannot query the active display paths.");
+
+                var targets = new List<Target>();
+                for (int i = 0; i < pathCount; i++)
+                {
+                    DisplayPath path = paths[i];
+                    if (path.Source.ModeIndex >= modeCount || modes[path.Source.ModeIndex].InfoType != sourceMode)
+                        throw new InvalidOperationException("Active path has no source mode.");
+                    DisplayMode mode = modes[path.Source.ModeIndex];
+                    bool cloned = false;
+                    for (int j = 0; j < pathCount; j++)
+                    {
+                        PathSource other = paths[j].Source;
+                        bool sameSource = other.Adapter.Value == path.Source.Adapter.Value && other.Id == path.Source.Id;
+                        bool samePosition = other.ModeIndex < modeCount && modes[other.ModeIndex].InfoType == sourceMode &&
+                            modes[other.ModeIndex].X == mode.X && modes[other.ModeIndex].Y == mode.Y;
+                        if (j != i && (sameSource || samePosition))
+                            cloned = true;
+                    }
+                    targets.Add(new Target
+                    {
+                        AdapterLuid = path.Target.Adapter.Value,
+                        AdapterPath = GetAdapterPath(path.Target.Adapter),
+                        TargetId = path.Target.Id,
+                        BaseTechnology = GetBaseTechnology(path.Target),
+                        Bounds = new Rectangle(mode.X, mode.Y, checked((int)mode.Width), checked((int)mode.Height)),
+                        IsCloned = cloned
+                    });
+                }
+                return targets.ToArray();
+            }
+            throw new InvalidOperationException("Display topology did not stabilize.");
+        }
+    }
+
+    public sealed class SampleDevice : IDisposable
+    {
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct CreateInfo
+        {
+            public uint Size;
+            [MarshalAs(UnmanagedType.LPWStr)] public string Instance;
+            public IntPtr HardwareIds, CompatibleIds, ContainerId;
+            public uint Capabilities;
+            [MarshalAs(UnmanagedType.LPWStr)] public string Description;
+            public IntPtr Location, SecurityDescriptor;
+        }
+
+        [UnmanagedFunctionPointer(CallingConvention.Winapi, CharSet = CharSet.Unicode)]
+        private delegate void CreationCallback(IntPtr handle, int result, IntPtr context,
+            [MarshalAs(UnmanagedType.LPWStr)] string instance);
+
+        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern int SwDeviceCreate(string enumerator, string parent, ref CreateInfo info,
+            uint count, IntPtr properties, CreationCallback callback, IntPtr context, out IntPtr device);
+
+        [DllImport("cfgmgr32.dll")]
+        private static extern void SwDeviceClose(IntPtr handle);
+
+        private IntPtr handle;
+        private CreationCallback creationCallback;
+
+        public string InstanceId { get; private set; }
+
+        public SampleDevice()
+        {
+            using (var created = new ManualResetEvent(false))
+            {
+                int outcome = 0;
+                creationCallback = (device, result, context, instance) =>
+                {
+                    outcome = result;
+                    InstanceId = instance;
+                    created.Set();
+                };
+
+                IntPtr hardwareIds = Marshal.StringToHGlobalUni("IddSampleDriver\0");
+                try
+                {
+                    var info = new CreateInfo();
+                    info.Size = (uint)Marshal.SizeOf(typeof(CreateInfo));
+                    info.Instance = Guid.NewGuid().ToString("N");
+                    info.HardwareIds = hardwareIds;
+                    info.CompatibleIds = hardwareIds;
+                    info.Capabilities = 1 | 2 | 8; // Removable, SilentInstall, DriverRequired
+                    info.Description = "Backstage E0 Microsoft IddCx sample";
+                    Marshal.ThrowExceptionForHR(SwDeviceCreate("BackstageE0Idd", @"HTREE\ROOT\0",
+                        ref info, 0, IntPtr.Zero, creationCallback, IntPtr.Zero, out handle));
+                    if (!created.WaitOne(TimeSpan.FromSeconds(20)))
+                        throw new TimeoutException("Windows did not enumerate the IddCx software device.");
+                    Marshal.ThrowExceptionForHR(outcome);
+                    if (String.IsNullOrEmpty(InstanceId))
+                        throw new InvalidOperationException("PnP returned no device instance ID.");
+                }
+                catch
+                {
+                    Dispose();
+                    throw;
+                }
+                finally { Marshal.FreeHGlobal(hardwareIds); }
+            }
+        }
+
+        public void Dispose()
+        {
+            if (handle == IntPtr.Zero)
+                return;
+            SwDeviceClose(handle);
+            handle = IntPtr.Zero;
+            GC.KeepAlive(creationCallback);
+            creationCallback = null;
+        }
+    }
+
+    public sealed class PatternWindow : Form
+    {
+        public const int Offset = 64;
+        public const int Edge = 256;
+
+        private static readonly Color[] first = { Color.Red, Color.Lime, Color.Blue, Color.White };
+        private static readonly Color[] second = { Color.Aqua, Color.Fuchsia, Color.Yellow, Color.Black };
+        private int phase, tick;
+
+        public PatternWindow(Rectangle display)
+        {
+            Text = "Backstage E0 IddCx frame pattern";
+            AutoScaleMode = AutoScaleMode.None;
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            ShowInTaskbar = false;
+            TopMost = true;
+            DoubleBuffered = true;
+            Bounds = new Rectangle(display.X + Offset, display.Y + Offset, Edge, Edge);
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams parameters = base.CreateParams;
+                parameters.ExStyle |= 0x08000000; // WS_EX_NOACTIVATE
+                return parameters;
+            }
+        }
+
+        public void PaintFrame(int newPhase)
+        {
+            phase = newPhase;
+            tick++;
+            Refresh();
+            Application.DoEvents();
+        }
+
+        protected override void OnPaint(PaintEventArgs args)
+        {
+            Color[] colors = phase == 0 ? first : second;
+            for (int i = 0; i < colors.Length; i++)
+            {
+                using (var brush = new SolidBrush(colors[i]))
+                    args.Graphics.FillRectangle(brush, (i % 2) * Edge / 2, (i / 2) * Edge / 2, Edge / 2, Edge / 2);
+            }
+            // Keep desktop composition active while each phase is sampled.
+            args.Graphics.FillRectangle(tick % 2 == 0 ? Brushes.Black : Brushes.White, 8, 8, 24, 24);
+        }
+
+        public static bool IsPattern(string png, int phase, int width, int height)
+        {
+            using (var image = new Bitmap(png))
+            {
+                if (image.Width != width || image.Height != height)
+                    return false;
+                Color[] colors = phase == 0 ? first : second;
+                for (int i = 0; i < colors.Length; i++)
+                {
+                    Color pixel = image.GetPixel(Offset + ((i % 2) * 2 + 1) * Edge / 4,
+                        Offset + ((i / 2) * 2 + 1) * Edge / 4);
+                    if (Math.Abs(pixel.R - colors[i].R) > 12 || Math.Abs(pixel.G - colors[i].G) > 12 ||
+                        Math.Abs(pixel.B - colors[i].B) > 12)
+                        return false;
+                }
+                return true;
+            }
+        }
+    }
+}
