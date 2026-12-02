@@ -23,6 +23,7 @@ pub struct TraySnapshot {
     pub isolated: Availability,
     pub keep_in_tray: bool,
     pub can_install_display_driver: bool,
+    pub default_home: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
