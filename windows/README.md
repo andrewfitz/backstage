@@ -16,11 +16,19 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\Invoke-E
 powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\Invoke-EwdkBuild.ps1 -Architecture x64
 ```
 
-Run formatting, builds and unit tests in the matching EWDK environments. Use `-BuildOnly` when the host cannot run the target's executables.
+Run formatting, builds and unit tests in a medium-integrity PowerShell session on the signed-in Windows console with the matching EWDK environment. Use `-BuildOnly` from an elevated session or when the host cannot run the target's executables.
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\Test-Backstage.ps1 -Architecture ARM64
 powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\Test-Backstage.ps1 -Architecture x64
+```
+
+The native IPC roundtrip and cancellation tests require an unelevated token. Run the separate elevated-server refusal test explicitly in an elevated test guest. For ARM64, use:
+
+```powershell
+. .\scripts\EwdkEnvironment.ps1
+Initialize-EwdkSdk -Architecture ARM64
+cargo +stable test --locked --target aarch64-pc-windows-msvc -p backstage-ipc windows::tests::refuses_elevated_server -- --ignored --exact
 ```
 
 For offline conformance, install `../conformance/requirements.txt` into a Python environment and add `-Conformance`. Use `-Python` with that environment's Python executable if it differs from the one on `PATH`. See the [shared conformance guide](../conformance/README.md) for live suites.
