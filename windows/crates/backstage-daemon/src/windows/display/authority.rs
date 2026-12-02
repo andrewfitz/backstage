@@ -534,6 +534,105 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a private signed-in Windows desktop"]
+    fn live_window_move_revokes_scope_with_same_identity_and_lease() {
+        use super::super::{NativeApp, effects::UserWindow};
+        use std::ptr::null_mut;
+        use windows_sys::{
+            Win32::{
+                Foundation::HWND,
+                UI::WindowsAndMessaging::{
+                    CreateWindowExW, DestroyWindow, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+                    SetWindowPos, WS_CAPTION, WS_EX_NOACTIVATE, WS_POPUP, WS_VISIBLE,
+                },
+            },
+            core::w,
+        };
+
+        struct FixtureWindow(HWND);
+        impl Drop for FixtureWindow {
+            fn drop(&mut self) {
+                unsafe { DestroyWindow(self.0) };
+            }
+        }
+
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!("Backstage placement scope test"),
+                WS_CAPTION | WS_POPUP | WS_VISIBLE,
+                16,
+                16,
+                240,
+                80,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            )
+        };
+        assert!(!hwnd.is_null());
+        let _window = FixtureWindow(hwnd);
+        let host = Arc::new(Host {
+            bounds: Mutex::new(BOUNDS),
+            console: AtomicBool::new(true),
+        });
+        let (_home, backend, mut scope) = test_scope(host, true);
+        let adopted = backstage_launch::AdoptedWindow::prepare(hwnd as usize).unwrap();
+        let native_identity = adopted.identity();
+        let id = ProcessIdentity {
+            pid: native_identity.pid,
+            birth: native_identity.created_at,
+        };
+        let native = UserWindow::for_scope_test(adopted);
+        let target = AppTarget {
+            pid: id.pid,
+            birth: id.birth,
+            name: "placement scope test".into(),
+            app_id: None,
+            executable: std::env::current_exe().unwrap(),
+            display: Some(scope.slot),
+            user_owned: true,
+        };
+        let registered = Instant::now();
+        backend.state().unwrap().apps.insert(
+            id,
+            DisplayApp {
+                owner: AppOwner::User,
+                slot: scope.slot,
+                registered,
+                native: NativeApp::User(native),
+                audio: None,
+            },
+        );
+        scope.targets.push(TargetSnapshot { target, registered });
+        let window = WindowIdentity {
+            hwnd: hwnd as usize as u64,
+            process: id,
+        };
+        let move_to = |x| {
+            let moved = unsafe {
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    x,
+                    16,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
+                )
+            };
+            assert_ne!(moved, 0);
+        };
+        move_to(-400);
+        scope.check_window(window).unwrap();
+        move_to(16);
+        assert!(scope.check_snapshot().is_ok());
+        assert!(scope.check_window(window).is_err());
+    }
+
+    #[test]
     fn uia_scope_uses_prior_bounds_while_display_is_suspended() {
         let host = Arc::new(Host {
             bounds: Mutex::new(BOUNDS),

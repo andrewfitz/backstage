@@ -598,30 +598,33 @@ impl DisplayBackend {
     fn reconcile_slots(&self) -> BackendResult<()> {
         let leases = self.state()?.slots.clone();
         let mut changed = BTreeMap::new();
+        let mut monitors = BTreeMap::new();
         for (slot, record) in leases {
             let monitor = self.host.monitor(slot)?;
             let version = self.host.display_version(slot)?;
-            if !record.plugged || monitor != record.bounds || Some(version) != record.version {
+            if !record.plugged || monitor != record.bounds {
+                monitors.insert(slot, monitor);
+            }
+            if monitors.contains_key(&slot) || Some(version) != record.version {
                 changed.insert(slot, (monitor, version));
             }
         }
         if changed.is_empty() {
             return Ok(());
         }
-        {
-            let mut state = self.state()?;
-            if !state.pending_launches.is_empty() || !state.busy_apps.is_empty() {
-                return Err(placement_in_progress());
+        if !monitors.is_empty() {
+            {
+                let mut state = self.state()?;
+                if !state.pending_launches.is_empty() || !state.busy_apps.is_empty() {
+                    return Err(placement_in_progress());
+                }
+                state.topology_busy = true;
+                advance_epoch(&mut state);
             }
-            state.topology_busy = true;
-            advance_epoch(&mut state);
+            self.place_apps(&monitors)?;
         }
-        let monitors = changed
-            .iter()
-            .map(|(&slot, &(monitor, _))| (slot, monitor))
-            .collect();
-        self.place_apps(&monitors)?;
         let mut state = self.state()?;
+        advance_epoch(&mut state);
         for (slot, (monitor, version)) in changed {
             if let Some(record) = state.slots.get_mut(&slot) {
                 record.plugged = true;

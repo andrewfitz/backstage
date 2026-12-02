@@ -552,6 +552,20 @@ impl UserWindow {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn for_scope_test(window: AdoptedWindow) -> Self {
+        let before = window.journal_record();
+        Self {
+            window,
+            journal: PathBuf::new(),
+            current: UserWindowJournal {
+                before,
+                written: before,
+                hidden: false,
+            },
+        }
+    }
+
     pub(super) fn window(&self) -> BackendResult<Window> {
         self.window.window().map_err(launch_error)
     }
