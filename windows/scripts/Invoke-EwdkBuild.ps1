@@ -25,9 +25,10 @@ function Assert-PeMachine([string]$Path, [uint16]$Machine) {
 }
 
 if ($env:OS -ne 'Windows_NT') { throw 'The EWDK build probe requires Windows.' }
-$compiler = Get-Command cl.exe -CommandType Application
-$rustup = Get-Command rustup.exe -CommandType Application
-$cargo = Get-Command cargo.exe -CommandType Application
+# The EWDK puts its target compiler before the native-host compiler on PATH.
+$compiler = (Get-Command cl.exe -CommandType Application | Select-Object -First 1).Source
+$rustup = (Get-Command rustup.exe -CommandType Application | Select-Object -First 1).Source
+$cargo = (Get-Command cargo.exe -CommandType Application | Select-Object -First 1).Source
 if ($Architecture -eq 'ARM64') {
     $target = 'aarch64-pc-windows-msvc'
     $machine = 0xAA64
@@ -45,24 +46,24 @@ $object = Join-Path $output 'ToolchainProbe.obj'
 $library = Join-Path $output 'ToolchainProbe.lib'
 $cSource = Join-Path $sources 'ToolchainProbe.c'
 
-& $compiler.Source /W4 /WX /LD "/Fo$object" "/Fe$dll" $cSource /link "/IMPLIB:$library"
+& $compiler /W4 /WX /LD "/Fo$object" "/Fe$dll" $cSource /link "/IMPLIB:$library"
 if ($LASTEXITCODE -ne 0) { throw "MSVC failed with exit code $LASTEXITCODE." }
 Assert-PeMachine $dll $machine
 
-& $rustup.Source target add --toolchain stable $target
+& $rustup target add --toolchain stable $target
 if ($LASTEXITCODE -ne 0) { throw "rustup failed with exit code $LASTEXITCODE." }
 $rustExe = Join-Path $output 'backstage-ewdk-probe.exe'
 $rustSource = Join-Path $sources 'smoke.rs'
-& $rustup.Source run stable rustc --target $target --edition 2024 -o $rustExe $rustSource
+& $rustup run stable rustc --target $target --edition 2024 -o $rustExe $rustSource
 if ($LASTEXITCODE -ne 0) { throw "Rust EWDK link failed with exit code $LASTEXITCODE." }
 Assert-PeMachine $rustExe $machine
 
-& $cargo.Source +stable build --manifest-path (Join-Path $windowsRoot 'Cargo.toml') --workspace --locked --target $target
+& $cargo +stable build --manifest-path (Join-Path $windowsRoot 'Cargo.toml') --workspace --locked --target $target
 if ($LASTEXITCODE -ne 0) { throw "Cargo failed with exit code $LASTEXITCODE." }
 
 if ($DriverProject) {
-    $msbuild = Get-Command msbuild.exe -CommandType Application
+    $msbuild = (Get-Command msbuild.exe -CommandType Application | Select-Object -First 1).Source
     $project = (Resolve-Path -LiteralPath $DriverProject).Path
-    & $msbuild.Source $project /m /t:Build /p:Configuration=Release "/p:Platform=$Architecture"
+    & $msbuild $project /m /t:Build /p:Configuration=Release "/p:Platform=$Architecture"
     if ($LASTEXITCODE -ne 0) { throw "Driver build failed with exit code $LASTEXITCODE." }
 }

@@ -17,8 +17,8 @@ $repo = (Resolve-Path (Join-Path $windowsRoot '..')).Path
 $manifest = Join-Path $windowsRoot 'Cargo.toml'
 $targetDirectory = Join-Path $windowsRoot 'target'
 $target = if ($Architecture -eq 'ARM64') { 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }
-$cargo = (Get-Command cargo.exe -CommandType Application).Source
-$rustup = (Get-Command rustup.exe -CommandType Application).Source
+$cargo = (Get-Command cargo.exe -CommandType Application | Select-Object -First 1).Source
+$rustup = (Get-Command rustup.exe -CommandType Application | Select-Object -First 1).Source
 
 & $rustup toolchain install stable --profile minimal --component rustfmt --target $target
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -41,7 +41,7 @@ if ($Conformance) {
         throw "Conformance requires a built backstage.exe at $cli."
     }
     $runner = Join-Path $repo 'conformance\run.py'
-    $pythonPath = (Get-Command $Python -CommandType Application).Source
+    $pythonPath = (Get-Command $Python -CommandType Application | Select-Object -First 1).Source
     & $pythonPath $runner $cli --suite offline
     exit $LASTEXITCODE
 }
