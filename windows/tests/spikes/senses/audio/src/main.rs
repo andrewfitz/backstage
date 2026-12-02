@@ -87,6 +87,7 @@ struct Recording {
     raw_bytes: usize,
     raw: fs::File,
     name: String,
+    trace: RecordingTrace,
 }
 
 impl Recording {
@@ -108,22 +109,15 @@ impl Recording {
                 .spawn()?,
         );
         let events = ChildLines::new(child.0.stdout.take().ok_or("missing recorder stdout")?);
-        let mut recording = Self {
+        Ok(Self {
             child,
             events,
             deadline,
             raw_bytes: 0,
             raw,
             name,
-        };
-        let first = recording.next_line()?.ok_or("missing recorder readiness")?;
-        match serde_json::from_str(&first)? {
-            Some(RecorderEvent::Ready {
-                endpoints: 1,
-                tone_hz: 440,
-            }) => Ok(recording),
-            _ => Err("recorder did not confirm baseline endpoint coverage".into()),
-        }
+            trace: RecordingTrace::default(),
+        })
     }
 
     fn next_line(&mut self) -> Result<Option<String>> {
@@ -139,12 +133,11 @@ impl Recording {
         Ok(Some(line))
     }
 
-    fn finish(mut self, command_qpc: i64, completed_qpc: i64, frequency: i64) -> Result<Vec<u64>> {
-        let mut trace = RecordingTrace::default();
+    fn drain_and_join(&mut self) -> Result<std::process::ExitStatus> {
         // Packet validity affects qualification. Continue draining the exact
         // owned recorder and preserve its raw stream and actual exit.
         while let Some(line) = self.next_line()? {
-            trace.observe(&line);
+            self.trace.observe(&line);
         }
         let exit = loop {
             if let Some(exit) = self.child.0.try_wait()? {
@@ -156,6 +149,63 @@ impl Recording {
             std::thread::sleep(Duration::from_millis(10));
         };
         self.raw.sync_all()?;
+        Ok(exit)
+    }
+
+    fn await_pre_roll(&mut self, frequency: i64) -> Result<i64> {
+        let first = self.next_line()?.ok_or("missing recorder readiness")?;
+        if !matches!(
+            serde_json::from_str(&first)?,
+            RecorderEvent::Ready {
+                endpoints: 1,
+                tone_hz: 440
+            }
+        ) {
+            return Err("recorder did not confirm baseline endpoint coverage".into());
+        }
+        while let Some(line) = self.next_line()? {
+            self.trace.observe(&line);
+            if self.trace.first_fault.is_some() || self.trace.summary.is_some() || self.trace.done {
+                return Err("recorder ended or reported invalid data before pre-roll".into());
+            }
+            let now = qpc()?;
+            if let Some(proof) = self.trace.coverage.pre_roll_at(now, frequency) {
+                if self.child.0.try_wait()?.is_some() {
+                    return Err("recorder exited before stimulus authorization".into());
+                }
+                emit(json!({
+                    "event":"preroll_ready", "recording":self.name, "qpc_frequency":frequency,
+                    "approved_qpc":now, "packet_records":self.trace.packets,
+                    "pair_first_position":proof.first_position, "pair_next_position":proof.next_position,
+                    "pair_end_100ns":proof.pair_end_100ns, "known_break_end_100ns":proof.break_end_100ns,
+                }))?;
+                return Ok(now);
+            }
+        }
+        Err("recorder reached EOF without a verified pre-roll".into())
+    }
+
+    fn prepare(&mut self, frequency: i64) -> Result<i64> {
+        match self.await_pre_roll(frequency) {
+            Ok(approved) => Ok(approved),
+            Err(error) => {
+                let joined = self.drain_and_join();
+                emit(json!({
+                    "event":"preroll_failed", "recording":self.name, "stimulus_sent":false,
+                    "error":error.to_string(), "qpc_frequency":frequency, "packet_records":self.trace.packets,
+                    "first_fault":self.trace.first_fault, "native_summary":self.trace.summary,
+                    "recorder_done":self.trace.done,
+                    "recorder_exit":joined.as_ref().ok().and_then(|exit| exit.code()),
+                    "drain_error":joined.err().map(|error| error.to_string()),
+                }))?;
+                Err(error)
+            }
+        }
+    }
+
+    fn finish(mut self, command_qpc: i64, completed_qpc: i64, frequency: i64) -> Result<Vec<u64>> {
+        let exit = self.drain_and_join()?;
+        let trace = &self.trace;
 
         let tone_windows = trace.validated_tone_windows();
         let duration_ok =
@@ -302,14 +352,15 @@ fn measure(
 ) -> Result<Vec<u64>> {
     sessions.assert_same_session(session)?;
     sessions.require_sole_endpoint(&session.endpoint)?;
-    let recording = Recording::start(recorder, output, &session.endpoint)?;
+    let mut recording = Recording::start(recorder, output, &session.endpoint)?;
     let mute = session.muted()?;
     let volume = session.volume()?;
     let meter: Option<IAudioMeterInformation> = session.control.cast().ok();
     let mut peak = None::<f32>;
-    sessions.require_sole_endpoint(&session.endpoint)?;
     let frequency = sessions::qpc_frequency()?;
-    let tone = play(pid, &recording.name, frequency)?;
+    let approved = recording.prepare(frequency)?;
+    sessions.require_sole_endpoint(&session.endpoint)?;
+    let tone = play(pid, &recording.name, frequency, approved)?;
     for _ in 0..30 {
         if let Some(meter) = &meter {
             let reading = unsafe { meter.GetPeakValue()? };
@@ -365,9 +416,10 @@ fn run(mode: &str, endpoint: &str, output: PathBuf) -> Result<()> {
     if sessions.find_owned(pid)?.is_some() {
         return Err("fixture created an audio session before the first Play Tone".into());
     }
-    let first = Recording::start(&recorder, &output.join("first-tone.jsonl"), endpoint)?;
+    let mut first = Recording::start(&recorder, &output.join("first-tone.jsonl"), endpoint)?;
+    let approved = first.prepare(qpc_frequency)?;
     sessions.require_sole_endpoint(endpoint)?;
-    let tone = play(pid, &first.name, qpc_frequency)?;
+    let tone = play(pid, &first.name, qpc_frequency, approved)?;
     let (endpoint_index, notification_qpc) =
         notices.receiver.recv_timeout(Duration::from_secs(2))?;
     let session = sessions.await_owned(pid)?;

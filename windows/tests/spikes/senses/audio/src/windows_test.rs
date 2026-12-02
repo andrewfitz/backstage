@@ -128,7 +128,7 @@ impl Drop for Tone {
     }
 }
 
-pub fn play(pid: u32, recording: &str, frequency: i64) -> Result<Tone> {
+pub fn play(pid: u32, recording: &str, frequency: i64, approved_qpc: i64) -> Result<Tone> {
     let window = fixture_window(pid)?;
     let button = unsafe { FindWindowExW(Some(window), None, w!("Button"), w!("Play Tone"))? };
     let control_id = unsafe { GetDlgCtrlID(button) };
@@ -152,6 +152,11 @@ pub fn play(pid: u32, recording: &str, frequency: i64) -> Result<Tone> {
             started.send(()).map_err(std::io::Error::other)?;
             let mut fixture_completed = 0;
             let dispatch_qpc = qpc().map_err(std::io::Error::other)?;
+            if approved_qpc <= 0 || dispatch_qpc <= approved_qpc {
+                return Err(std::io::Error::other(
+                    "tone dispatch did not follow verified pre-roll",
+                ));
+            }
             let result = unsafe {
                 SendMessageTimeoutW(
                     window,
@@ -167,6 +172,7 @@ pub fn play(pid: u32, recording: &str, frequency: i64) -> Result<Tone> {
             crate::emit(serde_json::json!({
                 "event": "stimulus_interval", "recording": recording,
                 "command_qpc": dispatch_qpc, "completed_qpc": completed_qpc,
+                "preroll_approved_qpc": approved_qpc,
                 "qpc_frequency": frequency,
                 "command_returned": result.0 != 0, "fixture_completed": fixture_completed == 1
             }))
