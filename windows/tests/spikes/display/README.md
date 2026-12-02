@@ -119,3 +119,18 @@ the two frame records and the cleanup evidence. Raw frames stay in the private
 capture directory until the run verifies process-tree exit and removes its
 devnode, capture settings and dumps. If recovery is required, the protected
 report identifies any remaining configuration and files.
+
+### First-party E1 with Windows doctor
+
+Pass both `-FirstPartyE1` and `-FirstPartyE1Doctor`. Add the ARM64 `backstage.exe`
+and `backstage-tray.exe` from the sealed `99e0d9b` client build as the only two
+additional ZIP entries. The trusted bootstrap verifies their independent SHA-256
+pins before creating the protected inputs. Build the display probe with
+`e1-doctor` and use a driver package with the optional frame telemetry query.
+
+The medium-integrity console keeps each proven cue repainting while the private
+doctor observer measures the same leased slot. Both observations must share one
+swap-chain generation and show advancing frame work. The doctor counter and
+diagnostic JXR captures provide separate measurements. The protected report
+records the cue and doctor evidence and requires the observer process to join
+and its private task to be absent before reporting success.

@@ -27,9 +27,11 @@ dependencies = [
  "backstage-display",
  "backstage-driver-setup",
  "backstage-guard",
+ "backstage-ipc",
  "backstage-launch",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "windows",
 ]
@@ -54,6 +56,16 @@ name = "backstage-guard"
 version = "0.1.0"
 dependencies = [
  "backstage-launch",
+ "windows-sys",
+]
+
+[[package]]
+name = "backstage-ipc"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
  "windows-sys",
 ]
 

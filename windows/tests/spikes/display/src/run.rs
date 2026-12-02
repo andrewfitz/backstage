@@ -599,7 +599,12 @@ pub fn execute() -> Result<()> {
             first,
             second,
             mailbox,
+            extra @ ..,
         ] if mode == "e1-firstparty" => {
+            #[cfg(feature = "e1-doctor")]
+            if extra.len() == 2 {
+                emit("e1-doctor-lifecycle", json!({"state":"not-started"}))?;
+            }
             ensure!(
                 instance.eq_ignore_ascii_case(backstage_driver_setup::INSTANCE_ID),
                 "E1 requires the exact Backstage trial devnode"
@@ -622,7 +627,20 @@ pub fn execute() -> Result<()> {
                 directory: capture.as_ref(),
                 mailbox: mailbox.as_ref(),
                 triggers: [first.parse()?, second.parse()?],
+                #[cfg(feature = "e1-doctor")]
+                doctor: match extra {
+                    [] => None,
+                    [cli, tray] => Some(crate::e1_doctor::Binaries {
+                        cli: cli.as_ref(),
+                        tray: tray.as_ref(),
+                    }),
+                    _ => {
+                        bail!("Expected the exact CLI and tray paths for the E1 doctor rendezvous")
+                    }
+                },
             };
+            #[cfg(not(feature = "e1-doctor"))]
+            ensure!(extra.is_empty(), "The E1 doctor feature is not compiled in");
             crate::production::e1_firstparty(&guest, &device, home.as_ref(), &capture)
         }
         #[cfg(feature = "e4-signals")]

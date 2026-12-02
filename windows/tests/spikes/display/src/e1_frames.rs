@@ -27,6 +27,8 @@ pub(crate) struct Capture<'a> {
     pub directory: &'a Path,
     pub mailbox: &'a Path,
     pub triggers: [u32; 2],
+    #[cfg(feature = "e1-doctor")]
+    pub doctor: Option<crate::e1_doctor::Binaries<'a>>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -69,6 +71,8 @@ impl Capture<'_> {
         &self,
         home: &Path,
         path: &DisplayPath,
+        driver: &backstage_display::DriverIdentity,
+        slot: u8,
         verify: impl Fn() -> Result<()>,
     ) -> Result<Vec<Frame>> {
         ensure!(
@@ -92,88 +96,150 @@ impl Capture<'_> {
                 && capture_parameter(w!("ScaleFactor"))? == 100,
             "Expected one unscaled IddCx frame per trigger"
         );
-        let cue = format!("{:032x}", unsafe { CoCreateGuid()? }.to_u128());
-        let config = home.join("frame-cue.json");
-        // Windows PowerShell 5.1 uses the ANSI code page for unmarked input.
-        let mut worker_config = Vec::from([0xef, 0xbb, 0xbf]);
-        serde_json::to_writer(
-            &mut worker_config,
-            &json!({
-                "x":path.bounds.x, "y":path.bounds.y,
-                "width":path.bounds.width, "height":path.bounds.height,
-                "cue":cue, "captureDirectory":self.directory,
-            }),
-        )?;
-        fs::write(&config, worker_config)?;
-        let mut worker = CueWorker::start(self.script, &config)?;
-        ensure!(
-            worker.read(&verify)? == "ready",
-            "The cue worker did not start"
-        );
-        let mut frames: Vec<Frame> = Vec::with_capacity(2);
-        let mut previous_trigger = 0;
-        for (phase, trigger) in self.triggers.into_iter().enumerate() {
-            verify()?;
-            worker.send(&format!("paint {phase}"))?;
-            ensure!(
-                worker.read(&verify)? == "painted",
-                "Cue paint was not acknowledged"
-            );
-            ensure!(
-                registry_trigger()? == previous_trigger,
-                "The IddCx trigger changed before its request"
-            );
-            verify()?;
-            crate::run::emit(
-                "e1-frame-trigger",
-                json!({"phase":phase, "trigger":trigger}),
+        #[cfg(feature = "e1-doctor")]
+        let mut doctor = self
+            .doctor
+            .as_ref()
+            .map(|binaries| crate::e1_doctor::Observer::start(binaries, home, driver, slot))
+            .transpose()?;
+        #[cfg(feature = "e1-doctor")]
+        let with_doctor = doctor.is_some();
+        #[cfg(not(feature = "e1-doctor"))]
+        let with_doctor = {
+            let _ = (driver, slot);
+            false
+        };
+        let result = (|| {
+            #[cfg(feature = "e1-doctor")]
+            if let Some(observer) = doctor.as_mut() {
+                observer.ready(&verify)?;
+            }
+            let cue = format!("{:032x}", unsafe { CoCreateGuid()? }.to_u128());
+            let config = home.join("frame-cue.json");
+            // Windows PowerShell 5.1 uses the ANSI code page for unmarked input.
+            let mut worker_config = Vec::from([0xef, 0xbb, 0xbf]);
+            serde_json::to_writer(
+                &mut worker_config,
+                &json!({
+                    "x":path.bounds.x, "y":path.bounds.y,
+                    "width":path.bounds.width, "height":path.bounds.height,
+                    "cue":cue, "captureDirectory":self.directory, "doctor":with_doctor,
+                }),
             )?;
-            let mut mailbox = OpenOptions::new()
-                .append(true)
-                .access_mode((FILE_APPEND_DATA | SYNCHRONIZE).0)
-                .open(self.mailbox)?;
-            mailbox.write_all(format!("{trigger}\n").as_bytes())?;
-            let deadline = Instant::now() + WAIT;
-            loop {
+            fs::write(&config, worker_config)?;
+            let mut worker = CueWorker::start(self.script, &config)?;
+            ensure!(
+                worker.read(&verify)? == "ready",
+                "The cue worker did not start"
+            );
+            let mut frames: Vec<Frame> = Vec::with_capacity(2);
+            let mut previous_trigger = 0;
+            for (phase, trigger) in self.triggers.into_iter().enumerate() {
                 verify()?;
-                let observed = registry_trigger()?;
-                if observed == trigger {
-                    break;
+                worker.send(&format!("paint {phase}"))?;
+                ensure!(
+                    worker.read(&verify)? == "painted",
+                    "Cue paint was not acknowledged"
+                );
+                ensure!(
+                    registry_trigger()? == previous_trigger,
+                    "The IddCx trigger changed before its request"
+                );
+                verify()?;
+                crate::run::emit(
+                    "e1-frame-trigger",
+                    json!({"phase":phase, "trigger":trigger}),
+                )?;
+                let mut mailbox = OpenOptions::new()
+                    .append(true)
+                    .access_mode((FILE_APPEND_DATA | SYNCHRONIZE).0)
+                    .open(self.mailbox)?;
+                mailbox.write_all(format!("{trigger}\n").as_bytes())?;
+                let deadline = Instant::now() + WAIT;
+                loop {
+                    verify()?;
+                    let observed = registry_trigger()?;
+                    if observed == trigger {
+                        break;
+                    }
+                    ensure!(
+                        observed == previous_trigger && Instant::now() < deadline,
+                        "The protected parent did not acknowledge the pinned IddCx frame trigger"
+                    );
+                    thread::sleep(POLL);
+                }
+                worker.send(&format!("match {phase} {trigger}"))?;
+                let frame: Frame = serde_json::from_str(&worker.read(&verify)?)
+                    .context("Decode the cue worker's IddCx frame evidence")?;
+                ensure!(
+                    frame.phase == phase
+                        && frame.trigger == trigger
+                        && frame.sha256.len() == 64
+                        && frame.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                    "The frame evidence did not match the requested phase and trigger"
+                );
+                if let Some(previous) = frames.last() {
+                    ensure!(
+                        frame.target == previous.target
+                            && frame.frame_number > previous.frame_number
+                            && frame.sha256 != previous.sha256,
+                        "Expected a newer distinct frame from the same IddCx swap chain"
+                    );
                 }
                 ensure!(
-                    observed == previous_trigger && Instant::now() < deadline,
-                    "The protected parent did not acknowledge the pinned IddCx frame trigger"
+                    registry_trigger()? == trigger,
+                    "The IddCx trigger changed during frame matching"
                 );
-                thread::sleep(POLL);
+                #[cfg(feature = "e1-doctor")]
+                if let Some(observer) = doctor.as_mut() {
+                    ensure!(
+                        worker.read(&verify)? == "holding",
+                        "The matched cue is not repainting"
+                    );
+                    let verify_phase = || {
+                        verify()?;
+                        ensure!(
+                            registry_trigger()? == trigger,
+                            "The IddCx trigger changed during doctor"
+                        );
+                        Ok(())
+                    };
+                    let mut evidence = observer.observe(phase, trigger, &frame, &verify_phase)?;
+                    let mut release = config.as_os_str().to_owned();
+                    release.push(format!(".release-{phase}"));
+                    OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(release)?;
+                    let held = worker.read(&verify)?;
+                    let ticks: u32 = held
+                        .strip_prefix("held ")
+                        .context("Missing cue repaint count")?
+                        .parse()?;
+                    ensure!(ticks >= 2, "The matched cue did not repaint during doctor");
+                    verify_phase()?;
+                    evidence["paintedTicks"] = json!(ticks);
+                    evidence["matchedCue"] = json!(frame);
+                    crate::run::emit("e1-frame-doctor", evidence)?;
+                }
+                frames.push(frame);
+                previous_trigger = trigger;
             }
-            worker.send(&format!("match {phase} {trigger}"))?;
-            let frame: Frame = serde_json::from_str(&worker.read(&verify)?)
-                .context("Decode the cue worker's IddCx frame evidence")?;
-            ensure!(
-                frame.phase == phase
-                    && frame.trigger == trigger
-                    && frame.sha256.len() == 64
-                    && frame.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()),
-                "The frame evidence did not match the requested phase and trigger"
-            );
-            if let Some(previous) = frames.last() {
-                ensure!(
-                    frame.target == previous.target
-                        && frame.frame_number > previous.frame_number
-                        && frame.sha256 != previous.sha256,
-                    "Expected a newer distinct frame from the same IddCx swap chain"
-                );
+            worker.close(&verify)?;
+            verify()?;
+            Ok(frames)
+        })();
+        #[cfg(feature = "e1-doctor")]
+        if let Some(observer) = doctor {
+            match (result, observer.close()) {
+                (result, Ok(())) => return result,
+                (Ok(_), Err(cleanup)) => return Err(cleanup),
+                (Err(error), Err(cleanup)) => {
+                    return Err(error.context(format!("Doctor cleanup failed: {cleanup:#}")));
+                }
             }
-            ensure!(
-                registry_trigger()? == trigger,
-                "The IddCx trigger changed during frame matching"
-            );
-            frames.push(frame);
-            previous_trigger = trigger;
         }
-        worker.close(&verify)?;
-        verify()?;
-        Ok(frames)
+        result
     }
 }
 

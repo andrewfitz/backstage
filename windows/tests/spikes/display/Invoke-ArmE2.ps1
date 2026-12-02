@@ -14,7 +14,8 @@ param(
     [Parameter(Mandatory)][guid]$ExpectedMachineGuid,
     [Parameter(Mandatory)][ValidatePattern('^(?:[0-9a-f]{12}|(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2})$')][string]$ExpectedMacAddress,
     [ValidateRange(45, 1200)][int]$TaskWaitSeconds = 420,
-    [switch]$FirstPartyE1
+    [switch]$FirstPartyE1,
+    [switch]$FirstPartyE1Doctor
 )
 
 Set-StrictMode -Version Latest
@@ -28,6 +29,13 @@ if ($TrustedBundle -ine "$run.inputs" -or $PSCommandPath -ine $entry -or
 Assert-TrustedDirectory ([IO.DirectoryInfo]::new($TrustedBundle)) $false
 $inputNames = @('Invoke-ArmE2.ps1', 'Run-ArmE2Console.ps1', 'IddSample.Native.cs',
     'backstage-display-probe.exe', 'control-contract.exe', 'BackstageDisplay.inf', 'BackstageDisplay.dll')
+if ($FirstPartyE1Doctor) {
+    if (-not $FirstPartyE1) { throw 'FirstPartyE1Doctor requires FirstPartyE1.' }
+    $inputNames += @($doctorPins.Keys)
+    foreach ($name in $doctorPins.Keys) {
+        if ($PinnedInputs[$name] -ine $doctorPins[$name]) { throw "Unexpected doctor binary pin: $name." }
+    }
+}
 if ($PinnedInputs.Count -ne $inputNames.Count) { throw 'Expected the complete authenticated input set.' }
 foreach ($name in $inputNames) {
     $path = Join-Path $TrustedBundle $name
@@ -249,6 +257,7 @@ function Save-ConsoleConfig {
         signedDllSha256 = $report.signedDllSha256; catalogSha256 = $report.catalogSha256
         signedPackage = $consolePackage
         baselineTopology = $topology; firstPartyE1 = $FirstPartyE1.IsPresent
+        firstPartyE1Doctor = $FirstPartyE1Doctor.IsPresent
         frameCaptureDirectory = $captureDirectory; frameTriggers = $frameTriggers; frameMailbox = $frameMailbox
     } | ConvertTo-Json -Depth 30 | Set-Content -LiteralPath $pending -Encoding UTF8
     if ([IO.File]::Exists($config)) { [IO.File]::Replace($pending, $config, [NullString]::Value) }
@@ -389,6 +398,11 @@ function Invoke-ConsolePhase([string]$Phase) {
             if ($taskInfo.LastTaskResult -ne $joinedExit) {
                 throw "Console phase $Phase has no matching joined exit code. Task result $($taskInfo.LastTaskResult)."
             }
+            if ($FirstPartyE1Doctor -and $Phase -eq 'Exercise' -and
+                $result.doctorObserverExit -ne 'verified' -and ($result.ok -or $result.doctorObserverExit -ne 'not-started')) {
+                Save-Report
+                throw 'Doctor observer process or task cleanup could not be verified.'
+            }
             if ($Phase -eq 'Exercise') { $report.exerciseProcessExit = 'verified' }
             Save-Report
             if ($triggerError) { throw "First-party frame trigger failed. $triggerError" }
@@ -449,6 +463,9 @@ $sourceDll = Join-Path $TrustedBundle 'BackstageDisplay.dll'
 $nodeProbe = Join-Path $TrustedBundle 'backstage-display-probe.exe'
 $contract = Join-Path $TrustedBundle 'control-contract.exe'
 foreach ($path in $sourceDll, $nodeProbe, $contract) { Assert-Arm64File $path }
+if ($FirstPartyE1Doctor) {
+    foreach ($name in $doctorPins.Keys) { Assert-Arm64File (Join-Path $TrustedBundle $name) }
+}
 $expectedInfSha256 = $PinnedInputs['BackstageDisplay.inf']
 $expectedDllSha256 = $PinnedInputs['BackstageDisplay.dll']
 if ((Get-AuthenticodeSignature -LiteralPath $sourceDll).Status -ne 'NotSigned') {
@@ -504,7 +521,7 @@ $pnputil = Join-Path $env:SystemRoot 'System32\pnputil.exe'
 $reportPath = Join-Path $protected 'result.json'
 $report = [ordered]@{
     ok = $false; phase = 'preflight'; runId = $runId; platform = 'ARM64'; kitVersion = $KitVersion
-    trial = if ($FirstPartyE1) { 'e1-firstparty' } else { 'e2' }
+    trial = if ($FirstPartyE1Doctor) { 'e1-firstparty-doctor' } elseif ($FirstPartyE1) { 'e1-firstparty' } else { 'e2' }
     archiveSha256 = $ArchiveSha256; inputs = $PinnedInputs
     signToolSha256 = $ExpectedSignToolSha256; inf2CatSha256 = $ExpectedInf2CatSha256
     infSha256 = $expectedInfSha256; unsignedDllSha256 = $expectedDllSha256; catalogSha256 = $null

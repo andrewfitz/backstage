@@ -100,6 +100,24 @@ if ($Phase -eq 'Cue') {
             Assert-CueDisplay
             $previous = $matched
             [Console]::WriteLine(($matched | ConvertTo-Json -Compress))
+            if ($config.PSObject.Properties['doctor'] -and $config.doctor -eq $true) {
+                $release = "$ConfigPath.release-$framePhase"
+                $holdDeadline = [Diagnostics.Stopwatch]::StartNew()
+                if ([IO.File]::Exists($release)) { throw 'Doctor release arrived before the cue hold.' }
+                $window.PaintFrame($framePhase)
+                Assert-CueDisplay
+                $paintedTicks = 1
+                [Console]::WriteLine('holding')
+                while (-not [IO.File]::Exists($release)) {
+                    if ($holdDeadline.Elapsed.TotalSeconds -ge 35) { throw 'Doctor did not release the active cue.' }
+                    Start-Sleep -Milliseconds 35
+                    $window.PaintFrame($framePhase)
+                    Assert-CueDisplay
+                    $paintedTicks++
+                }
+                Assert-CueDisplay
+                [Console]::WriteLine("held $paintedTicks")
+            }
         }
         if ([Console]::ReadLine() -cne 'close') { throw 'Missing cue teardown command.' }
     } finally {
@@ -111,7 +129,10 @@ if ($Phase -eq 'Cue') {
 }
 
 $out = Join-Path $config.output $Phase
-$result = [ordered]@{ ok = $false; phase = $Phase; error = $null; topology = $null; childrenJoined = $true }
+$result = [ordered]@{
+    ok = $false; phase = $Phase; error = $null; topology = $null
+    childrenJoined = $true; doctorObserverExit = 'not-started'
+}
 
 function Invoke-LoggedProbe([string]$Name, [string]$Program, [string[]]$ProbeArguments) {
     if ($ProbeArguments -match '["\r\n]') { throw 'Unexpected character in a probe argument.' }
@@ -165,6 +186,144 @@ function Assert-Baseline([string]$After) {
     }
 }
 
+function Read-DoctorLifecycle([object[]]$Records) {
+    $lifecycle = @($Records | Where-Object { $_.event -in 'e1-doctor-lifecycle', 'e1-doctor-cleanup' })
+    $hasObservation = @($Records | Where-Object { $_.event -in 'e1-frame-doctor', 'e1-doctor-sample', 'e1-doctor-direct' }).Count -gt 0
+    $observer = [ordered]@{ state = 'unverified'; starting = $null; running = $null; cleanup = $null }
+    if (-not $lifecycle.Count -or $lifecycle[0].event -cne 'e1-doctor-lifecycle' -or
+        $lifecycle[0].data.state -cne 'not-started') { return $observer }
+    if ($lifecycle.Count -eq 1) {
+        if (-not $hasObservation) { $observer.state = 'not-started' }
+        return $observer
+    }
+    if ($lifecycle[1].event -cne 'e1-doctor-lifecycle' -or
+        $lifecycle[1].data.state -cne 'starting' -or -not $lifecycle[1].data.home -or
+        -not $lifecycle[1].data.taskName) { return $observer }
+    $observer.starting = $lifecycle[1].data
+    if ($lifecycle.Count -ge 3 -and $lifecycle[2].event -ceq 'e1-doctor-lifecycle') {
+        $running = $lifecycle[2].data
+        if ($running.state -cne 'running' -or
+            $running.home -cne $lifecycle[1].data.home -or $running.taskName -cne $lifecycle[1].data.taskName -or
+            ($running.trayPid -isnot [int] -and $running.trayPid -isnot [long]) -or $running.trayPid -le 0) {
+            return $observer
+        }
+        $observer.running = $running
+    } elseif ($hasObservation) {
+        return $observer
+    }
+    $expectedCount = if ($observer.running) { 4 } else { 3 }
+    if ($lifecycle.Count -ne $expectedCount -or $lifecycle[-1].event -cne 'e1-doctor-cleanup') { return $observer }
+    $cleanup = $lifecycle[-1].data
+    $observer.cleanup = $cleanup
+    if ($cleanup.trayJoined -isnot [bool] -or -not $cleanup.trayJoined -or
+        $cleanup.taskAbsent -isnot [bool] -or -not $cleanup.taskAbsent) { return $observer }
+    $observer.state = 'verified'
+    return $observer
+}
+
+function Read-DoctorEvidence([object[]]$Records, [object[]]$Frames) {
+    $samples = @($Records | Where-Object event -eq 'e1-frame-doctor')
+    $observer = Read-DoctorLifecycle $Records
+    if ($samples.Count -ne 2 -or $observer.state -ne 'verified' -or -not $observer.running) {
+        throw 'Doctor did not verify both cue observations and observer cleanup.'
+    }
+    for ($index = 0; $index -lt 2; $index++) {
+        $sample = $samples[$index].data
+        $frame = $Frames[$index]
+        $generation = [uint64]0
+        if ($sample.phase -ne $frame.phase -or $sample.trigger -ne $frame.trigger -or $sample.slot -ne 1 -or
+            $sample.generation -isnot [string] -or $sample.generation -cnotmatch '^[1-9][0-9]{0,19}$' -or
+            -not [uint64]::TryParse($sample.generation, [ref]$generation) -or
+            [uint64]$sample.completedFrames -eq 0 -or $sample.paintedTicks -lt 2 -or $sample.state -cne 'flowing' -or
+            ($sample.intervalMillis -isnot [int] -and $sample.intervalMillis -isnot [long]) -or $sample.intervalMillis -lt 90 -or
+            ($sample.doctorExitCode -isnot [int] -and $sample.doctorExitCode -isnot [long]) -or $sample.doctorExitCode -ne 1 -or
+            $sample.doctor.daemon.pid -ne $observer.running.trayPid -or $sample.doctor.home -cne $observer.running.home) {
+            throw 'Doctor observation did not match the actively repainted cue and frame telemetry.'
+        }
+        foreach ($field in 'phase', 'trigger', 'target', 'frameNumber', 'filename', 'sha256') {
+            if ($sample.matchedCue.$field -cne $frame.$field) {
+                throw 'Doctor matched-cue evidence differed from the verified IddCx frame.'
+            }
+        }
+    }
+    if ($samples[0].data.generation -ne $samples[1].data.generation -or
+        [uint64]$samples[0].data.completedFrames -ge [uint64]$samples[1].data.completedFrames) {
+        throw 'Doctor frame work did not advance within the same swap-chain assignment.'
+    }
+    return [ordered]@{ samples = @($samples | ForEach-Object { $_.data }); observer = $observer.running; cleanup = $observer.cleanup }
+}
+
+function Read-DoctorSamples([object[]]$Records) {
+    $summary = [ordered]@{ records = @(); rejected = 0; omitted = 0 }
+    $remaining = 256KB
+    foreach ($record in $Records) {
+        if ($record.event -cnotin 'e1-doctor-sample', 'e1-doctor-direct') { continue }
+        try {
+            $sample = $record.data
+            $expected = $sample.expected
+            $cue = $sample.matchedCue
+            $integers = @(
+                $sample.phase, $sample.trigger, $sample.slot, $sample.attempt,
+                $expected.trayPid, $expected.consoleSession, $cue.phase, $cue.trigger, $cue.frameNumber
+            )
+            if ($record.event -ceq 'e1-doctor-sample') {
+                $integers += @($sample.startedMs, $sample.finishedMs, $sample.doctorExitCode)
+                $validObservation = $sample.startedMs -ge 0 -and $sample.finishedMs -ge $sample.startedMs -and
+                    $sample.doctor -is [pscustomobject]
+            } else {
+                $integers += $sample.observedMs
+                $validObservation = $sample.observedMs -ge 0 -and $sample.point -cin 'before', 'after' -and
+                    $sample.direct -is [pscustomobject] -and $sample.direct.ok -is [bool]
+            }
+            $identity = @($expected.home, $expected.instanceId, $expected.interfacePath)
+            if (@($integers | Where-Object { $_ -isnot [int] -and $_ -isnot [long] }).Count -or
+                @($identity | Where-Object { $_ -isnot [string] -or -not $_ -or $_.Length -gt 2048 }).Count -or
+                $sample.phase -notin 0, 1 -or $sample.trigger -le 0 -or $sample.slot -ne 1 -or $sample.attempt -lt 1 -or
+                $expected.trayPid -le 0 -or $expected.consoleSession -le 0 -or
+                $cue.phase -ne $sample.phase -or $cue.trigger -ne $sample.trigger -or $cue.frameNumber -lt 0 -or
+                $cue.target -isnot [string] -or $cue.target -notmatch '^S0_Ad[0-9a-f]{1,16}_T[0-9a-f]+$' -or
+                $cue.filename -isnot [string] -or $cue.filename -notmatch '^[a-z0-9_]+\.(png|jxr)$' -or
+                $cue.sha256 -isnot [string] -or $cue.sha256 -notmatch '^[a-f0-9]{64}$' -or -not $validObservation) {
+                $summary.rejected++
+                continue
+            }
+            $compact = ConvertTo-Json -InputObject $record -Depth 25 -Compress
+            $size = [Text.Encoding]::UTF8.GetByteCount($compact)
+        } catch {
+            $summary.rejected++
+            continue
+        }
+        if ($summary.records.Count -ge 16 -or $size -gt $remaining) {
+            $summary.omitted++
+            continue
+        }
+        $summary.records += $record
+        $remaining -= $size
+    }
+    return $summary
+}
+
+function Read-DoctorLog([string]$Path) {
+    $log = Get-Item -LiteralPath $Path
+    if ($log.Length -gt 2MB -or ($log.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'The doctor stdout log exceeded its bounds or was redirected.'
+    }
+    $records = [Collections.Generic.List[object]]::new()
+    $invalidLines = 0
+    foreach ($line in Get-Content -LiteralPath $Path -Encoding UTF8) {
+        try {
+            $record = ConvertFrom-Json -InputObject $line -ErrorAction Stop
+            if ($record -isnot [pscustomobject] -or -not $record.PSObject.Properties['event'] -or
+                $record.event -isnot [string] -or -not $record.PSObject.Properties['data']) {
+                $invalidLines++
+                continue
+            }
+            $records.Add($record)
+        } catch { $invalidLines++ }
+    }
+    return [ordered]@{ records = $records.ToArray(); invalidLines = $invalidLines }
+}
+
 function Invoke-Exercise {
     Assert-Baseline 'staging'
     Invoke-LoggedProbe 'discover' $probe (@('discover') + $pins)
@@ -186,9 +345,26 @@ function Invoke-Exercise {
         $name = 'e1-firstparty'
         $privateHome = Join-Path $out 'firstparty-home'
         New-Item -Path $privateHome -ItemType Directory | Out-Null
-        Invoke-LoggedProbe $name $probe (@($name) + $pinnedInterface + @(
+        $frameArgs = @($name) + $pinnedInterface + @(
             $privateHome, $PSCommandPath, $config.frameCaptureDirectory,
-            [string]$config.frameTriggers[0], [string]$config.frameTriggers[1], $config.frameMailbox))
+            [string]$config.frameTriggers[0], [string]$config.frameTriggers[1], $config.frameMailbox)
+        if ($config.firstPartyE1Doctor) {
+            $frameArgs += @((Join-Path $PSScriptRoot 'backstage.exe'), (Join-Path $PSScriptRoot 'backstage-tray.exe'))
+            $result.doctorObserverExit = 'unverified'
+        }
+        try {
+            Invoke-LoggedProbe $name $probe $frameArgs
+        } finally {
+            if ($config.firstPartyE1Doctor -and $result.childrenJoined) {
+                try {
+                    $doctorLog = Read-DoctorLog (Join-Path $out "$name.stdout.txt")
+                    $result.doctorSamples = Read-DoctorSamples $doctorLog.records
+                    $result.doctorSamples.invalidLines = $doctorLog.invalidLines
+                    $result.doctorLifecycle = Read-DoctorLifecycle $doctorLog.records
+                    if (-not $doctorLog.invalidLines) { $result.doctorObserverExit = $result.doctorLifecycle.state }
+                } catch { $result.doctorEvidenceReadError = $_.ToString() }
+            }
+        }
         Assert-Complete $name
         $records = @(Get-Content -LiteralPath (Join-Path $out "$name.stdout.txt") | ConvertFrom-Json)
         $observations = @($records | Where-Object event -eq 'e1-frames')
@@ -212,6 +388,7 @@ function Invoke-Exercise {
                 throw 'First-party E1 frame evidence did not match the pinned trigger and IddCx dump identity.'
             }
         }
+        if ($config.firstPartyE1Doctor) { $result.doctorEvidence = Read-DoctorEvidence $records $frames }
         Assert-Baseline $name
         $result.frameEvidence = $observations[0].data
         $result.frameCleanup = $restored[0].data

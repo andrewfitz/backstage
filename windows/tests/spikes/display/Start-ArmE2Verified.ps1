@@ -18,11 +18,17 @@ param(
     [Parameter(Mandatory)][guid]$ExpectedMachineGuid,
     [Parameter(Mandatory)][ValidatePattern('^(?:[0-9a-f]{12}|(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2})$')][string]$ExpectedMacAddress,
     [ValidateRange(45, 1200)][int]$TaskWaitSeconds = 420,
-    [switch]$FirstPartyE1
+    [switch]$FirstPartyE1,
+    [switch]$FirstPartyE1Doctor
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+if ($FirstPartyE1Doctor -and -not $FirstPartyE1) { throw 'FirstPartyE1Doctor requires FirstPartyE1.' }
+$doctorPins = [ordered]@{
+    'backstage.exe' = 'a7721266f6d9b25b1f8f566ef60f5ec0e7e54f84718ff2db3f24decc3a927d35'
+    'backstage-tray.exe' = 'ac99b96e444af0534e5edc0a0b940a9060109b4eb9d67f485de3103391bd437f'
+}
 $systemDirectory = [Environment]::SystemDirectory
 $env:SystemRoot = [IO.Directory]::GetParent($systemDirectory).FullName
 $env:Path = "$systemDirectory;$([IO.Directory]::GetParent($systemDirectory).FullName)"
@@ -157,6 +163,7 @@ if ((Test-Path -LiteralPath $run.FullName) -or (Test-Path -LiteralPath $bundle))
 
 $archiveNames = @('Invoke-ArmE2.ps1', 'Run-ArmE2Console.ps1', 'IddSample.Native.cs',
     'backstage-display-probe.exe', 'control-contract.exe', 'BackstageDisplay.inf', 'BackstageDisplay.dll')
+if ($FirstPartyE1Doctor) { $archiveNames += @($doctorPins.Keys) }
 $archivePath = (Resolve-Path -LiteralPath $Archive).ProviderPath
 $zipFile = [IO.File]::OpenRead($archivePath)
 try { $archiveBytes = Read-BoundedBytes $zipFile (96MB) }
@@ -181,6 +188,10 @@ try {
         if ($bytes.Length -ne $entry.Length) { throw 'Archive entry length mismatch.' }
         $payload[$entry.FullName] = $bytes
         $pins[$entry.FullName] = Get-Sha256 $bytes
+        if ($FirstPartyE1Doctor -and $doctorPins.Contains($entry.FullName) -and
+            $pins[$entry.FullName] -ine $doctorPins[$entry.FullName]) {
+            throw "Doctor executable did not match the sealed 99e0d9b ARM64 pin: $($entry.FullName)."
+        }
     }
 } finally { $zip.Dispose(); $zipStream.Dispose() }
 
@@ -212,7 +223,7 @@ $entryArgs = @{
     ExpectedSignToolSha256 = $ExpectedSignToolSha256; ExpectedInf2CatSha256 = $ExpectedInf2CatSha256
     ExpectedComputerName = $ExpectedComputerName; ExpectedMachineGuid = $ExpectedMachineGuid
     ExpectedMacAddress = $ExpectedMacAddress; TaskWaitSeconds = $TaskWaitSeconds
-    FirstPartyE1 = $FirstPartyE1
+    FirstPartyE1 = $FirstPartyE1; FirstPartyE1Doctor = $FirstPartyE1Doctor
 }
 $entryScript = Join-Path $bundle 'Invoke-ArmE2.ps1'
 & $entryScript @entryArgs

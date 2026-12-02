@@ -331,6 +331,14 @@ impl Device {
         Ok(value)
     }
 
+    #[cfg(feature = "e1-doctor")]
+    pub(crate) fn direct_frame_state(&self) -> Result<crate::e1_direct_frames::WireState> {
+        const GET_FRAME_STATE: u32 = ioctl(0x806, READ);
+        const _: () = assert!(GET_FRAME_STATE == 0x0022_6018);
+        self.transfer(GET_FRAME_STATE, &())
+            .context("Direct GET_FRAME_STATE")
+    }
+
     pub fn plug(&self, plug: Plug) -> Result<Lease> {
         Session::read()?.require_console()?;
         self.transfer(ioctl(0x802, WRITE), &plug).context("PLUG")

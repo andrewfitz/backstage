@@ -579,7 +579,7 @@ mod native {
                 crate::windows_topology::require_nonprimary_monitor(&path)
             };
             verify()?;
-            let frames = capture.run(trial.home, &path, verify)?;
+            let frames = capture.run(trial.home, &path, driver, trial.slot, verify)?;
             emit(
                 "e1-frames",
                 json!({

@@ -65,6 +65,7 @@ Write-Output 'ARM E2 stops after a probe, completion or topology failure.'
 # without registering tasks or changing PnP state.
 $runner = Join-Path $PSScriptRoot 'Invoke-ArmE2.ps1'
 $FirstPartyE1 = $false
+$FirstPartyE1Doctor = $false
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($runner, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
 foreach ($functionName in 'Invoke-ConsolePhase', 'Remove-OwnedTask', 'Invoke-Cleanup', 'Invoke-ProtectedTeardown', 'Read-FrameRequests') {
@@ -174,6 +175,25 @@ foreach ($case in @(
     }
 }
 Write-Output 'ARM E2 requires the matching scheduler exit code even with a completed result file.'
+
+$FirstPartyE1Doctor = $true
+$completion.ok = $false
+$completion | Add-Member -NotePropertyName doctorObserverExit -NotePropertyValue 'unverified'
+foreach ($observerState in 'unverified', 'verified', 'not-started') {
+    $completion.doctorObserverExit = $observerState
+    $scheduler = @{ reads = 0; lastRun = 1; exitCode = 0x2E22 }
+    $report.exerciseProcessExit = 'not-started'
+    $report.cleanupErrors = @()
+    $calls = [Collections.Generic.List[string]]::new()
+    try { $null = Invoke-ConsolePhase 'Exercise' } catch { }
+    Invoke-ProtectedTeardown { $calls.Add('remove') }
+    if (($report.exerciseProcessExit -eq 'unverified') -ne ($observerState -eq 'unverified') -or
+        ($calls.Count -eq 0) -ne ($observerState -eq 'unverified')) {
+        throw 'Privileged teardown did not respect the private observer cleanup state.'
+    }
+}
+$FirstPartyE1Doctor = $false
+Write-Output 'ARM E1 retains protected resources if doctor observer cleanup is unverified.'
 
 $report.exerciseProcessExit = 'verified'
 $report.nativeProcessExit = 'verified'
@@ -290,3 +310,78 @@ try {
     [IO.File]::Delete($frameMailbox)
 }
 Write-Output 'ARM E1 accepts exactly the two pinned IddCx trigger requests in order.'
+
+foreach ($functionName in 'Read-DoctorEvidence', 'Read-DoctorLifecycle') {
+    $doctorEvidence = $consoleAst.Find({
+        param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $functionName
+    }, $false)
+    if (-not $doctorEvidence) { throw "Doctor evidence verification is absent: $functionName." }
+    . ([scriptblock]::Create($doctorEvidence.Extent.Text))
+}
+
+$frames = @(
+    @{ phase = 0; trigger = 154; target = 's0_ad1_t1'; frameNumber = 19; filename = 'one.jxr'; sha256 = 'a' * 64 },
+    @{ phase = 1; trigger = 155; target = 's0_ad1_t1'; frameNumber = 31; filename = 'two.jxr'; sha256 = 'b' * 64 }
+)
+$samples = @(foreach ($frame in $frames) {
+    [pscustomobject]@{ event = 'e1-frame-doctor'; data = @{
+        phase = $frame.phase; trigger = $frame.trigger; slot = 1; generation = '7'; completedFrames = $frame.frameNumber
+        paintedTicks = 4; state = 'flowing'; intervalMillis = 100; doctorExitCode = 1; matchedCue = $frame
+        doctor = @{ home = 'private'; daemon = @{ pid = 848 } }
+    } }
+})
+$notStarted = [pscustomobject]@{ event = 'e1-doctor-lifecycle'; data = @{ state = 'not-started' } }
+$starting = [pscustomobject]@{ event = 'e1-doctor-lifecycle'; data = @{ state = 'starting'; home = 'private'; taskName = 'private-task' } }
+$running = [pscustomobject]@{ event = 'e1-doctor-lifecycle'; data = @{ state = 'running'; home = 'private'; taskName = 'private-task'; trayPid = 848 } }
+$cleanup = [pscustomobject]@{ event = 'e1-doctor-cleanup'; data = @{ trayJoined = $true; taskAbsent = $true } }
+$rawSample = [pscustomobject]@{ event = 'e1-doctor-sample'; data = @{} }
+$history = @($notStarted, $starting, $running) + $samples + @($cleanup)
+$jsonHistory = $history | ConvertTo-Json -Depth 10 -Compress | ConvertFrom-Json
+$accepted = Read-DoctorEvidence $jsonHistory $frames
+if ($accepted.samples.Count -ne 2 -or -not $accepted.cleanup.taskAbsent -or $accepted.observer.trayPid -ne 848) {
+    throw 'Doctor evidence was not retained.'
+}
+foreach ($case in @(
+    @{ history = @($notStarted); state = 'not-started' },
+    @{ history = @($notStarted, $rawSample); state = 'unverified' },
+    @{ history = @($notStarted, $starting); state = 'unverified' },
+    @{ history = @($notStarted, $starting, $cleanup); state = 'verified' },
+    @{ history = @($notStarted, $starting, $rawSample, $cleanup); state = 'unverified' },
+    @{ history = @($cleanup, $notStarted, $starting); state = 'unverified' },
+    @{ history = @($notStarted, $running, $cleanup); state = 'unverified' },
+    @{ history = @($notStarted, $starting, $running); state = 'unverified' }
+)) {
+    if ((Read-DoctorLifecycle $case.history).state -ne $case.state) { throw 'Doctor observer lifecycle classified incorrectly.' }
+}
+$wrongCue = $frames[1].Clone()
+$wrongCue.sha256 = 'c' * 64
+foreach ($case in @(
+    @{ records = $history[0..4]; message = '*observer cleanup*' },
+    @{ records = @($notStarted, $starting, $running, $cleanup); message = '*both cue observations*' },
+    @{ change = 'paintedTicks'; value = 1; message = '*repainted cue*' },
+    @{ change = 'generation'; value = '8'; message = '*same swap-chain assignment*' },
+    @{ change = 'generation'; value = '18446744073709551616'; message = '*repainted cue*' },
+    @{ change = 'generation'; value = '007'; message = '*repainted cue*' },
+    @{ change = 'generation'; value = 7; message = '*repainted cue*' },
+    @{ change = 'completedFrames'; value = 19; message = '*same swap-chain assignment*' },
+    @{ change = 'state'; value = 'unchanged'; message = '*repainted cue*' },
+    @{ change = 'intervalMillis'; value = 89; message = '*repainted cue*' },
+    @{ change = 'doctorExitCode'; value = 0; message = '*repainted cue*' },
+    @{ change = 'doctor'; value = @{ home = 'other'; daemon = @{ pid = 848 } }; message = '*repainted cue*' },
+    @{ change = 'matchedCue'; value = $wrongCue; message = '*differed from the verified IddCx frame*' },
+    @{ change = 'trigger'; value = 154; message = '*repainted cue*' }
+)) {
+    $records = $history.Clone()
+    if ($case.ContainsKey('records')) { $records = $case.records }
+    if ($case.ContainsKey('change')) {
+        $data = $samples[1].data.Clone()
+        $data[$case.change] = $case.value
+        $records[4] = [pscustomobject]@{ event = 'e1-frame-doctor'; data = $data }
+    }
+    $message = $null
+    try { $null = Read-DoctorEvidence $records $frames }
+    catch { $message = $_.Exception.Message }
+    if ($message -notlike $case.message) { throw "Unexpected doctor evidence acceptance or rejection: $message" }
+}
+Write-Output 'ARM E1 requires repainted doctor observations, rising work within one assignment, and observer cleanup.'
