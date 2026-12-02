@@ -34,9 +34,10 @@ if ($computer.Manufacturer -notmatch 'QEMU|UTM|Apple' -or $computer.Model -notma
 if ((Confirm-SecureBootUEFI) -ne $false) { throw 'Secure Boot must already be off for this ARM64 test run.' }
 if ([Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') { throw 'Start Windows PowerShell with -STA.' }
 
-Add-Type -AssemblyName WindowsBase, PresentationCore
+Add-Type -AssemblyName WindowsBase, PresentationCore, System.Xaml
 $nativeReferences = @('System.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll',
-    [System.Windows.Int32Rect].Assembly.Location, [System.Windows.Media.Imaging.WmpBitmapDecoder].Assembly.Location)
+    [System.Windows.Int32Rect].Assembly.Location, [System.Windows.Media.Imaging.WmpBitmapDecoder].Assembly.Location,
+    [System.Xaml.XamlReader].Assembly.Location)
 Add-Type -Path (Join-Path $PSScriptRoot 'IddSample.Native.cs') -ReferencedAssemblies $nativeReferences
 if ($Enumeration -eq 'Root') {
     Add-Type -Path (Join-Path $PSScriptRoot 'IddSample.RootDevice.cs') -ReferencedAssemblies 'System.dll'
