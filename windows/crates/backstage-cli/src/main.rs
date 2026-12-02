@@ -1,8 +1,9 @@
+use backstage_backend::tray::TraySnapshot;
 use backstage_core::{
     args::{Args, help},
     session::{ProcessIdentity, ProcessSnapshot, derive_verified_session},
 };
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::json;
 use std::{
     collections::BTreeMap,
@@ -48,6 +49,7 @@ fn run(raw: Vec<String>) -> CliResult<i32> {
     match args.command.as_str() {
         "version" => writeln!(io::stdout(), "backstage {}", env!("CARGO_PKG_VERSION"))?,
         "__session" => return session_fixture(),
+        "__tray-render" => return tray_fixture(),
         "skill" | "hook" | "install" | "uninstall" | "__classify" => {
             return agents::local_command(&args);
         }
@@ -86,14 +88,33 @@ struct SessionFixture {
 }
 
 fn session_fixture() -> CliResult<i32> {
+    let fixture: SessionFixture = read_fixture("session")?;
+    let session = derive_verified_session(&fixture.env, &fixture.ancestors, fixture.console)?;
+    write_json(&json!({"id": session.id, "from": session.source}))?;
+    Ok(0)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TrayFixture {
+    snapshot: TraySnapshot,
+    registered_shortcut: Option<String>,
+}
+
+fn tray_fixture() -> CliResult<i32> {
+    let fixture: TrayFixture = read_fixture("tray")?;
+    let menu =
+        backstage_trayui::menu_model(&fixture.snapshot, fixture.registered_shortcut.as_deref());
+    write_json(&serde_json::to_value(menu)?)?;
+    Ok(0)
+}
+
+fn read_fixture<T: DeserializeOwned>(name: &str) -> CliResult<T> {
     const LIMIT: u64 = 1024 * 1024;
     let mut data = Vec::new();
     io::stdin().lock().take(LIMIT + 1).read_to_end(&mut data)?;
     if data.len() as u64 > LIMIT {
-        return Err("session fixture exceeds 1 MiB".into());
+        return Err(format!("{name} fixture exceeds 1 MiB").into());
     }
-    let fixture: SessionFixture = serde_json::from_slice(&data)?;
-    let session = derive_verified_session(&fixture.env, &fixture.ancestors, fixture.console)?;
-    write_json(&json!({"id": session.id, "from": session.source}))?;
-    Ok(0)
+    Ok(serde_json::from_slice(&data)?)
 }

@@ -41,8 +41,10 @@ name = "backstage-cli"
 version = "0.1.0"
 dependencies = [
  "backstage-agents",
+ "backstage-backend",
  "backstage-core",
  "backstage-ipc",
+ "backstage-trayui",
  "serde",
  "serde_json",
  "sysinfo",
@@ -67,6 +69,7 @@ dependencies = [
  "backstage-core",
  "backstage-ipc",
  "backstage-launch",
+ "backstage-trayui",
  "backstage-win",
  "chrono",
  "serde",
