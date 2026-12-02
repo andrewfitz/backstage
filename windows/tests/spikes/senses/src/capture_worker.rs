@@ -8,6 +8,18 @@ pub fn approved_case_shape(go: &Path, refresh: bool) -> bool {
     } else {
         "wgc-uncovered"
     };
+    case_shape(go, case)
+}
+
+pub fn approved_covered_case(go: &Path, source: &str) -> bool {
+    match source {
+        "wgc" => case_shape(go, "wgc-covered"),
+        "printwindow" => case_shape(go, "printwindow-covered"),
+        _ => false,
+    }
+}
+
+fn case_shape(go: &Path, case: &str) -> bool {
     go.file_name().is_some_and(|name| name == "go")
         && go
             .parent()
@@ -76,6 +88,19 @@ mod tests {
             Path::new("results/run-short/wgc-uncovered/go"),
             false
         ));
+    }
+
+    #[test]
+    fn covered_trace_scope_requires_the_matching_static_mechanism() {
+        let run = Path::new("results").join("run-0123456789abcdef0123456789abcdef");
+        let wgc = run.join("wgc-covered").join("go");
+        let print = run.join("printwindow-covered").join("go");
+        assert!(approved_covered_case(&wgc, "wgc"));
+        assert!(approved_covered_case(&print, "printwindow"));
+        assert!(!approved_covered_case(&wgc, "printwindow"));
+        assert!(!approved_covered_case(&print, "wgc"));
+        assert!(!approved_covered_case(&wgc.with_file_name("done"), "wgc"));
+        assert!(!approved_case_shape(&wgc, false));
     }
 
     #[test]

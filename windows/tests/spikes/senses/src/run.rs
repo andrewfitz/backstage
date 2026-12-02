@@ -74,7 +74,7 @@ pub fn run(arguments: Vec<OsString>) -> Result<u8> {
                 "the refresh tile is only for the uncovered Win32 WGC diagnostic"
             );
             let durable = std::env::var_os("BACKSTAGE_SENSES_WGC_TRACE");
-            let trace = match durable.as_deref() {
+            let mut trace = match durable.as_deref() {
                 None => None,
                 Some(flag) => {
                     ensure!(
@@ -93,8 +93,40 @@ pub fn run(arguments: Vec<OsString>) -> Result<u8> {
                     )?)
                 }
             };
+            let covered = match std::env::var_os("BACKSTAGE_SENSES_COVERED").as_deref() {
+                None => None,
+                Some(flag) => {
+                    ensure!(
+                        flag == "1"
+                            && scenario == "covered"
+                            && profile == "win32"
+                            && fixture_args.is_empty()
+                            && trace.is_none(),
+                        "guarded overlap is only for the protected static Win32 capture case"
+                    );
+                    let (gates, live_trace) = capture::CoveredGates::prove(
+                        executable,
+                        source,
+                        gate.as_deref().context("overlap needs a start gate")?,
+                        evidence_gate("BACKSTAGE_SENSES_COMPOSITOR")?
+                            .context("overlap needs an independent compositor gate")?,
+                        evidence_gate("BACKSTAGE_SENSES_DONE")?
+                            .context("overlap needs a completion gate")?,
+                    )?;
+                    trace = Some(live_trace);
+                    Some(gates)
+                }
+            };
             let fixture = desktop::Fixture::launch(profile, executable, fixture_args, true)?;
-            capture::run(source, scenario, &fixture, gate.as_deref(), refresh, trace)
+            capture::run(
+                source,
+                scenario,
+                &fixture,
+                gate.as_deref(),
+                refresh,
+                trace,
+                covered,
+            )
         }
         "input" | "input-guided" => {
             let guided = command == "input-guided";

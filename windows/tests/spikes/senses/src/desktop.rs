@@ -369,10 +369,48 @@ pub fn window_rect(window: HWND) -> Result<RECT> {
 pub const FOREIGN_RGB: u32 = 0x24c78f;
 
 const CONTROL_TITLE: &str = "Senses foreground control";
+const SWATCH_TITLE: &str = "Foreign fixture swatch";
+
+thread_local! {
+    static SWATCH_REPAINT: Cell<Option<(HWND, RECT)>> = const { Cell::new(None) };
+}
 
 pub struct TestWindow(pub HWND);
 
 impl TestWindow {
+    pub fn repaint_swatch(&self) -> Result<()> {
+        ensure!(
+            window_pid(self.0) == unsafe { GetCurrentProcessId() }
+                && window_title(self.0) == SWATCH_TITLE
+                && unsafe { GetWindowLongPtrW(self.0, GWL_EXSTYLE) } as u32 & WS_EX_NOACTIVATE.0
+                    != 0,
+            "repaint requires the owned nonactivating swatch"
+        );
+        let mut client = RECT::default();
+        unsafe { GetClientRect(self.0, &mut client)? };
+        ensure!(
+            client.right > client.left
+                && client.bottom > client.top
+                && SWATCH_REPAINT.get().is_none(),
+            "swatch does not have one paintable client area"
+        );
+        SWATCH_REPAINT.set(Some((self.0, client)));
+        let redrawn = unsafe {
+            RedrawWindow(
+                Some(self.0),
+                None,
+                None,
+                RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE | RDW_NOCHILDREN,
+            )
+        };
+        let painted = SWATCH_REPAINT.take().is_none();
+        ensure!(
+            redrawn.as_bool() && painted && unsafe { GdiFlush().as_bool() },
+            "the owned swatch did not repaint its entire client area"
+        );
+        Ok(())
+    }
+
     pub fn create(bounds: RECT, overlap: bool) -> Result<Self> {
         let module = unsafe { GetModuleHandleW(None)? };
         let class = WNDCLASSW {
@@ -548,9 +586,12 @@ unsafe extern "system" fn test_window_proc(
         let dc = BeginPaint(window, &mut paint);
         let bgr = ((FOREIGN_RGB & 0xff) << 16) | (FOREIGN_RGB & 0xff00) | (FOREIGN_RGB >> 16);
         let brush = CreateSolidBrush(COLORREF(bgr));
-        FillRect(dc, &paint.rcPaint, brush);
+        let filled = FillRect(dc, &paint.rcPaint, brush) != 0;
         let _ = DeleteObject(brush.into());
-        let _ = EndPaint(window, &paint);
+        let ended = EndPaint(window, &paint).as_bool();
+        if filled && ended && SWATCH_REPAINT.get() == Some((window, paint.rcPaint)) {
+            SWATCH_REPAINT.set(None);
+        }
         LRESULT(0)
     }
 }

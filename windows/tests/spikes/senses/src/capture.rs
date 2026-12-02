@@ -27,7 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, factory};
 
 use crate::capture_baseline::{Sample, Stability};
-use crate::capture_worker::{Transcript, approved_case_shape};
+use crate::capture_worker::{Transcript, approved_case_shape, approved_covered_case};
 use crate::desktop::{self, FOREIGN_RGB, emit, wait};
 
 const FIXTURE_RGB: u32 = 0xea34b9;
@@ -38,7 +38,7 @@ const MAX_WORKER_TRACE_BYTES: u64 = 16 * 1024;
 const TRACE_KIT: &str = r"C:\Program Files\BackstageSensesWgcTrace";
 const TRACE_RESULTS: &str = r"C:\BackstageE0\senses-wgc-trace-results";
 
-pub struct LiveTrace(PathBuf);
+pub struct LiveTrace(PathBuf, &'static str);
 
 impl LiveTrace {
     pub fn prove(fixture: &Path, gate: &Path, refresh: bool) -> Result<Self> {
@@ -63,7 +63,7 @@ impl LiveTrace {
         for path in [&running, fixture, case] {
             desktop::ordinary_path(path)?;
         }
-        Ok(Self(gate.to_path_buf()))
+        Ok(Self(gate.to_path_buf(), "wgc-worker.jsonl"))
     }
 
     fn create(&self) -> Result<File> {
@@ -75,9 +75,62 @@ impl LiveTrace {
             .create_new(true)
             .share_mode(FILE_SHARE_READ.0)
             .custom_flags(FILE_FLAG_WRITE_THROUGH.0)
-            .open(self.0.with_file_name("wgc-worker.jsonl"))
-            .context("create the fresh write-through WGC worker trace")
+            .open(self.0.with_file_name(self.1))
+            .context("create the fresh write-through capture worker trace")
     }
+}
+
+pub struct CoveredGates {
+    compositor: PathBuf,
+    done: PathBuf,
+    repaint: bool,
+}
+
+impl CoveredGates {
+    pub fn prove(
+        fixture: &Path,
+        source: &str,
+        go: &Path,
+        compositor: PathBuf,
+        done: PathBuf,
+    ) -> Result<(Self, LiveTrace)> {
+        let kit = Path::new(TRACE_KIT);
+        let probe = std::env::current_exe()?;
+        let repaint = desktop::same_path(&probe, &kit.join("senses-covered-present-probe.exe"));
+        let case = go
+            .parent()
+            .context("covered evidence needs a case directory")?;
+        ensure!(
+            (repaint || desktop::same_path(&probe, &kit.join("senses-covered-probe.exe")))
+                && desktop::same_path(fixture, &kit.join("BackstageWin32Fixture.exe"))
+                && approved_covered_case(go, source)
+                && case
+                    .parent()
+                    .and_then(Path::parent)
+                    .is_some_and(|root| { desktop::same_path(root, Path::new(TRACE_RESULTS)) })
+                && compositor == case.join("compositor-ready")
+                && done == case.join("done"),
+            "covered evidence requires the protected Win32 fixture and fixed case gates"
+        );
+        for path in [&probe, fixture, case] {
+            desktop::ordinary_path(path)?;
+        }
+        Ok((
+            Self {
+                compositor,
+                done,
+                repaint,
+            },
+            LiveTrace(go.to_path_buf(), "capture-worker.jsonl"),
+        ))
+    }
+}
+
+fn qpc() -> Result<i64> {
+    let mut counter = 0;
+    unsafe { QueryPerformanceCounter(&mut counter)? };
+    ensure!(counter > 0, "capture QPC is unavailable");
+    Ok(counter)
 }
 
 pub fn stage(name: &str, detail: Value) -> Result<()> {
@@ -424,7 +477,7 @@ fn collect(
             .read_to_end(&mut bytes)?;
         ensure!(
             bytes.len() as u64 <= MAX_WORKER_TRACE_BYTES,
-            "WGC worker trace exceeded its evidence limit"
+            "capture worker trace exceeded its evidence limit"
         );
         bytes
     } else {
@@ -616,6 +669,7 @@ pub fn run(
     gate: Option<&Path>,
     refresh: bool,
     trace: Option<LiveTrace>,
+    covered: Option<CoveredGates>,
 ) -> Result<u8> {
     let stimulus = if refresh {
         "fixture-refresh-tile"
@@ -630,6 +684,13 @@ pub fn run(
     let center = baseline
         .center
         .context("stable fixture baseline has no center")?;
+    let watch = covered
+        .as_ref()
+        .map(|_| desktop::ForegroundWatch::start(window))
+        .transpose()?;
+    if let Some(watch) = &watch {
+        watch.unchanged()?;
+    }
     emit(json!({
         "event":"ready","fixturePid":fixture.pid,"title":fixture.title,"source":source,"scenario":scenario,
         "dpi":unsafe { GetDpiForWindow(window) }, "stimulus":stimulus,
@@ -643,16 +704,80 @@ pub fn run(
         "fixture changed after capture setup: {}",
         current.diagnostic()
     );
-    let _swatch = if scenario == "covered" {
+    let swatch = if scenario == "covered" {
+        if let Some(watch) = &watch {
+            watch.unchanged()?;
+            emit(json!({"event":"overlap-prepare","qpc":qpc()?}))?;
+        }
         let swatch = desktop::TestWindow::create(bounds, true)?;
         unsafe { DwmFlush()? };
         ensure!(
             unsafe { WindowFromPoint(center) } == swatch.0,
             "foreign swatch did not cover the fixture"
         );
-        emit(json!({"event":"overlap-confirmed","swatchRgb":"24C78F",
-            "swatchWidth":bounds.right - bounds.left,"swatchHeight":bounds.bottom - bounds.top}))?;
+        let mut overlap = json!({"event":"overlap-confirmed","swatchRgb":"24C78F",
+            "swatchWidth":bounds.right - bounds.left,"swatchHeight":bounds.bottom - bounds.top});
+        if covered.is_some() {
+            overlap["qpc"] = json!(qpc()?);
+            overlap["swatchHwnd"] = json!(swatch.0.0.addr());
+        }
+        emit(overlap)?;
         Some(swatch)
+    } else {
+        None
+    };
+    let check_covered = || -> Result<()> {
+        if let (Some(watch), Some(swatch)) = (&watch, &swatch) {
+            watch.unchanged()?;
+            let current = BaselineObservation::read(fixture, window);
+            ensure!(
+                current.drawable()
+                    && current.bounds == Some(bounds)
+                    && desktop::window_rect(swatch.0)? == bounds
+                    && unsafe { WindowFromPoint(center) } == swatch.0
+                    && desktop::input_desktop()? == "Default",
+                "covered fixture, swatch, or console changed: {}",
+                current.diagnostic()
+            );
+        }
+        Ok(())
+    };
+    let wait_covered_gate =
+        |path: &Path, seconds, repaint: Option<&desktop::TestWindow>| -> Result<()> {
+            let mut attempts = 0;
+            let mut next_paint = Instant::now();
+            wait(Duration::from_secs(seconds), || {
+                check_covered()?;
+                if path.is_file() {
+                    return Ok(Some(()));
+                }
+                if let Some(swatch) = repaint
+                    && attempts < 3
+                    && Instant::now() >= next_paint
+                {
+                    attempts += 1;
+                    let request = qpc()?;
+                    emit(
+                        json!({"event":"covered-swatch-repaint-request","attempt":attempts,
+                    "swatchHwnd":swatch.0.0.addr(),"qpc":request}),
+                    )?;
+                    swatch.repaint_swatch()?;
+                    unsafe { DwmFlush()? };
+                    check_covered()?;
+                    emit(
+                        json!({"event":"covered-swatch-repainted","attempt":attempts,
+                    "swatchHwnd":swatch.0.0.addr(),"requestQpc":request,"qpc":qpc()?}),
+                    )?;
+                    next_paint = Instant::now() + Duration::from_millis(200);
+                }
+                Ok(None)
+            })?
+            .with_context(|| format!("covered evidence gate was not opened: {}", path.display()))?;
+            desktop::ordinary_path(path)
+        };
+    let started = if let Some(gates) = &covered {
+        wait_covered_gate(&gates.compositor, 7, None)?;
+        Some(qpc()?)
     } else {
         None
     };
@@ -666,6 +791,11 @@ pub fn run(
         .context("input desktop never left Default")?;
     }
     let mut sample = collect(source, window, fixture, trace.as_ref())?;
+    if let Some(start) = started {
+        let end = qpc()?;
+        check_covered()?;
+        sample["coveredInterval"] = json!({"startQpc":start,"endQpc":end});
+    }
     let stayed_secure = secure && desktop::input_desktop().ok().as_deref() != Some("Default");
     let reading = &sample["reading"];
     let enough_marker = reading["fixturePixels"]
@@ -696,5 +826,14 @@ pub fn run(
     sample["verdict"] = json!(verdict);
     sample["desktopNonDefaultBeforeAndAfter"] = json!(stayed_secure);
     emit(sample)?;
+    if let Some(gates) = &covered {
+        let repaint = if gates.repaint && verdict == "correct-and-clean" {
+            swatch.as_ref()
+        } else {
+            None
+        };
+        wait_covered_gate(&gates.done, 25, repaint)?;
+        emit(json!({"event":"covered-complete","qpc":qpc()?}))?;
+    }
     Ok(if verdict == "correct-and-clean" { 0 } else { 2 })
 }

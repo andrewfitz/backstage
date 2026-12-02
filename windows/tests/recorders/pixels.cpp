@@ -3,6 +3,7 @@
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <wrl/client.h>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -29,12 +30,68 @@ struct Frame {
     }
 };
 
+struct Staging {
+    ComPtr<ID3D11Texture2D> texture;
+    bool retired = false;
+};
+
+static Staging* available_staging(ID3D11DeviceContext& context, std::array<Staging, 2>& slots) {
+    for (auto& slot : slots) {
+        if (slot.retired) {
+            D3D11_MAPPED_SUBRESOURCE discarded{};
+            const auto status = context.Map(
+                slot.texture.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &discarded);
+            if (status == DXGI_ERROR_WAS_STILL_DRAWING) {
+                continue;
+            }
+            check(status, "reclaim busy desktop staging texture");
+            context.Unmap(slot.texture.Get(), 0);
+            slot.retired = false;
+        }
+        return &slot;
+    }
+    return nullptr;
+}
+
+static void missed_frame(const Output& output, const DXGI_OUTDUPL_FRAME_INFO& info,
+                         const char* reason, ULONGLONG waitMs, bool wasBusy, std::mutex& log) {
+    const std::lock_guard guard(log);
+    std::printf("{\"event\":\"frame-missed\",\"output\":\"%ls\",\"present_qpc\":%lld,"
+                "\"accumulated\":%u,\"masked\":%s,\"reason\":\"%s\",\"wait_ms\":%llu,\"hresult\":%s}\n",
+                output.name.c_str(), info.LastPresentTime.QuadPart, info.AccumulatedFrames,
+                info.ProtectedContentMaskedOut ? "true" : "false", reason, waitMs,
+                wasBusy ? "\"0x887A000A\"" : "null");
+    std::fflush(stdout);
+}
+
+static bool stop_file_ready(const wchar_t* path) {
+    if (!path) {
+        return false;
+    }
+    const auto attributes = GetFileAttributesW(path);
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        if (GetLastError() == ERROR_FILE_NOT_FOUND) {
+            return false;
+        }
+        throw std::runtime_error("read the recorder stop receipt");
+    }
+    if (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) {
+        throw std::runtime_error("invalid recorder stop receipt");
+    }
+    return true;
+}
+
 static void record(Output& output, ULONGLONG start, unsigned long duration,
-                   std::mutex& log, std::atomic_bool& failed) {
+                   std::mutex& log, std::atomic_bool& failed, bool boundedReadback,
+                   const wchar_t* stopPath, std::atomic_bool& stopObserved) {
     try {
-        ComPtr<ID3D11Texture2D> staging;
+        std::array<Staging, 2> slots;
         D3D11_TEXTURE2D_DESC desc{};
         while (!failed && elapsed(start) < duration) {
+            if (stop_file_ready(stopPath)) {
+                stopObserved = true;
+                break;
+            }
             DXGI_OUTDUPL_FRAME_INFO info{};
             ComPtr<IDXGIResource> resource;
             const auto result = output.duplication->AcquireNextFrame(10, &info, &resource);
@@ -49,8 +106,27 @@ static void record(Output& output, ULONGLONG start, unsigned long duration,
 
             ComPtr<ID3D11Texture2D> texture;
             check(resource.As(&texture), "query desktop texture");
-            if (!staging) {
-                texture->GetDesc(&desc);
+            D3D11_TEXTURE2D_DESC present{};
+            if (boundedReadback) {
+                texture->GetDesc(&present);
+                if (desc.Width && (present.Width != desc.Width || present.Height != desc.Height ||
+                    present.Format != desc.Format || present.MipLevels != desc.MipLevels ||
+                    present.ArraySize != desc.ArraySize || present.SampleDesc.Count != desc.SampleDesc.Count ||
+                    present.SampleDesc.Quality != desc.SampleDesc.Quality)) {
+                    throw std::runtime_error("desktop texture layout changed during readback");
+                }
+            }
+            auto* slot = boundedReadback ? available_staging(*output.context.Get(), slots) : &slots[0];
+            if (!slot) {
+                missed_frame(output, info, "staging-busy", 0, true, log);
+                continue;
+            }
+            if (!slot->texture) {
+                if (boundedReadback) {
+                    desc = present;
+                } else {
+                    texture->GetDesc(&desc);
+                }
                 if (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM) {
                     throw std::runtime_error("unexpected desktop format");
                 }
@@ -58,11 +134,44 @@ static void record(Output& output, ULONGLONG start, unsigned long duration,
                 desc.BindFlags = 0;
                 desc.MiscFlags = 0;
                 desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-                check(output.device->CreateTexture2D(&desc, nullptr, &staging), "create staging texture");
+                check(output.device->CreateTexture2D(&desc, nullptr, &slot->texture), "create staging texture");
             }
-            output.context->CopyResource(staging.Get(), texture.Get());
+            if (boundedReadback && elapsed(start) >= duration) {
+                missed_frame(output, info, "recording-deadline", 0, false, log);
+                break;
+            }
+            output.context->CopyResource(slot->texture.Get(), texture.Get());
             D3D11_MAPPED_SUBRESOURCE data{};
-            check(output.context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &data), "map desktop texture");
+            if (boundedReadback) {
+                output.context->Flush();
+                const auto queued = GetTickCount64();
+                bool wasBusy = false;
+                bool mappedFrame = false;
+                while (elapsed(queued) < 250 && elapsed(start) < duration) {
+                    const auto mapped = output.context->Map(
+                        slot->texture.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &data);
+                    if (mapped != DXGI_ERROR_WAS_STILL_DRAWING) {
+                        check(mapped, "map desktop texture without waiting");
+                        mappedFrame = true;
+                        break;
+                    }
+                    wasBusy = true;
+                    Sleep(5);
+                }
+                if (!mappedFrame) {
+                    // Only reclaim this texture once its abandoned GPU copy can be mapped.
+                    slot->retired = true;
+                    const auto reason = elapsed(start) >= duration ? "recording-deadline" : "map-busy-timeout";
+                    missed_frame(output, info, reason, elapsed(queued), wasBusy, log);
+                    continue;
+                }
+            } else {
+                check(output.context->Map(slot->texture.Get(), 0, D3D11_MAP_READ, 0, &data), "map desktop texture");
+            }
+            if (boundedReadback && (!data.pData || data.RowPitch / sizeof(std::uint32_t) < desc.Width)) {
+                output.context->Unmap(slot->texture.Get(), 0);
+                throw std::runtime_error("invalid mapped desktop texture layout");
+            }
             unsigned long long pink = 0;
             unsigned long long green = 0;
             for (UINT y = 0; y < desc.Height; ++y) {
@@ -74,7 +183,7 @@ static void record(Output& output, ULONGLONG start, unsigned long duration,
                     green += rgb == 0x24C78F;
                 }
             }
-            output.context->Unmap(staging.Get(), 0);
+            output.context->Unmap(slot->texture.Get(), 0);
 
             const std::lock_guard guard(log);
             std::printf("{\"event\":\"frame\",\"output\":\"%ls\",\"present_qpc\":%lld,"
@@ -94,11 +203,18 @@ static void record(Output& output, ULONGLONG start, unsigned long duration,
 int wmain(int argc, wchar_t** argv) {
     try {
         if (argc < 2) {
-            throw std::runtime_error("usage: pixels --list | SECONDS DISPLAY [DISPLAY ...]");
+            throw std::runtime_error("usage: pixels --list | SECONDS [--bounded-readback [--stop-file PATH]] DISPLAY [DISPLAY ...]");
         }
         const bool list = argc == 2 && std::wstring(argv[1]) == L"--list";
-        if (!list && argc < 3) {
+        const bool boundedReadback = !list && argc >= 3 && std::wstring(argv[2]) == L"--bounded-readback";
+        const bool stopRequested = boundedReadback && argc >= 4 && std::wstring(argv[3]) == L"--stop-file";
+        const int firstDisplay = stopRequested ? 5 : boundedReadback ? 3 : 2;
+        if (!list && argc <= firstDisplay) {
             throw std::runtime_error("specify each user output by DISPLAY name");
+        }
+        const auto* stopPath = stopRequested ? argv[4] : nullptr;
+        if (stop_file_ready(stopPath)) {
+            throw std::runtime_error("expected a fresh recorder stop receipt");
         }
         const auto duration = list ? 0 : number(argv[1], 1, 600) * 1000;
         std::vector<Output> outputs;
@@ -132,7 +248,7 @@ int wmain(int argc, wchar_t** argv) {
                                 desc.DesktopCoordinates.bottom);
                     continue;
                 }
-                for (int i = 2; i < argc; ++i) {
+                for (int i = firstDisplay; i < argc; ++i) {
                     if (name != argv[i]) {
                         continue;
                     }
@@ -153,25 +269,31 @@ int wmain(int argc, wchar_t** argv) {
         if (list) {
             return 0;
         }
-        if (outputs.size() != static_cast<size_t>(argc - 2)) {
+        if (outputs.size() != static_cast<size_t>(argc - firstDisplay)) {
             throw std::runtime_error("each requested display must be attached and listed once");
         }
         std::mutex log;
         std::atomic_bool failed{false};
+        std::atomic_bool stopObserved{false};
         const auto start = GetTickCount64();
         std::vector<std::jthread> workers;
-        std::printf("{\"event\":\"ready\",\"outputs\":%zu}\n", outputs.size());
+        std::printf("{\"event\":\"ready\",\"outputs\":%zu%s}\n", outputs.size(),
+                    boundedReadback ? ",\"bounded_readback\":true,\"recoverable_frame_misses\":true" : "");
         std::fflush(stdout);
         for (auto& output : outputs) {
             workers.emplace_back(record, std::ref(output), start, duration,
-                                 std::ref(log), std::ref(failed));
+                                 std::ref(log), std::ref(failed), boundedReadback, stopPath, std::ref(stopObserved));
         }
         workers.clear();
         if (!factory->IsCurrent()) {
             throw std::runtime_error("DXGI adapter topology changed during capture");
         }
         if (!failed) {
-            std::puts("{\"event\":\"done\"}");
+            if (boundedReadback) {
+                std::printf("{\"event\":\"done\",\"end_reason\":\"%s\"}\n", stopObserved ? "requested" : "deadline");
+            } else {
+                std::puts("{\"event\":\"done\"}");
+            }
         }
         return failed ? 1 : 0;
     } catch (const std::exception& error) {
