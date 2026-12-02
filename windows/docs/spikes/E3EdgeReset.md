@@ -54,3 +54,10 @@ proof changes only the owned path position and preserves saved topology.
 It retains the signed baseline-attempt record even if the cursor fails to
 cross. Guard dispatch still requires a successful independent crossing
 and a verified disarmed reset on that same lease.
+
+The wider diagnostic grants a signed 22-second window only to
+`cross-baseline`. The native worker confirms its unguarded trial is still
+live before issuing that grant. Focus and guarded motion use the original
+13-second grants. In the native ARM64 completion, the unguarded cursor
+crossed the seam, the disarmed setup reset joined, and the same hardware
+vector produced one suppressed callback. Full E3 qualification remains open.

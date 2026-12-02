@@ -101,7 +101,7 @@ def move_for(plan, action, actions=ACTIONS):
             for axis, value in zip(("x", "y"), plan["delta"], strict=True)]
 
 
-def dispatch(args, key, request, plan, actions=ACTIONS):
+def dispatch(args, key, request, plan, actions=ACTIONS, freshness=qmp.timely):
     name, device, inode = qmp.prove_local(args)
     qmp.require(name == request["qemuName"] and request["launcherPid"] == args.pid,
                 "live QEMU monitor differs from the exact signed request")
@@ -114,7 +114,7 @@ def dispatch(args, key, request, plan, actions=ACTIONS):
     events = move_for(plan, action, actions)
     qmp.require(qmp.canonical(request.get("approvedMove")) == qmp.canonical(events),
                 "guest motion differs from the independently pinned calibration vector")
-    qmp.timely(request)
+    freshness(request)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
         connection.settimeout(3)
         connection.connect(str(args.socket))
@@ -144,7 +144,7 @@ def dispatch(args, key, request, plan, actions=ACTIONS):
                             "guarded grant differs from the proven baseline HID route")
             qmp.require(qmp.prove_local(args) == (name, device, inode),
                         "QMP launch scope changed before dispatch")
-            qmp.timely(request)
+            freshness(request)
             index = actions.index(action)
             nonce = request["runNonce"]
             qmp.require(not index or (args.claims / f"{nonce}-{actions[index - 1]}").is_file(),
@@ -152,7 +152,7 @@ def dispatch(args, key, request, plan, actions=ACTIONS):
             courier.save(args.claims / f"{nonce}-{action}", (request["signature"] + "\n").encode("ascii"))
             receipt_path = args.receipts / f'{request["runNonce"]}-{action}.json'
             with receipt_path.open("xb") as output:
-                qmp.timely(request)
+                freshness(request)
                 issued = time.time_ns()
                 start = time.monotonic_ns()
                 reply = monitor.request("input-send-event", {"events": events}) if events else None

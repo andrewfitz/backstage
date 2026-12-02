@@ -89,13 +89,15 @@ def exercise_setup(config, output, jobs, stage, tools, ops, result):
         raw = ops["RawMouse"](setup, tools["winapi"])
         try:
             control.send(f'bind {ready["sink_pid"]}')
+            baseline_arm_started = time.monotonic()
             control.send("arm-baseline")
             armed = control.expect("baseline-armed")
             require([armed["x"], armed["y"]] == origin, "native positive control did not arm at the pinned origin")
             quiet = []
             raw.pump(quiet)
             require(not quiet, "unexpected pointer activity before the baseline grant")
-            baseline, frames, clock = ops["grant"](output, tools, "cross-baseline", dict(scope, approvedMove=move), key, raw)
+            baseline, frames, clock = ops["grant"](output, tools, "cross-baseline", dict(scope, approvedMove=move), key, raw,
+                                                 baseline_arm_started=baseline_arm_started)
             control.send("crossing")
             if wide:
                 native = control.expect("baseline-attempt")

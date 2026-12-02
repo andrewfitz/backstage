@@ -14,6 +14,7 @@ from uuid import UUID, uuid4
 
 
 WIDE_GUARD_MODE = "lease-edge-64-guarded-reset"
+WIDE_BASELINE_WINDOW_CLASS = "wide-diagnostic-baseline-22s"
 GUARDED_SETUP_MODES = ("lease-edge-guarded-reset", WIDE_GUARD_MODE)
 SETUP_MODES = ("lease-edge-setup", *GUARDED_SETUP_MODES)
 
@@ -157,11 +158,24 @@ def verify_clock(clock, request, receipt, signature, key, observed):
     return clock
 
 
-def grant(output, tools, name, data, key, raw=None):
+def grant_terms(name, mode, now, baseline_arm_started):
+    if name == "cross-baseline" and mode == WIDE_GUARD_MODE:
+        # The native crossing wait starts after the worker sends arm-baseline.
+        # Reserve at least four seconds of its 30-second wait after expiry.
+        require(baseline_arm_started is not None and 0 <= now - baseline_arm_started <= 4,
+                "the native wide-baseline wait cannot cover a 22-second grant")
+        return 22, {"windowClass": WIDE_BASELINE_WINDOW_CLASS}
+    return 13, {}
+
+
+def grant(output, tools, name, data, key, raw=None, *, baseline_arm_started=None):
     motion = name != "focus-sink"
-    deadline = time.monotonic() + 13
     now = time.time_ns()
-    request = dict(data, action=name, requestId=uuid4().hex, issuedUnixNs=now, expiresUnixNs=now + 13_000_000_000)
+    start = time.monotonic()
+    seconds, window = grant_terms(name, data.get("calibrationMode"), start, baseline_arm_started)
+    deadline = start + seconds
+    request = dict(data, **window, action=name, requestId=uuid4().hex, issuedUnixNs=now,
+                   expiresUnixNs=now + seconds * 1_000_000_000)
     request["signature"] = tools["signature"](key, b"request", request)
     tools["write_json"](output / f"{name}.request.json", request)
     path = output / f"{name}.receipt.json"

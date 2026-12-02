@@ -30,11 +30,11 @@ def signature(key, domain, record):
     return hmac.new(key, domain + b"\0" + payload, hashlib.sha256).hexdigest()
 
 
-def timely(request):
+def timely(request, window_ns=13_000_000_000):
     now = time.time_ns()
     issue = request["issuedUnixNs"]
     end = request["expiresUnixNs"]
-    require(type(issue) is int and type(end) is int and end - issue == 13_000_000_000
+    require(type(issue) is int and type(end) is int and end - issue == window_ns
             and issue <= now < end - 250_000_000,
             "the authenticated request is outside its dispatch window")
 
@@ -48,7 +48,7 @@ def private_path(path, directory):
             "private host key or claim directory ownership is invalid")
 
 
-def read_request(args, name):
+def read_request(args, name, freshness=timely):
     private_path(args.seal_key, False)
     private_path(args.claims, True)
     private_path(args.receipts, True)
@@ -65,7 +65,7 @@ def read_request(args, name):
             and re.fullmatch("[0-9a-f]{32}", request["requestId"])
             and request["action"] in ("focus-sink", "cross-baseline", "return-origin", "cross-guarded"),
             "request authentication or exact QMP binding failed")
-    timely(request)
+    freshness(request)
     return key, request
 
 

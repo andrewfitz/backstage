@@ -8,6 +8,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import e3_courier as courier
+from e3_edge_reset_host import DIAGNOSTIC_BASELINE_WINDOW, WIDE, edge_freshness
 
 
 class OperatorRouteTests(unittest.TestCase):
@@ -77,6 +78,26 @@ class OperatorRouteTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "SSH wrapper"):
                 guest.call("request", 1)
             invoke.assert_not_called()
+
+
+class EdgeWindowTests(unittest.TestCase):
+    def test_diagnostic_window_is_limited_to_the_exact_wide_baseline(self):
+        request = {
+            "calibrationMode": WIDE,
+            "action": "cross-baseline",
+            "issuedUnixNs": 1_000_000_000,
+            "expiresUnixNs": 23_000_000_000,
+            "windowClass": DIAGNOSTIC_BASELINE_WINDOW,
+        }
+        with patch("e3_qmp.time.time_ns", return_value=14_334_800_000):
+            edge_freshness(request)
+            with self.assertRaisesRegex(ValueError, "cannot use the wider"):
+                edge_freshness(dict(request, action="cross-guarded"))
+            with self.assertRaisesRegex(ValueError, "diagnostic window class"):
+                edge_freshness(dict(request, windowClass="other"))
+        with patch("e3_qmp.time.time_ns", return_value=22_750_000_000):
+            with self.assertRaisesRegex(ValueError, "outside its dispatch window"):
+                edge_freshness(request)
 
 
 if __name__ == "__main__":

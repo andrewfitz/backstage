@@ -20,7 +20,7 @@ from e3_qmp import private_path, prove_local, read_request, require, signature, 
 
 
 HELPER = Path(__file__).with_name("e3_qmp.py")
-HELPER_HASH = "64761d93c8f7a2582f92a4cac13f534d256a07246f6f72e96089968cb5bca583"
+HELPER_HASH = "3a38982529193416c73587250003a56affb1a127334d1a24711b4663e633919b"
 REMOTE = Path(__file__).with_name("e3_courier_guest.ps1")
 REMOTE_HASH = "4db392fcffa78cd1869a48d58f689cfb02cdf3715ffd7a2499bd14a566f7103d"
 POWERSHELL = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"

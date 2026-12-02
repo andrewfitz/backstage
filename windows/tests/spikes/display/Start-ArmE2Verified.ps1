@@ -328,7 +328,7 @@ if ($E3Cursor) {
                     ($E3SlotBounds -join ',') -cne '-1920,-1016,1920,1080' -or $E3MaximumPhysicalDelta -ne 16) {
                     throw 'The 64-pixel diagnostic requires its exact independent topology and motion pins.'
                 }
-                $e3ArchiveHash = '6d7aa5e38254ac1c0485f6264d2d16070a58dce6ec584e6fe0439af5f9ff198b'
+                $e3ArchiveHash = 'd28c6944ca34ba61aa094ae04aa68459943ff5cbe3746b084e8ff1670a860b66'
             }
         }
     }

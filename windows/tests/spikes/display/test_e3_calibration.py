@@ -1,6 +1,6 @@
 import unittest
 
-from run_e3_calibration import checked_frame, verify_clock
+from run_e3_calibration import WIDE_GUARD_MODE, checked_frame, grant_terms, verify_clock
 from run_e3_cursor import signature
 from run_e3_cursor import contains
 from run_e3_setup_trial import within_edge
@@ -59,6 +59,16 @@ class CalibrationClockTests(unittest.TestCase):
 
 
 class OwnedEdgeTests(unittest.TestCase):
+    def test_only_fresh_wide_unguarded_baseline_can_use_extended_window(self):
+        self.assertEqual(grant_terms("cross-baseline", WIDE_GUARD_MODE, 10, 6),
+                         (22, {"windowClass": "wide-diagnostic-baseline-22s"}))
+        for action, mode in (("focus-sink", WIDE_GUARD_MODE), ("cross-guarded", WIDE_GUARD_MODE),
+                             ("cross-baseline", "lease-edge-guarded-reset"), ("cross-baseline", "same-output")):
+            self.assertEqual(grant_terms(action, mode, 10, 0), (13, {}))
+        for started in (None, 5.99, 10.01):
+            with self.subTest(started=started), self.assertRaisesRegex(RuntimeError, "native wide-baseline wait"):
+                grant_terms("cross-baseline", WIDE_GUARD_MODE, 10, started)
+
     def test_observed_magnitude_may_vary_within_the_same_pinned_edge(self):
         span = (-1920, -1079, 0, 1)
         for position in ([-1, 0], [-6, 0], [-8, 0], [-16, 0]):

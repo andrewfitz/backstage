@@ -19,11 +19,27 @@ ORIGIN = [0, 0]
 WIDE_ORIGIN = [0, 32]
 WIDE_SLOT = {"x": -1920, "y": -1016, "width": 1920, "height": 1080}
 PRIMARY = [0, 0, 1024, 768]
+DIAGNOSTIC_BASELINE_WINDOW = "wide-diagnostic-baseline-22s"
 
 
 def actions(plan):
     prefix = ("focus-sink", "cross-baseline")
     return prefix + ("cross-guarded",) if plan["mode"] in (GUARDED, WIDE) else prefix
+
+
+def edge_freshness(request):
+    diagnostic_baseline = request["calibrationMode"] == WIDE and request["action"] == "cross-baseline"
+    if diagnostic_baseline:
+        qmp.require(request.get("windowClass") == DIAGNOSTIC_BASELINE_WINDOW,
+                    "wide unguarded positive control lacks its exact diagnostic window class")
+        qmp.timely(request, window_ns=22_000_000_000)
+    else:
+        qmp.require("windowClass" not in request, "this edge grant cannot use the wider diagnostic window")
+        qmp.timely(request)
+
+
+def dispatch_edge(args, key, request, plan, known):
+    return calibration.dispatch(args, key, request, plan, known, freshness=edge_freshness)
 
 
 def read_plan(path):
@@ -308,7 +324,7 @@ def finalize(guest, args, plan, known, installer, nonce, key, sink):
                 cleanupVerified=True, runNonce=nonce)
 
 
-def run(guest, args, plan, send=calibration.dispatch):
+def run(guest, args, plan, send=dispatch_edge):
     evidence = args.evidence
     evidence.mkdir(mode=0o700)
     qmp.private_path(evidence, True)
@@ -329,7 +345,7 @@ def run(guest, args, plan, send=calibration.dispatch):
             args.request = evidence / "requests" / f"{action}.request.json"
             courier.save(args.request, request_bytes)
             courier.save(evidence / "requests" / f"{action}.control.jsonl", control)
-            key, request = qmp.read_request(args, args.name)
+            key, request = qmp.read_request(args, args.name, freshness=edge_freshness)
             qmp.require(request["action"] == action, "unexpected native edge action")
             if action != "focus-sink":
                 calibration.guest_clock(request, response["guestUnixNs"])
