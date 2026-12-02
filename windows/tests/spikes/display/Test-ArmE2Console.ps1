@@ -49,6 +49,7 @@ $contract = 'contract'
 $pins = @('computer', 'guid', 'mac')
 $out = '.'
 $result = @{}
+$config = [pscustomobject]@{ firstPartyE1 = $false }
 foreach ($failure in 'probe', 'completion', 'baseline') {
     $calls = [Collections.Generic.List[string]]::new()
     $message = $null
@@ -63,9 +64,10 @@ Write-Output 'ARM E2 stops after a probe, completion or topology failure.'
 # Exercise the elevated runner's actual task lifecycle and cleanup gate
 # without registering tasks or changing PnP state.
 $runner = Join-Path $PSScriptRoot 'Invoke-ArmE2.ps1'
+$FirstPartyE1 = $false
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($runner, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
-foreach ($functionName in 'Invoke-ConsolePhase', 'Remove-OwnedTask', 'Invoke-Cleanup', 'Invoke-ProtectedTeardown') {
+foreach ($functionName in 'Invoke-ConsolePhase', 'Remove-OwnedTask', 'Invoke-Cleanup', 'Invoke-ProtectedTeardown', 'Read-FrameRequests') {
     $definition = $ast.Find({
         param($node)
         $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $functionName
@@ -230,3 +232,61 @@ foreach ($workerExit in @($null, 0, 17)) {
     }
 }
 Write-Output 'ARM E2 requires a typed console-process exit code after joining its descendants.'
+
+# Use the actual bounded reader and an ordinary temporary mailbox. Only the
+# registry effects are simulated, because this test can run on any host.
+$bootstrap = Join-Path $PSScriptRoot 'Start-ArmE2Verified.ps1'
+$bootstrapAst = [System.Management.Automation.Language.Parser]::ParseFile($bootstrap, [ref]$tokens, [ref]$errors)
+if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
+$reader = $bootstrapAst.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Read-BoundedBytes'
+}, $false)
+if (-not $reader) { throw 'The bounded mailbox reader is absent.' }
+. ([scriptblock]::Create($reader.Extent.Text))
+
+$frameMailbox = [IO.Path]::GetTempFileName()
+$graphicsKey = 'graphics'
+$captureKey = 'capture'
+$captureDirectory = 'capture-directory'
+$frameTriggers = @(154, 155)
+$expectedFrameRequests = "154`n155`n"
+$report.frameCapture = @{ applied = @() }
+$registry = @{
+    CaptureFolder = $captureDirectory; TriggerUniqueness = 0
+    CaptureCount = 1; SkipFrames = 1; ScaleFactor = 100; CaptureSessionID = 0
+}
+function Get-ItemProperty { $registry }
+function Get-ItemPropertyValue { 0x2200 }
+function Set-ItemProperty([string]$LiteralPath, [string]$Name, [int]$Value) {
+    if ($LiteralPath -ne $captureKey -or $Name -ne 'TriggerUniqueness') { throw 'Unexpected registry write.' }
+    $registry[$Name] = $Value
+}
+
+try {
+    foreach ($badRequest in "155`n", "154`n155`n", ('1' * 33)) {
+        [IO.File]::WriteAllText($frameMailbox, $badRequest)
+        $rejected = $false
+        try { Read-FrameRequests } catch { $rejected = $true }
+        if (-not $rejected -or $registry.TriggerUniqueness -ne 0 -or $report.frameCapture.applied.Count) {
+            throw 'The IddCx trigger accepted a request before its phase.'
+        }
+    }
+    [IO.File]::WriteAllText($frameMailbox, '15')
+    Read-FrameRequests
+    if ($registry.TriggerUniqueness -ne 0) { throw 'The IddCx trigger accepted a partial request.' }
+    [IO.File]::WriteAllText($frameMailbox, "154`n")
+    Read-FrameRequests
+    Read-FrameRequests
+    if ($registry.TriggerUniqueness -ne 154 -or $report.frameCapture.applied.Count -ne 1) {
+        throw 'The approved first IddCx trigger was skipped or repeated.'
+    }
+    [IO.File]::WriteAllText($frameMailbox, $expectedFrameRequests)
+    Read-FrameRequests
+    if ($registry.TriggerUniqueness -ne 155 -or ($report.frameCapture.applied -join ',') -ne '154,155') {
+        throw 'The IddCx triggers were not applied in order.'
+    }
+} finally {
+    [IO.File]::Delete($frameMailbox)
+}
+Write-Output 'ARM E1 accepts exactly the two pinned IddCx trigger requests in order.'

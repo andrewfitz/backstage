@@ -210,6 +210,51 @@ impl Config {
         Ok(Snapshot { paths })
     }
 
+    #[cfg(feature = "e1-frames")]
+    pub(crate) fn require_e1_capture_scope(&self, expected: Option<(u64, u32)>) -> Result<()> {
+        use crate::topology::{CaptureTechnology, allows_e1_capture};
+        let classify = |technology| match technology {
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI => CaptureTechnology::Hdmi,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED
+            | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL => CaptureTechnology::Indirect,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_MIRACAST => CaptureTechnology::Miracast,
+            _ => CaptureTechnology::Other,
+        };
+        let mut owned = 0;
+        for path in &self.paths {
+            let target = path.targetInfo;
+            let mut base = DISPLAYCONFIG_TARGET_BASE_TYPE {
+                header: header::<DISPLAYCONFIG_TARGET_BASE_TYPE>(
+                    DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_BASE_TYPE,
+                    target.adapterId,
+                    target.id,
+                ),
+                ..Default::default()
+            };
+            unsafe { status(DisplayConfigGetDeviceInfo(&mut base.header)) }
+                .context("Query the base output technology for the E1 capture scope")?;
+            let adapter = luid(target.adapterId);
+            let is_owned = expected == Some((adapter, target.id));
+            ensure!(
+                allows_e1_capture(
+                    is_owned,
+                    classify(target.outputTechnology),
+                    classify(base.baseOutputTechnology),
+                ),
+                "The active CCD layout has a different indirect-output scope (adapter LUID {adapter:#x}, target {}, owned {is_owned}, path technology {}, base technology {})",
+                target.id,
+                target.outputTechnology.0,
+                base.baseOutputTechnology.0,
+            );
+            owned += usize::from(is_owned);
+        }
+        ensure!(
+            owned == usize::from(expected.is_some()),
+            "The exact E1 capture target is absent or ambiguous"
+        );
+        Ok(())
+    }
+
     pub fn target_inventory(&self, instance: &str) -> Result<Vec<Value>> {
         let mut observations = Vec::new();
         for path in &self.paths {
@@ -380,6 +425,22 @@ fn verified_monitor(path: &Path) -> Result<HMONITOR> {
         "Monitor geometry does not match the pinned extended target"
     );
     Ok(monitor)
+}
+
+#[cfg(feature = "e1-frames")]
+pub(crate) fn require_nonprimary_monitor(path: &Path) -> Result<()> {
+    use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
+    let monitor = verified_monitor(path)?;
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetMonitorInfoW(monitor, &mut info).ok()? };
+    ensure!(
+        info.dwFlags & MONITORINFOF_PRIMARY == 0,
+        "The IddCx frame capture target is the primary monitor"
+    );
+    Ok(())
 }
 
 pub fn scale(path: &Path) -> Result<i32> {

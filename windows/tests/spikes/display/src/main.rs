@@ -1,5 +1,7 @@
 #[cfg(windows)]
 mod device;
+#[cfg(all(windows, feature = "e1-frames"))]
+mod e1_frames;
 #[cfg(all(windows, feature = "e3-probe"))]
 mod e3;
 #[cfg(all(windows, feature = "e4-signals"))]

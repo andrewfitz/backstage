@@ -487,12 +487,16 @@ namespace BackstageE0
         private static readonly Color[] first = { Color.Red, Color.Lime, Color.Blue, Color.White };
         private static readonly Color[] second = { Color.Aqua, Color.Fuchsia, Color.Yellow, Color.Black };
         private readonly byte[] cue;
+        private readonly bool coverDisplay;
         private int phase, tick;
 
         public PatternWindow(Rectangle display) : this(display, null) { }
 
-        public PatternWindow(Rectangle display, string frameCue)
+        public PatternWindow(Rectangle display, string frameCue) : this(display, frameCue, false) { }
+
+        public PatternWindow(Rectangle display, string frameCue, bool coverDisplay)
         {
+            this.coverDisplay = coverDisplay;
             if (!String.IsNullOrEmpty(frameCue))
                 cue = Guid.ParseExact(frameCue, "N").ToByteArray();
             Text = "Backstage E0 IddCx frame pattern";
@@ -502,7 +506,7 @@ namespace BackstageE0
             ShowInTaskbar = false;
             TopMost = true;
             DoubleBuffered = true;
-            Bounds = new Rectangle(display.X + Offset, display.Y + Offset, Edge, Edge);
+            Bounds = coverDisplay ? display : new Rectangle(display.X + Offset, display.Y + Offset, Edge, Edge);
         }
 
         protected override bool ShowWithoutActivation { get { return true; } }
@@ -527,6 +531,11 @@ namespace BackstageE0
 
         protected override void OnPaint(PaintEventArgs args)
         {
+            if (coverDisplay)
+            {
+                args.Graphics.Clear(Color.Black);
+                args.Graphics.TranslateTransform(Offset, Offset);
+            }
             Color[] colors = phase == 0 ? first : second;
             for (int i = 0; i < colors.Length; i++)
             {

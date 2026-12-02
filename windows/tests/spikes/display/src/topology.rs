@@ -59,6 +59,33 @@ pub struct Snapshot {
     pub paths: Vec<Path>,
 }
 
+#[cfg(feature = "e1-frames")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CaptureTechnology {
+    Hdmi,
+    Indirect,
+    Miracast,
+    Other,
+}
+
+#[cfg(feature = "e1-frames")]
+pub(crate) fn allows_e1_capture(
+    owned: bool,
+    path: CaptureTechnology,
+    base: CaptureTechnology,
+) -> bool {
+    use CaptureTechnology::{Hdmi, Indirect, Miracast};
+    if owned {
+        // Backstage's monitor descriptor advertises HDMI. The independent
+        // base type must still identify this as an indirect display.
+        matches!(path, Indirect | Hdmi) && base == Indirect
+    } else {
+        ![path, base]
+            .iter()
+            .any(|technology| matches!(technology, Indirect | Miracast))
+    }
+}
+
 impl Snapshot {
     pub fn originals(&self, instance: &str) -> Vec<&Path> {
         self.paths
@@ -165,6 +192,22 @@ pub fn candidates(hidden: Rect, originals: &[&Path], shared: u32) -> Vec<(i32, i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "e1-frames")]
+    #[test]
+    fn e1_hdmi_path_exception_requires_the_owned_indirect_base_target() {
+        use CaptureTechnology::{Hdmi, Indirect, Miracast, Other};
+        assert!(allows_e1_capture(true, Hdmi, Indirect));
+        assert!(allows_e1_capture(true, Indirect, Indirect));
+        assert!(!allows_e1_capture(true, Hdmi, Hdmi));
+        assert!(!allows_e1_capture(true, Other, Indirect));
+        assert!(!allows_e1_capture(true, Miracast, Indirect));
+        assert!(!allows_e1_capture(false, Hdmi, Indirect));
+        assert!(!allows_e1_capture(false, Indirect, Hdmi));
+        assert!(!allows_e1_capture(false, Other, Miracast));
+        assert!(allows_e1_capture(false, Hdmi, Hdmi));
+        assert!(allows_e1_capture(false, Other, Other));
+    }
 
     fn path(instance: &str, source: u32, target: u32, x: i32, y: i32) -> Path {
         Path {

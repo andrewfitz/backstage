@@ -101,3 +101,21 @@ signs and tests the trial package, then checks the restored layouts. A timeout
 with uncertain console-process exit retains the task, device and package.
 Use the protected `result.json` in the run directory to identify outstanding
 resources and the last verified phase.
+
+### First-party E1 frames
+
+Build the ARM64 display probe with the `e1-frames` feature and pack it with
+the current worker scripts and `IddSample.Native.cs`. Use the same seven ZIP
+entries, pinned unsigned driver package and EWDK hashes. Pass `-FirstPartyE1`
+to the trusted bootstrap to select the two-frame trial. It shares the E2
+installer, task and driver lifetime. A console with one direct display and a
+guest with no existing IddCx capture settings are required.
+
+The medium-integrity console paints two cues on one leased Backstage display.
+The elevated installer accepts the two pinned trigger requests in order and
+writes the IddCx capture settings. The worker verifies the matching frame dumps,
+and records their target, sequence and SHA-256. The protected report includes
+the two frame records and the cleanup evidence. Raw frames stay in the private
+capture directory until the run verifies process-tree exit and removes its
+devnode, capture settings and dumps. If recovery is required, the protected
+report identifies any remaining configuration and files.

@@ -13,7 +13,8 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[a-z0-9][a-z0-9_-]{0,14}$')][string]$ExpectedComputerName,
     [Parameter(Mandatory)][guid]$ExpectedMachineGuid,
     [Parameter(Mandatory)][ValidatePattern('^(?:[0-9a-f]{12}|(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2})$')][string]$ExpectedMacAddress,
-    [ValidateRange(45, 1200)][int]$TaskWaitSeconds = 420
+    [ValidateRange(45, 1200)][int]$TaskWaitSeconds = 420,
+    [switch]$FirstPartyE1
 )
 
 Set-StrictMode -Version Latest
@@ -57,7 +58,11 @@ if ($nics.Count -ne 1 -or $computer.Manufacturer -notmatch 'QEMU|UTM|Apple' -or
 }
 if ((Confirm-SecureBootUEFI) -ne $false) { throw 'Secure Boot must already be off in this disposable VM.' }
 $nativeSource = Join-Path $TrustedBundle 'IddSample.Native.cs'
-Add-Type -Path $nativeSource -ReferencedAssemblies 'System.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll'
+Add-Type -AssemblyName WindowsBase, PresentationCore, System.Xaml
+$nativeReferences = @('System.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll',
+    [System.Windows.Int32Rect].Assembly.Location, [System.Windows.Media.Imaging.WmpBitmapDecoder].Assembly.Location,
+    [System.Xaml.XamlReader].Assembly.Location)
+Add-Type -Path $nativeSource -ReferencedAssemblies $nativeReferences
 if (-not [BackstageE0.Native]::IsNativeArm64() -or ([BackstageE0.Native]::CodeIntegrityOptions() -band 2) -eq 0) {
     throw 'Run native ARM64 Windows PowerShell on the already TESTSIGN-enabled guest.'
 }
@@ -134,6 +139,106 @@ function Set-Phase([string]$Phase) {
     $report.phase = $Phase
     Save-Report
 }
+function Initialize-FrameCapture {
+    $report.frameCapture.configuration = 'initializing'
+    Save-Report
+    New-TrialDirectory $captureDirectory 'ReadAndExecute'
+    $acl = Get-Acl -LiteralPath $captureDirectory
+    $localService = [Security.Principal.SecurityIdentifier]::new('S-1-5-19')
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+        $localService, 'Modify', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+    Set-Acl -LiteralPath $captureDirectory -AclObject $acl
+
+    # The console may append an exact pinned trigger request. Its token cannot
+    # replace the file, write the registry or write to the frame dump directory.
+    Save-ProtectedBytes $frameMailbox ([byte[]]@())
+    $acl = Get-Acl -LiteralPath $frameMailbox
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+        $consoleSid, 'AppendData,Synchronize', 'Allow'))
+    Set-Acl -LiteralPath $frameMailbox -AclObject $acl
+
+    New-Item -Path $captureKey | Out-Null
+    New-ItemProperty -LiteralPath $captureKey -Name CaptureFolder -PropertyType String -Value $captureDirectory | Out-Null
+    $parameters = @{ TriggerUniqueness = 0; CaptureCount = 1; SkipFrames = 1; ScaleFactor = 100; CaptureSessionID = 0 }
+    foreach ($name in $parameters.Keys) {
+        New-ItemProperty -LiteralPath $captureKey -Name $name -PropertyType DWord -Value $parameters[$name] | Out-Null
+    }
+    New-ItemProperty -LiteralPath $graphicsKey -Name IddCxDebugCtrl -PropertyType DWord -Value 0x2200 | Out-Null
+    $report.frameCapture.configuration = 'active'
+    Save-Report
+}
+
+function Read-FrameRequests {
+    # The ACL is append-only for the console and the directory is protected.
+    # Open shared so a complete request may be read while the worker runs.
+    $stream = [IO.File]::Open($frameMailbox, 'Open', 'Read', 'ReadWrite')
+    try { $bytes = Read-BoundedBytes $stream 32 }
+    finally { $stream.Dispose() }
+    $requests = [Text.Encoding]::ASCII.GetString($bytes)
+    $completed = [int]$report.frameCapture.applied.Count
+    if (-not $expectedFrameRequests.StartsWith($requests, [StringComparison]::Ordinal)) {
+        throw 'Unexpected first-party frame trigger request.'
+    }
+    $lineCount = [regex]::Matches($requests, "`n").Count
+    if ($lineCount -gt ($completed + 1)) { throw 'First-party frame triggers must arrive one phase at a time.' }
+    if ($lineCount -eq ($completed + 1)) {
+        $trigger = $frameTriggers[$completed]
+        $properties = Get-ItemProperty -LiteralPath $captureKey
+        $prior = if ($completed) { $frameTriggers[$completed - 1] } else { 0 }
+        if ($properties.CaptureFolder -cne $captureDirectory -or $properties.TriggerUniqueness -ne $prior -or
+            $properties.CaptureCount -ne 1 -or $properties.SkipFrames -ne 1 -or
+            $properties.ScaleFactor -ne 100 -or $properties.CaptureSessionID -ne 0 -or
+            (Get-ItemPropertyValue -LiteralPath $graphicsKey -Name IddCxDebugCtrl) -ne 0x2200) {
+            throw 'The first-party frame capture settings changed before the trigger.'
+        }
+        Set-ItemProperty -LiteralPath $captureKey -Name TriggerUniqueness -Value $trigger
+        $report.frameCapture.applied += $trigger
+        Save-Report
+    }
+}
+
+function Remove-FrameCapture {
+    if (Test-Path -LiteralPath $captureKey) {
+        $owner = (Get-Item -LiteralPath $captureKey).GetValue('CaptureFolder')
+        # Initialization can fail before the key records ownership. Retain
+        # an unowned or replaced key for review in the protected recovery log.
+        if ($owner -cne $captureDirectory) { throw 'Frame capture settings do not identify this run.' }
+        $debug = (Get-Item -LiteralPath $graphicsKey).GetValue('IddCxDebugCtrl')
+        if ($null -ne $debug) {
+            if ($debug -ne 0x2200) { throw 'IddCx debug settings changed during the run.' }
+            Remove-ItemProperty -LiteralPath $graphicsKey -Name IddCxDebugCtrl
+        }
+        Remove-Item -LiteralPath $captureKey
+    } elseif ($report.frameCapture.configuration -eq 'active') {
+        throw 'The owned frame capture settings disappeared during the run.'
+    }
+    if ((Test-Path -LiteralPath $captureKey) -or
+        (Get-Item -LiteralPath $graphicsKey).GetValueNames() -contains 'IddCxDebugCtrl') {
+        throw 'IddCx debug settings remain after cleanup.'
+    }
+    $report.frameCapture.configuration = 'removed'
+}
+
+function Remove-FrameDumps {
+    if (-not (Test-Path -LiteralPath $captureDirectory)) {
+        $report.frameCapture.dumpsRemoved = $true
+        return
+    }
+    $folder = Get-Item -LiteralPath $captureDirectory
+    $owner = (Get-Acl -LiteralPath $captureDirectory).GetOwner([Security.Principal.SecurityIdentifier])
+    if (-not $folder.PSIsContainer -or ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        $owner.Value -ne $administrators.Value) { throw 'Frame dump directory ownership changed.' }
+    $files = @(Get-ChildItem -LiteralPath $captureDirectory -Force)
+    foreach ($file in $files) {
+        if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'Unexpected entry in the trial frame dump directory.'
+        }
+    }
+    foreach ($file in $files) { Remove-Item -LiteralPath $file.FullName -Force }
+    [IO.Directory]::Delete($captureDirectory, $false)
+    $report.frameCapture.dumpsRemoved = $true
+}
+
 function Save-ConsoleConfig {
     $pending = "$config.pending"
     $topology = if ($report.console.Contains('Baseline')) { $report.console.Baseline.topology }
@@ -143,7 +248,8 @@ function Save-ConsoleConfig {
         inputs = $PinnedInputs; archiveSha256 = $ArchiveSha256
         signedDllSha256 = $report.signedDllSha256; catalogSha256 = $report.catalogSha256
         signedPackage = $consolePackage
-        baselineTopology = $topology
+        baselineTopology = $topology; firstPartyE1 = $FirstPartyE1.IsPresent
+        frameCaptureDirectory = $captureDirectory; frameTriggers = $frameTriggers; frameMailbox = $frameMailbox
     } | ConvertTo-Json -Depth 30 | Set-Content -LiteralPath $pending -Encoding UTF8
     if ([IO.File]::Exists($config)) { [IO.File]::Replace($pending, $config, [NullString]::Value) }
     else { [IO.File]::Move($pending, $config) }
@@ -253,7 +359,12 @@ function Invoke-ConsolePhase([string]$Phase) {
     $elapsed = [Diagnostics.Stopwatch]::StartNew()
     Start-ScheduledTask -TaskName $taskName
     $resultPath = Join-Path $consoleOutput "$Phase.json"
+    $triggerError = $null
     while ($elapsed.Elapsed.TotalSeconds -lt $TaskWaitSeconds) {
+        if ($FirstPartyE1 -and $Phase -eq 'Exercise' -and -not $triggerError) {
+            try { Read-FrameRequests }
+            catch { $triggerError = $_.ToString() }
+        }
         if ((Test-Path -LiteralPath $resultPath -PathType Leaf) -and
             (Get-ScheduledTask -TaskName $taskName).State -eq 'Ready') {
             $taskInfo = Get-ScheduledTaskInfo -TaskName $taskName
@@ -280,7 +391,11 @@ function Invoke-ConsolePhase([string]$Phase) {
             }
             if ($Phase -eq 'Exercise') { $report.exerciseProcessExit = 'verified' }
             Save-Report
+            if ($triggerError) { throw "First-party frame trigger failed. $triggerError" }
             if (-not $result.ok) { throw "Console phase $Phase failed. $($result.error)" }
+            if ($FirstPartyE1 -and $Phase -eq 'Exercise' -and $report.frameCapture.applied.Count -ne 2) {
+                throw 'The first-party frame run did not acknowledge both capture triggers.'
+            }
             return $result
         }
         Start-Sleep -Milliseconds 250
@@ -368,6 +483,19 @@ $inputs = Join-Path $run 'inputs'
 $consolePackage = Join-Path $inputs 'signed-package'
 $worker = Join-Path $TrustedBundle 'Run-ArmE2Console.ps1'
 $config = Join-Path $inputs 'config.json'
+$captureDirectory = Join-Path $inputs 'iddcx-frame-capture'
+$frameMailbox = Join-Path $inputs 'frame-triggers.txt'
+$graphicsKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers'
+$captureKey = Join-Path $graphicsKey 'IddCxFrameCapture'
+$frameTriggers = @()
+$expectedFrameRequests = ''
+$captureMutex = $null
+$ownsCaptureMutex = $false
+if ($FirstPartyE1) {
+    $firstTrigger = [int](1 + ([BitConverter]::ToUInt32([guid]::NewGuid().ToByteArray(), 0) % 2147483646))
+    $frameTriggers = @($firstTrigger, ($firstTrigger + 1))
+    $expectedFrameRequests = "$($frameTriggers[0])`n$($frameTriggers[1])`n"
+}
 $nodeMarker = Join-Path $protected 'ws2-root-ownership.txt'
 $nodePending = Join-Path $protected 'ws2-root-registration-pending.txt'
 $instance = 'ROOT\BACKSTAGEDISPLAY\0000'
@@ -376,6 +504,7 @@ $pnputil = Join-Path $env:SystemRoot 'System32\pnputil.exe'
 $reportPath = Join-Path $protected 'result.json'
 $report = [ordered]@{
     ok = $false; phase = 'preflight'; runId = $runId; platform = 'ARM64'; kitVersion = $KitVersion
+    trial = if ($FirstPartyE1) { 'e1-firstparty' } else { 'e2' }
     archiveSha256 = $ArchiveSha256; inputs = $PinnedInputs
     signToolSha256 = $ExpectedSignToolSha256; inf2CatSha256 = $ExpectedInf2CatSha256
     infSha256 = $expectedInfSha256; unsignedDllSha256 = $expectedDllSha256; catalogSha256 = $null
@@ -384,6 +513,12 @@ $report = [ordered]@{
     baselinePnp = @(); restoredPnp = @()
     error = $null; cleanupErrors = @(); exerciseProcessExit = 'not-started'
     native = [ordered]@{}; nativeProcessExit = 'not-started'
+}
+if ($FirstPartyE1) {
+    $report.frameCapture = [ordered]@{
+        configuration = 'not-started'; directory = $captureDirectory
+        triggers = $frameTriggers; applied = @(); dumpsRemoved = $false
+    }
 }
 $stageAttempted = $false
 $success = $false
@@ -394,6 +529,16 @@ catch [Threading.AbandonedMutexException] { $ownsMutex = $true }
 if (-not $ownsMutex) { $mutex.Dispose(); throw 'An ARM64 E2 trial is already running.' }
 
 try {
+    if ($FirstPartyE1) {
+        $captureMutex = [Threading.Mutex]::new($false, 'Global\Backstage-E0-IddCx-Sample')
+        try { $ownsCaptureMutex = $captureMutex.WaitOne(0) }
+        catch [Threading.AbandonedMutexException] { $ownsCaptureMutex = $true }
+        if (-not $ownsCaptureMutex) { throw 'Another IddCx diagnostic capture is running.' }
+        if ((Test-Path -LiteralPath $captureKey) -or
+            (Get-Item -LiteralPath $graphicsKey).GetValueNames() -contains 'IddCxDebugCtrl') {
+            throw 'The guest already has IddCx frame capture or debug settings.'
+        }
+    }
     $deviceInventory = @(Get-PnpDevice)
     if (@(Get-BackstageNodes $deviceInventory).Count -or @(Get-BackstagePackages).Count) {
         throw 'A Backstage devnode or staged package already exists.'
@@ -408,6 +553,16 @@ try {
     Save-Report
     Save-ConsoleConfig
     $baseline = Invoke-ConsolePhase 'Baseline'
+    if ($FirstPartyE1) {
+        $paths = @($baseline.topology.active.paths)
+        # CCD reports the internal connector as the signed form of 0x80000000.
+        # Only recognized direct connector technologies qualify for capture.
+        $directTechnologies = @(0..6) + @(8..14) + @(18, [int]::MinValue)
+        if ($paths.Count -ne 1 -or $paths[0].mode.outputTechnology -notin $directTechnologies -or
+            ($paths[0].mode.pathFlags -band 1) -eq 0 -or $paths[0].mode.targetAvailable -ne $true) {
+            throw 'First-party E1 requires one active direct guest display before the test device starts.'
+        }
+    }
 
     Set-Phase 'sign'
     $signing = Join-Path $protected 'package'
@@ -458,6 +613,10 @@ try {
     New-TrialDirectory $consolePackage 'ReadAndExecute'
     Copy-Item -LiteralPath $inf, $dll, $cat -Destination $consolePackage
 
+    if ($FirstPartyE1) {
+        Set-Phase 'frame-capture-setup'
+        Initialize-FrameCapture
+    }
     Set-Phase 'node-create'
     $pins = @($ExpectedComputerName, $machineGuid, $mac, $protected, $report.publishedInf)
     Invoke-LoggedNative 'node-create' $nodeProbe (@('node-create') + $pins)
@@ -490,6 +649,16 @@ try {
                     if (Test-Path -LiteralPath $registrationRecords | Where-Object { $_ }) {
                         throw 'A native registration record remains.'
                     }
+                }
+            }
+            if ($FirstPartyE1 -and $report.frameCapture.configuration -ne 'not-started') {
+                Invoke-Cleanup 'Remove owned IddCx diagnostics' {
+                    if (@(Get-BackstageNodes @(Get-PnpDevice)).Count) { throw 'The trial devnode is still present.' }
+                    Remove-FrameCapture
+                }
+                Invoke-Cleanup 'Remove private IddCx frame dumps' {
+                    if ($report.frameCapture.configuration -ne 'removed') { throw 'Frame capture settings still require recovery.' }
+                    Remove-FrameDumps
                 }
             }
             if ($stageAttempted) {
@@ -550,12 +719,20 @@ try {
             }
         }
         $report.ok = $success -and -not $report.cleanupErrors.Count
-        $report.phase = if ($report.exerciseProcessExit -eq 'unverified' -or $report.nativeProcessExit -eq 'unverified') {
+        $captureStillOwned = $FirstPartyE1 -and $report.frameCapture.configuration -ne 'not-started' -and
+            ($report.frameCapture.configuration -ne 'removed' -or -not $report.frameCapture.dumpsRemoved)
+        $report.phase = if ($report.exerciseProcessExit -eq 'unverified' -or $report.nativeProcessExit -eq 'unverified' -or
+            $captureStillOwned) {
             'recovery-required'
         } else { 'complete' }
         try { Save-Report }
-        finally { Write-Host "ARM64 E2 evidence: $reportPath" }
+        finally {
+            $label = if ($FirstPartyE1) { 'E1 first-party' } else { 'E2' }
+            Write-Host "ARM64 $label evidence: $reportPath"
+        }
     }
+    if ($ownsCaptureMutex) { $captureMutex.ReleaseMutex() }
+    if ($captureMutex) { $captureMutex.Dispose() }
     $mutex.ReleaseMutex()
     $mutex.Dispose()
 }

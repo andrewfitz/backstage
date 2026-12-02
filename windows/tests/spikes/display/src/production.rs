@@ -62,6 +62,8 @@ mod tests {
     }
 }
 
+#[cfg(all(windows, feature = "e1-frames"))]
+pub(crate) use native::e1_firstparty;
 #[cfg(all(windows, feature = "e3-probe"))]
 pub(crate) use native::e3_owned;
 #[cfg(windows)]
@@ -512,6 +514,83 @@ mod native {
         execute_trial(guest, pin, private_home_root, plug, |trial| {
             trial.run(guest)
         })
+    }
+
+    #[cfg(feature = "e1-frames")]
+    pub(crate) fn e1_firstparty(
+        guest: &GuestPin,
+        pin: &ProbePin,
+        private_home_root: &Path,
+        capture: &crate::e1_frames::Capture<'_>,
+    ) -> Result<()> {
+        let plug = Plug {
+            slot: 1,
+            width: 1920,
+            height: 1080,
+            scale_percent: 100,
+        };
+        execute_trial(guest, pin, private_home_root, plug, |trial| {
+            let driver = trial.inspector.identity();
+            Config::active()?.require_e1_capture_scope(None)?;
+            let baseline = trial.topology.capture_baseline(driver)?;
+            trial.check_restored()?;
+            require_console(trial.inspector)?;
+            let owner = trial
+                .primary
+                .as_mut()
+                .context("Missing frame proof lease handle")?;
+            ensure!(all_free(trial.inspector)?, "Driver slot ownership changed");
+            owner.ensure(u32::from(trial.slot), trial.mode)?;
+            let slots = [trial.slot];
+            wait_until(DISPLAY_WAIT, || trial.topology.verify(driver, &slots))?;
+            let placed = trial.topology.place(driver, &slots, Some(&baseline))?;
+            let bounds = placed
+                .bounds(trial.slot)
+                .context("Missing leased slot bounds")?;
+            let path = snapshot()?.layout_target(driver.instance_id())?.clone();
+            ensure!(
+                (
+                    path.bounds.x,
+                    path.bounds.y,
+                    path.bounds.width,
+                    path.bounds.height
+                ) == (bounds.x, bounds.y, bounds.width, bounds.height)
+                    && (bounds.width, bounds.height) == (plug.width, plug.height)
+                    && !path.monitor_path.is_empty(),
+                "Could not bind the exact leased slot to a CCD monitor interface"
+            );
+            let verify = || {
+                require_console(trial.inspector)?;
+                trial.check_originals()?;
+                let active = Config::active()?;
+                let current = active.snapshot()?;
+                ensure!(
+                    trial.topology.verify(driver, &slots)? == placed
+                        && current.layout_target(driver.instance_id())? == &path
+                        && trial
+                            .primary
+                            .as_ref()
+                            .context("Missing frame proof lease")?
+                            .owned_mode(u32::from(trial.slot))?
+                            == Some(trial.mode),
+                    "The E1 slot lease or its display identity changed"
+                );
+                active.require_e1_capture_scope(Some(path.target))?;
+                crate::windows_topology::require_nonprimary_monitor(&path)
+            };
+            verify()?;
+            let frames = capture.run(trial.home, &path, verify)?;
+            emit(
+                "e1-frames",
+                json!({
+                    "source":"IddCxFrameCapture",
+                    "slot":trial.slot,
+                    "path":path,
+                    "frames":frames,
+                }),
+            )
+        })?;
+        emit("complete", json!({"ok":true}))
     }
 
     #[cfg(feature = "e3-probe")]

@@ -25,7 +25,7 @@ const DRIVER_LINGER: u32 = 15;
 const EXPIRY_LINGER: u32 = 3;
 const DISPLAY_WAIT: Duration = Duration::from_secs(10);
 
-fn emit(event: &str, data: Value) -> Result<()> {
+pub(crate) fn emit(event: &str, data: Value) -> Result<()> {
     let elapsed_ms = unsafe { GetTickCount64() };
     let mut output = io::stdout().lock();
     writeln!(
@@ -584,6 +584,47 @@ pub fn execute() -> Result<()> {
             )
         }
         [mode, device @ ..] if mode == "inspect" && device.len() == 3 => inspect(&pin(device)),
+        #[cfg(feature = "e1-frames")]
+        [
+            mode,
+            name,
+            guid,
+            mac,
+            path,
+            instance,
+            class,
+            home,
+            script,
+            capture,
+            first,
+            second,
+            mailbox,
+        ] if mode == "e1-firstparty" => {
+            ensure!(
+                instance.eq_ignore_ascii_case(backstage_driver_setup::INSTANCE_ID),
+                "E1 requires the exact Backstage trial devnode"
+            );
+            let guest = GuestPin {
+                name: name.clone(),
+                machine_guid: guid.clone(),
+                mac: mac.clone(),
+            };
+            guest.verify()?;
+            Session::read()?.require_console()?;
+            let _lock = ExperimentLock::acquire()?;
+            let device = DevicePin {
+                path: path.clone(),
+                instance: instance.clone(),
+                class: class.clone(),
+            };
+            let capture = crate::e1_frames::Capture {
+                script: script.as_ref(),
+                directory: capture.as_ref(),
+                mailbox: mailbox.as_ref(),
+                triggers: [first.parse()?, second.parse()?],
+            };
+            crate::production::e1_firstparty(&guest, &device, home.as_ref(), &capture)
+        }
         #[cfg(feature = "e4-signals")]
         [mode, name, guid, mac, adapter, nonce, seconds] if mode == "e4-signals" => {
             let guest = GuestPin {

@@ -2,12 +2,114 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$ConfigPath,
-    [Parameter(Mandatory)][ValidateSet('Baseline', 'Exercise', 'Restored')][string]$Phase
+    [Parameter(Mandatory)][ValidateSet('Baseline', 'Exercise', 'Restored', 'Cue')][string]$Phase
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $config = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
+if ($Phase -eq 'Cue') {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+    $session = (Get-Process -Id $PID).SessionId
+    if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -or
+        $session -eq 0 -or [Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
+        throw 'The frame cue requires the unelevated interactive STA worker.'
+    }
+    Add-Type -AssemblyName WindowsBase, PresentationCore, System.Xaml
+    $nativeReferences = @('System.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll',
+        [System.Windows.Int32Rect].Assembly.Location, [System.Windows.Media.Imaging.WmpBitmapDecoder].Assembly.Location,
+        [System.Xaml.XamlReader].Assembly.Location)
+    Add-Type -Path (Join-Path $PSScriptRoot 'IddSample.Native.cs') -ReferencedAssemblies $nativeReferences
+    if (-not [BackstageE0.Native]::IsNativeArm64() -or
+        $session -ne [BackstageE0.Native]::WTSGetActiveConsoleSessionId()) {
+        throw 'The frame cue worker is outside the active console.'
+    }
+    $context = [BackstageE0.Native]::SetThreadDpiAwarenessContext([IntPtr]::new(-4))
+    if ($context -eq [IntPtr]::Zero) { throw 'Could not set the frame cue DPI context.' }
+    $display = [Drawing.Rectangle]::new($config.x, $config.y, $config.width, $config.height)
+    $window = $null
+    $previous = $null
+    $dumpTarget = $null
+    $fingerprint = '^(?<target>S0_Ad[0-9a-f]{1,16}_T[0-9a-f]+)_Frame(?<frame>\d+)_\d+_\d+\.(?:png|jxr)$'
+    function Assert-CueDisplay {
+        $outputs = @([Windows.Forms.Screen]::AllScreens | Where-Object { $_.Bounds.IntersectsWith($display) })
+        if ($outputs.Count -ne 1 -or $outputs[0].Primary -or $outputs[0].Bounds -ne $display -or
+            $session -ne [BackstageE0.Native]::WTSGetActiveConsoleSessionId() -or
+            [BackstageE0.Native]::InputDesktopName() -cne 'Default') {
+            throw 'The cue bounds are outside the exact non-primary console monitor.'
+        }
+        if ($window -and $window.Visible -and
+            $window.RectangleToScreen($window.ClientRectangle) -ne $display) {
+            throw 'The cue client bounds moved away from the leased monitor.'
+        }
+    }
+    try {
+        [Console]::WriteLine('ready')
+        foreach ($framePhase in 0, 1) {
+            if ([Console]::ReadLine() -cne "paint $framePhase") { throw 'Unexpected cue paint command.' }
+            Assert-CueDisplay
+            if (-not $window) {
+                $window = [BackstageE0.PatternWindow]::new($display, $config.cue, $true)
+                $window.Show()
+            }
+            Assert-CueDisplay
+            $window.PaintFrame($framePhase)
+            Assert-CueDisplay
+            [Console]::WriteLine('painted')
+            $command = [Console]::ReadLine()
+            if ($command -cnotmatch "^match $framePhase ([1-9][0-9]{0,9})$") {
+                throw 'Unexpected cue matching command.'
+            }
+            $trigger = [uint32]$Matches[1]
+            $matched = $null
+            $deadline = [DateTime]::UtcNow.AddSeconds(15)
+            do {
+                Assert-CueDisplay
+                $window.PaintFrame($framePhase)
+                foreach ($file in @(Get-ChildItem -LiteralPath $config.captureDirectory -Force)) {
+                    if ($file.PSIsContainer -or $file.Name -notmatch $fingerprint -or
+                        $file.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {
+                        throw 'The private IddCx capture directory contains an unexpected file.'
+                    }
+                    $target = $Matches.target.ToLowerInvariant()
+                    $frame = [uint64]$Matches.frame
+                    if ($dumpTarget -and $target -cne $dumpTarget) {
+                        throw 'IddCx produced dumps for multiple targets.'
+                    }
+                    $dumpTarget = $target
+                    if ($matched -or ($previous -and $frame -le $previous.frameNumber)) { continue }
+                    try {
+                        if (-not $window.MatchesCapturedFrame($file.FullName, $framePhase, $display.Width, $display.Height)) {
+                            continue
+                        }
+                        $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
+                    } catch [System.Management.Automation.MethodInvocationException], [IO.IOException] {
+                        # A newly enumerated dump may still be getting written.
+                        continue
+                    }
+                    $matched = [ordered]@{
+                        phase = $framePhase; trigger = $trigger; target = $target; frameNumber = $frame
+                        filename = $file.Name; sha256 = $hash
+                    }
+                }
+                if ($matched) { break }
+                Start-Sleep -Milliseconds 85
+            } while ([DateTime]::UtcNow -lt $deadline)
+            if (-not $matched) { throw "No matching private IddCx frame for phase $framePhase." }
+            Assert-CueDisplay
+            $previous = $matched
+            [Console]::WriteLine(($matched | ConvertTo-Json -Compress))
+        }
+        if ([Console]::ReadLine() -cne 'close') { throw 'Missing cue teardown command.' }
+    } finally {
+        if ($window) { $window.Dispose() }
+        [void][BackstageE0.Native]::SetThreadDpiAwarenessContext($context)
+        $identity.Dispose()
+    }
+    return
+}
+
 $out = Join-Path $config.output $Phase
 $result = [ordered]@{ ok = $false; phase = $Phase; error = $null; topology = $null; childrenJoined = $true }
 
@@ -80,6 +182,41 @@ function Invoke-Exercise {
     Invoke-LoggedProbe 'control-contract' $contract @($device.devicePath)
     Assert-Baseline 'control-contract'
     $pinnedInterface = $pins + @($device.devicePath, $device.instanceId, $device.interfaceGuid)
+    if ($config.firstPartyE1) {
+        $name = 'e1-firstparty'
+        $privateHome = Join-Path $out 'firstparty-home'
+        New-Item -Path $privateHome -ItemType Directory | Out-Null
+        Invoke-LoggedProbe $name $probe (@($name) + $pinnedInterface + @(
+            $privateHome, $PSCommandPath, $config.frameCaptureDirectory,
+            [string]$config.frameTriggers[0], [string]$config.frameTriggers[1], $config.frameMailbox))
+        Assert-Complete $name
+        $records = @(Get-Content -LiteralPath (Join-Path $out "$name.stdout.txt") | ConvertFrom-Json)
+        $observations = @($records | Where-Object event -eq 'e1-frames')
+        $restored = @($records | Where-Object event -eq 'production-cleanup')
+        if ($observations.Count -ne 1 -or $observations[0].data.source -cne 'IddCxFrameCapture' -or
+            $observations[0].data.slot -ne 1 -or $observations[0].data.path.adapter_instance -ine $device.instanceId -or
+            $restored.Count -ne 1 -or -not $restored[0].data.allSlotsFree -or
+            -not $restored[0].data.originalTopologyRestored -or -not $restored[0].data.originalSavedTopologyRestored -or
+            $restored[0].data.releaseErrors.Count) {
+            throw 'First-party E1 did not verify IddCx frame origin and lease cleanup.'
+        }
+        $frames = @($observations[0].data.frames)
+        if ($frames.Count -ne 2 -or $frames[0].target -ine $frames[1].target -or
+            $frames[0].frameNumber -ge $frames[1].frameNumber -or $frames[0].sha256 -ieq $frames[1].sha256) {
+            throw 'First-party E1 did not verify two distinct ordered frames from one IddCx target.'
+        }
+        for ($index = 0; $index -lt 2; $index++) {
+            if ($frames[$index].phase -ne $index -or $frames[$index].trigger -ne $config.frameTriggers[$index] -or
+                $frames[$index].sha256 -notmatch '^[0-9a-f]{64}$' -or
+                $frames[$index].target -notmatch '^S0_Ad[0-9a-f]{1,16}_T[0-9a-f]+$') {
+                throw 'First-party E1 frame evidence did not match the pinned trigger and IddCx dump identity.'
+            }
+        }
+        Assert-Baseline $name
+        $result.frameEvidence = $observations[0].data
+        $result.frameCleanup = $restored[0].data
+        return
+    }
     $slot = 2
     foreach ($scale in '100', '200') {
         $name = "e2-$scale"
@@ -136,7 +273,11 @@ try {
     }
     $nativeSource = Join-Path $PSScriptRoot 'IddSample.Native.cs'
     $result.childrenJoined = $false
-    Add-Type -Path $nativeSource -ReferencedAssemblies 'System.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll'
+    Add-Type -AssemblyName WindowsBase, PresentationCore, System.Xaml
+    $nativeReferences = @('System.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll',
+        [System.Windows.Int32Rect].Assembly.Location, [System.Windows.Media.Imaging.WmpBitmapDecoder].Assembly.Location,
+        [System.Xaml.XamlReader].Assembly.Location)
+    Add-Type -Path $nativeSource -ReferencedAssemblies $nativeReferences
     Add-Type -TypeDefinition @'
 using System;
 using System.ComponentModel;

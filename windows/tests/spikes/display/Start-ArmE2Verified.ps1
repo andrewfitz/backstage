@@ -17,7 +17,8 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[a-z0-9][a-z0-9_-]{0,14}$')][string]$ExpectedComputerName,
     [Parameter(Mandatory)][guid]$ExpectedMachineGuid,
     [Parameter(Mandatory)][ValidatePattern('^(?:[0-9a-f]{12}|(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2})$')][string]$ExpectedMacAddress,
-    [ValidateRange(45, 1200)][int]$TaskWaitSeconds = 420
+    [ValidateRange(45, 1200)][int]$TaskWaitSeconds = 420,
+    [switch]$FirstPartyE1
 )
 
 Set-StrictMode -Version Latest
@@ -211,6 +212,7 @@ $entryArgs = @{
     ExpectedSignToolSha256 = $ExpectedSignToolSha256; ExpectedInf2CatSha256 = $ExpectedInf2CatSha256
     ExpectedComputerName = $ExpectedComputerName; ExpectedMachineGuid = $ExpectedMachineGuid
     ExpectedMacAddress = $ExpectedMacAddress; TaskWaitSeconds = $TaskWaitSeconds
+    FirstPartyE1 = $FirstPartyE1
 }
 $entryScript = Join-Path $bundle 'Invoke-ArmE2.ps1'
 & $entryScript @entryArgs
