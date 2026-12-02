@@ -48,10 +48,17 @@ if ($output -and ((Test-Path -LiteralPath $output) -or -not (Test-Path -LiteralP
 
 $results = @(foreach ($test in $verified) {
     Write-Host "Running $($test.File)"
-    & $test.Path --test-threads=1 --color never | Out-Host
-    [ordered]@{ file = $test.File; target = $test.Target; sha256 = $test.Sha256; exitCode = $LASTEXITCODE }
+    $result = [ordered]@{ file = $test.File; target = $test.Target; sha256 = $test.Sha256; exitCode = $null }
+    try {
+        & $test.Path --test-threads=1 --color never | Out-Host
+        $result.exitCode = $LASTEXITCODE
+    } catch {
+        $result.executionError = $_.Exception.Message
+        Write-Host "Could not run $($test.File): $($result.executionError)"
+    }
+    $result
 })
-$failed = @($results | Where-Object { $_.exitCode -ne 0 })
+$failed = @($results | Where-Object { $null -eq $_.exitCode -or $_.exitCode -ne 0 })
 $evidence = [ordered]@{
     schema = 1; architecture = $platform.Architecture; target = $platform.Rust
     manifestSha256 = $digest; elevated = $false; ok = ($failed.Count -eq 0); tests = $results
