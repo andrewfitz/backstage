@@ -190,9 +190,30 @@ def verify_daemon(snapshot, expect_task, expect_run):
     require((task is not None) == expect_task, "default daemon task presence differs from the requested stage")
     if task is not None:
         root = ElementTree.fromstring(task["xml"])
-        actions = root.find(TASK_NS + "Actions")
-        require(task["principalSid"] == snapshot["host"]["profileSid"] and actions is not None and len(actions) == 1,
-                "default daemon task has another principal or extra actions")
+        require(root.tag == TASK_NS + "Task", "default daemon task XML has the wrong root")
+        principals = root.findall(TASK_NS + "Principals")
+        require(len(principals) == 1 and len(principals[0]) == 1
+                and principals[0][0].tag == TASK_NS + "Principal", "default daemon task must have one principal")
+        principal = principals[0][0]
+        user_ids = principal.findall(TASK_NS + "UserId")
+        user_id = user_ids[0].text if len(user_ids) == 1 else None
+        # The collector resolves account names to SIDs using Task Scheduler's live principal.
+        require(task["principalSid"] == snapshot["host"]["profileSid"]
+                and user_id and user_id.strip() and principal.find(TASK_NS + "GroupId") is None
+                and (not match(SID, user_id) or user_id == task["principalSid"]),
+                "default daemon task has another principal")
+        # Match the effective interactive-token, least-privilege and trigger-free policy in SuiteTask.ps1.
+        for field, expected in (("LogonType", "InteractiveToken"), ("RunLevel", "LeastPrivilege")):
+            entries = principal.findall(TASK_NS + field)
+            require(len(entries) == 1 and entries[0].text == expected,
+                    f"default daemon task requires {field} {expected}")
+        require(not any(len(triggers) for triggers in root.findall(TASK_NS + "Triggers")),
+                "default daemon task has unexpected triggers")
+        action_groups = root.findall(TASK_NS + "Actions")
+        require(len(action_groups) == 1 and len(action_groups[0]) == 1, "default daemon task must have one action")
+        actions = action_groups[0]
+        context = actions.get("Context")
+        require(context is None or context == principal.get("id"), "default daemon task action has another principal")
         exec_action = actions.find(TASK_NS + "Exec")
         require(exec_action is not None and normalize_path(exec_action.findtext(TASK_NS + "Command", "")) == exe
                 and exec_action.findtext(TASK_NS + "Arguments") == "--scheduled", "default daemon task action is not the installed tray")
