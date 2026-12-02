@@ -12,6 +12,7 @@ use std::{
     process,
 };
 
+mod agents;
 mod offline;
 #[cfg(windows)]
 mod windows_client;
@@ -48,7 +49,7 @@ fn run(raw: Vec<String>) -> CliResult<i32> {
         "version" => writeln!(io::stdout(), "backstage {}", env!("CARGO_PKG_VERSION"))?,
         "__session" => return session_fixture(),
         "skill" | "hook" | "install" | "uninstall" | "__classify" => {
-            return Err("agent integration is unavailable in this build".into());
+            return agents::local_command(&args);
         }
         _ => {
             #[cfg(windows)]
