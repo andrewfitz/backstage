@@ -116,3 +116,11 @@ Place the same-architecture `RdpNativeHost.exe` alongside the prebuilt C# superv
 ```
 
 For the PowerShell wrapper, place `RdpNativeHost.exe` alongside the script and pass `-NativeHost` with the same modes and pins. The stable connection evidence combines `rdp_login_complete`, a durable WTS child ID and logon timestamp, and `native_connection_confirmed`. The supervisor authorizes the native worker to disconnect after recording ownership. It handles logoff and restoration using the same rules as the managed path. Both the native wait and the supervisor watchdog are bounded. An authentication warning is an observable failure, and the host accepts no credential inputs. [Connected state](https://learn.microsoft.com/en-us/windows/win32/termserv/imstscax-connected)
+
+### Live ARM64 native result
+
+The limited-token console diagnosis produced `native_host_ready` and exited 0. Client-site attachment, persistence initialization, in-place activation, child-window verification and OLE teardown all returned `S_OK`. WTS was disabled and the parent had no child session.
+
+The guarded elevated run passed the external pins and empty-session checks. Loopback property verification and event subscription succeeded before the supervisor temporarily enabled WTS and authorized the call. `Connect` returned `0x80020009` (`DISP_E_EXCEPTION`). The trace recorded no connecting, authentication, or logon event and no child ID. This build captured the dispatch HRESULT only, so the underlying ActiveX exception is unresolved. [Automation exception reporting](https://learn.microsoft.com/en-us/windows/win32/api/oaidl/nf-oaidl-idispatch-invoke)
+
+The native disconnect and teardown steps returned `S_OK`. The supervisor reported `child_cleanup` with `no_child` and restored WTS to disabled. A separate inspection confirmed the disabled setting and an empty child ID. Both interactive tasks were removed. This run verified native containment and cleanup on ARM64. A child connection remains unconfirmed.
