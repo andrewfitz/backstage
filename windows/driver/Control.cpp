@@ -15,6 +15,7 @@ constexpr GUID ControlInterface{
 };
 
 struct FileState {
+    bool interactive;
     bool negotiated;
     bool closed;
     uint32_t session;
@@ -94,13 +95,23 @@ void InspectCaller(WDFREQUEST, void* context)
     CloseHandle(token);
 }
 
-Caller Authenticate(WDFREQUEST request)
+uint32_t RequestSession(WDFREQUEST request)
 {
-    Caller caller{};
     DWORD session = BSD_NO_CONSOLE_SESSION;
     ULONG processId = WdfRequestGetRequestorProcessId(request);
-    if (processId != 0 && ProcessIdToSessionId(processId, &session) &&
-        session != 0 && session != BSD_NO_CONSOLE_SESSION) {
+    if (processId != 0 && ProcessIdToSessionId(processId, &session)) {
+        return session;
+    }
+    return BSD_NO_CONSOLE_SESSION;
+}
+
+Caller Authenticate(WDFREQUEST request, uint32_t session)
+{
+    Caller caller{};
+    if (WdfRequestGetRequestorMode(request) != UserMode) {
+        return caller;
+    }
+    if (session != 0 && session != BSD_NO_CONSOLE_SESSION) {
         caller.session = session;
         NTSTATUS status = WdfRequestImpersonate(request, SecurityIdentification, InspectCaller, &caller);
         caller.authorized = NT_SUCCESS(status) && caller.authorized;
@@ -321,19 +332,35 @@ NTSTATUS Dispatch(WDFDEVICE device, WDFREQUEST request, ULONG code, size_t input
 
 void FileCreate(WDFDEVICE, WDFREQUEST request, WDFFILEOBJECT file)
 {
-    auto caller = Authenticate(request);
-    if (caller.authorized) {
-        GetFileState(file)->session = caller.session;
+    // Let lower-level stack clients open the device without enrolling their file
+    // in the vendor protocol. IddCx handles its own creates before this callback.
+    uint32_t session = RequestSession(request);
+    if (WdfRequestGetRequestorMode(request) == KernelMode || session == 0) {
+        WdfRequestComplete(request, STATUS_SUCCESS);
+        return;
     }
-    WdfRequestComplete(request, caller.authorized ? STATUS_SUCCESS : STATUS_ACCESS_DENIED);
+
+    auto caller = Authenticate(request, session);
+    if (caller.authorized && file) {
+        auto& client = *GetFileState(file);
+        client.interactive = true;
+        client.session = caller.session;
+        WdfRequestComplete(request, STATUS_SUCCESS);
+        return;
+    }
+    WdfRequestComplete(request, STATUS_ACCESS_DENIED);
 }
 
 void FileCleanup(WDFFILEOBJECT file)
 {
+    auto& client = *GetFileState(file);
+    if (!client.interactive) {
+        return;
+    }
     auto device = WdfFileObjectGetDevice(file);
     auto& control = *GetControlState(device);
     ControlLock lock(control.lock);
-    GetFileState(file)->closed = true;
+    client.closed = true;
     uint64_t now = GetTickCount64();
     for (auto& slot : control.slots) {
         if (slot.owner == file) {
@@ -357,6 +384,9 @@ NTSTATUS BsdControlConfigure(PWDFDEVICE_INIT deviceInit)
 {
     WDF_FILEOBJECT_CONFIG config;
     WDF_FILEOBJECT_CONFIG_INIT(&config, FileCreate, WDF_NO_EVENT_CALLBACK, FileCleanup);
+    // This function driver completes its creates locally. Keep the matching
+    // cleanup and close requests off the lower PDO as well.
+    config.AutoForwardCleanupClose = WdfFalse;
     WDF_OBJECT_ATTRIBUTES attributes;
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, FileState);
     WdfDeviceInitSetFileObjectConfig(deviceInit, &config, &attributes);
@@ -397,13 +427,13 @@ void BsdControlDeviceIoControl(WDFDEVICE device, WDFREQUEST request, size_t outp
     size_t inputLength, ULONG code)
 {
     auto file = WdfRequestGetFileObject(request);
-    auto caller = Authenticate(request);
+    auto caller = Authenticate(request, RequestSession(request));
     NTSTATUS status = STATUS_ACCESS_DENIED;
     if (file && caller.authorized) {
         auto& client = *GetFileState(file);
         auto& control = *GetControlState(device);
         ControlLock lock(control.lock);
-        if (client.session == caller.session) {
+        if (client.interactive && client.session == caller.session) {
             status = Dispatch(device, request, code, inputLength, outputLength, file, client);
         }
     }
