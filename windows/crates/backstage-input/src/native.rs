@@ -1,5 +1,8 @@
 use super::*;
-use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HWND, POINT, RECT};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, FILETIME, GetLastError, HWND, POINT, RECT, SetLastError,
+};
+use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
 use windows_sys::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -79,6 +82,7 @@ impl Recipient {
         if unsafe { GetWindowRect(self.hwnd, &mut bounds) } == 0
             || unsafe { IsWindowVisible(self.hwnd) } == 0
             || unsafe { IsWindowEnabled(self.hwnd) } == 0
+            || unsafe { IsIconic(self.hwnd) } != 0
             || bounds.left < monitor.left
             || bounds.top < monitor.top
             || bounds.right > monitor.right
@@ -101,29 +105,30 @@ struct Session<'a> {
     expected: &'a Window,
     root: Recipient,
     monitor: Monitor,
-    authorize: &'a dyn Fn(&Window) -> bool,
-    posted: bool,
+    sequence: PostSequence<'a>,
 }
 
 impl Session<'_> {
-    fn validate_root(&self) -> Result<(), InputError> {
+    fn root_snapshot(&self) -> Result<Window, InputError> {
         let live = Recipient::identify(self.root.hwnd, self.expected)?;
-        if live != self.root
-            || unsafe { GetAncestor(live.hwnd, GA_ROOT) } != live.hwnd
-            || unsafe { IsIconic(live.hwnd) } != 0
-        {
+        if live != self.root || unsafe { GetAncestor(live.hwnd, GA_ROOT) } != live.hwnd {
             return Err(InputError::TargetChanged);
         }
-        let snapshot = Window {
-            bounds: live.bounds(self.monitor)?,
+        let bounds = live.bounds(self.monitor)?;
+        require_uncloaked(live.hwnd)?;
+        let title = window_title(live.hwnd)?;
+        if Recipient::identify(live.hwnd, self.expected)? != live {
+            return Err(InputError::TargetChanged);
+        }
+        Ok(Window {
+            hwnd: live.hwnd as usize,
+            pid: self.expected.pid,
+            birth: self.expected.birth,
+            title,
+            bounds,
             visible: true,
             minimized: false,
-            ..self.expected.clone()
-        };
-        if !(self.authorize)(&snapshot) {
-            return Err(InputError::TargetChanged);
-        }
-        Ok(())
+        })
     }
 
     fn recipient(&self, hwnd: HWND) -> Result<Recipient, InputError> {
@@ -145,7 +150,6 @@ impl Session<'_> {
         wparam: usize,
         position: Position,
     ) -> Result<(), InputError> {
-        self.validate_root()?;
         if self.recipient(target.hwnd)? != target {
             return Err(InputError::TargetChanged);
         }
@@ -180,11 +184,16 @@ impl Session<'_> {
                 }
             }
         };
-        if unsafe { PostMessageW(target.hwnd, message, wparam, lparam) } == 0 {
-            return Err(InputError::PostFailed(io::Error::last_os_error()));
+        if target != self.root {
+            require_uncloaked(target.hwnd)?;
         }
-        self.posted = true;
-        Ok(())
+        let live = self.root_snapshot()?;
+        self.sequence.post(&live, || {
+            if unsafe { PostMessageW(target.hwnd, message, wparam, lparam) } == 0 {
+                return Err(InputError::PostFailed(io::Error::last_os_error()));
+            }
+            Ok(())
+        })
     }
 
     fn validate_pointer(&self, point: POINT) -> Result<(), InputError> {
@@ -383,7 +392,7 @@ impl Session<'_> {
     }
 
     fn run(&mut self, action: Action<'_>) -> Result<(), InputError> {
-        self.validate_root()?;
+        self.sequence.check(&self.root_snapshot()?)?;
         match action {
             Action::Click { at, right, double } => self.click(at, right, double),
             Action::Hover { at } => {
@@ -474,10 +483,44 @@ pub(super) fn key_parameters(key: u16) -> Result<(isize, isize), InputError> {
     Ok((down as i32 as isize, up as i32 as isize))
 }
 
+fn require_uncloaked(hwnd: HWND) -> Result<(), InputError> {
+    let mut cloaked = 0u32;
+    let result = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED as u32,
+            (&mut cloaked as *mut u32).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    if result < 0 || cloaked != 0 {
+        return Err(InputError::TargetChanged);
+    }
+    Ok(())
+}
+
+fn window_title(hwnd: HWND) -> Result<String, InputError> {
+    unsafe { SetLastError(0) };
+    let length = unsafe { GetWindowTextLengthW(hwnd) };
+    if !(0..32767).contains(&length) || (length == 0 && unsafe { GetLastError() } != 0) {
+        return Err(InputError::TargetChanged);
+    }
+    // An extra code unit distinguishes a complete copy from a title that
+    // grew after the length query. Treat concurrent growth as a stale snapshot.
+    let mut text = vec![0u16; length as usize + 2];
+    unsafe { SetLastError(0) };
+    let copied = unsafe { GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32) };
+    if copied < 0 || copied > length || (copied == 0 && unsafe { GetLastError() } != 0) {
+        return Err(InputError::TargetChanged);
+    }
+    Ok(String::from_utf16_lossy(&text[..copied as usize]))
+}
+
 pub(super) fn perform(
     window: &Window,
     monitor: Monitor,
     authorize: &dyn Fn(&Window) -> bool,
+    support: &dyn Fn(&Window, Operation) -> bool,
     action: Action<'_>,
 ) -> Result<Delivery, InputError> {
     let _dpi = DpiScope::new()?;
@@ -486,12 +529,13 @@ pub(super) fn perform(
         expected: window,
         root,
         monitor,
-        authorize,
-        posted: false,
+        sequence: PostSequence {
+            operation: action.operation(),
+            authorize,
+            support,
+            posted: false,
+        },
     };
-    match session.run(action) {
-        Ok(()) => Ok(Delivery::Queued),
-        Err(_) if session.posted => Ok(Delivery::Unknown),
-        Err(error) => Err(error),
-    }
+    let result = session.run(action);
+    session.sequence.finish(result)
 }
