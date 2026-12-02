@@ -503,6 +503,11 @@ pub fn launch_display_guarded(
     } else {
         false
     };
+    if eligible == Eligibility::Hooked && !hook_ready {
+        return Err(LaunchError::Refused(
+            "the developer fixture did not confirm its hook before launch",
+        ));
+    }
     if windows::validate_monitor(monitor, false)? != monitor_identity {
         return Err(LaunchError::Refused(
             "the hidden monitor changed during launch",

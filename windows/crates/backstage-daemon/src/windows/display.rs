@@ -638,11 +638,6 @@ impl Backend for DisplayBackend {
         let process =
             launch_display_guarded(&target, &options, monitor, self.hook.as_deref(), &verify)
                 .map_err(launch_error)?;
-        if eligibility == Eligibility::Hooked && !process.hook_ready() {
-            return Err(BackendError::new(
-                "the developer fixture did not confirm its hook before launch",
-            ));
-        }
         cancellation.check()?;
         let pid = process.pid();
         let birth = process.birth();
