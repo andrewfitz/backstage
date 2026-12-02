@@ -1,10 +1,12 @@
 //! Display backend ownership, job lifetime, placement and handover.
 
+mod audio;
+mod authority;
 mod effects;
 mod slots;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fs,
     path::{Path, PathBuf},
@@ -15,8 +17,8 @@ use std::{
 
 use backstage_backend::{
     Adoption, AppTarget, Audio, Availability, Backend, BackendError, BackendMode, BackendResult,
-    Cancellation, CommandRequest, Containment, LaunchOutcome, LaunchProfile, LaunchRequest,
-    LaunchTier, OperationContext, tray::TrayWindow,
+    Cancellation, CommandRequest, Containment, DisplayBounds, LaunchOutcome, LaunchProfile,
+    LaunchRequest, LaunchTier, OperationAuthority, OperationContext, tray::TrayWindow,
 };
 use backstage_core::{
     args::Args,
@@ -25,12 +27,22 @@ use backstage_core::{
     session::ProcessIdentity,
 };
 use backstage_launch::{
-    Eligibility, Hook, LaunchError, LaunchOptions, ManagedProcess, Monitor, ReleaseEffects, Target,
-    Window, classify, launch_display, resolve,
+    AppOwnership, Eligibility, Hook, LaunchError, LaunchOptions, ManagedProcess, Monitor,
+    ReleaseEffects, Target, Window, classify, launch_display, resolve,
 };
 use serde_json::{Value, json};
 
+use self::audio::AudioAttachment;
+pub use self::audio::AudioScope;
+use self::authority::DisplayOperation;
 use crate::{error, lock_error};
+
+pub struct DisplayScene {
+    pub bounds: DisplayBounds,
+    pub windows: Vec<Window>,
+    pub authority: Arc<dyn OperationAuthority>,
+    pub refresh: Arc<dyn Fn() -> BackendResult<Vec<Window>> + Send + Sync>,
+}
 
 /// Services implemented by the display driver client and the desktop workers.
 /// Monitor bounds must come from a currently owned driver lease. Availability
@@ -40,6 +52,13 @@ pub trait DisplayHost: Send + Sync {
     fn available_slots(&self) -> BackendResult<Vec<u32>>;
     fn primary_slot(&self) -> u32;
     fn monitor(&self, slot: u32) -> BackendResult<Monitor>;
+    /// Exact lease and desktop-observation generations, independently revocable.
+    fn display_version(&self, _slot: u32) -> BackendResult<(u64, u64)> {
+        Ok((0, self.console_version()))
+    }
+    fn console_version(&self) -> u64 {
+        0
+    }
     fn user_monitor(&self) -> BackendResult<Monitor>;
     /// Resolves only a verified physical output. Return None for windows on
     /// a Backstage monitor (including one leased by a different daemon).
@@ -50,16 +69,23 @@ pub trait DisplayHost: Send + Sync {
     fn execute(
         &self,
         request: &CommandRequest,
-        windows: &[Window],
+        scene: &DisplayScene,
         cancellation: &dyn Cancellation,
     ) -> BackendResult<Value>;
+    fn recover_strays(
+        &self,
+        _request: &CommandRequest,
+        _cancellation: &dyn Cancellation,
+    ) -> BackendResult<Value> {
+        Err(BackendError::new("stray window recovery is unavailable").needs("guard"))
+    }
     fn audio_available(&self) -> bool;
     fn audio_measurement_available(&self) -> bool;
-    fn mute(&self, app: ProcessIdentity, pids: &[u32]) -> BackendResult<Box<dyn ManagedAudio>>;
+    fn mute(&self, scope: AudioScope) -> BackendResult<Box<dyn ManagedAudio>>;
 }
 
 pub trait ManagedAudio: ReleaseEffects + Send {
-    fn update(&mut self, pids: &[u32]) -> BackendResult<()>;
+    fn update(&mut self, members: &[ProcessIdentity]) -> BackendResult<()>;
 }
 
 pub struct DisplayBackend {
@@ -67,17 +93,29 @@ pub struct DisplayBackend {
     hook: Option<Arc<dyn Hook>>,
     home: PathBuf,
     started: Instant,
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
+    slot_transitions: Mutex<()>,
 }
 
 #[derive(Default)]
 struct State {
     apps: BTreeMap<ProcessIdentity, DisplayApp>,
     slots: BTreeMap<u32, slots::OwnedDisplay>,
+    pending_launches: BTreeSet<u32>,
+    busy_apps: BTreeSet<ProcessIdentity>,
     suspension: Suspension,
+    topology_busy: bool,
+    unplugging: bool,
+    console_version: Option<u64>,
     hidden_for_suspend: bool,
     topology_epoch: u64,
     auto_send: effects::AutoSendState,
+}
+
+impl State {
+    fn pixels_available(&self) -> bool {
+        !self.topology_busy && !self.unplugging && self.suspension.pixels_available()
+    }
 }
 
 struct DisplayApp {
@@ -85,12 +123,52 @@ struct DisplayApp {
     slot: u32,
     registered: Instant,
     native: NativeApp,
-    audio: Option<Box<dyn ManagedAudio>>,
+    audio: Option<AudioAttachment>,
 }
 
 enum NativeApp {
     Job(ManagedProcess),
     User(effects::UserWindow),
+}
+
+struct AppTransfer<'a> {
+    backend: &'a DisplayBackend,
+    id: ProcessIdentity,
+    app: Option<DisplayApp>,
+}
+
+impl AppTransfer<'_> {
+    fn app(&mut self) -> &mut DisplayApp {
+        self.app.as_mut().expect("transfer owns its app")
+    }
+
+    fn discard(mut self) {
+        self.app = None;
+    }
+}
+
+impl Drop for AppTransfer<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.backend.state() {
+            state.busy_apps.remove(&self.id);
+            if let Some(app) = self.app.take() {
+                state.apps.insert(self.id, app);
+            }
+        }
+    }
+}
+
+struct PendingPlacement<'a> {
+    backend: &'a DisplayBackend,
+    slot: u32,
+}
+
+impl Drop for PendingPlacement<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.backend.state() {
+            state.pending_launches.remove(&self.slot);
+        }
+    }
 }
 
 impl DisplayBackend {
@@ -105,12 +183,89 @@ impl DisplayBackend {
             hook,
             home,
             started: Instant::now(),
-            state: Mutex::new(State::default()),
+            state: Arc::new(Mutex::new(State::default())),
+            slot_transitions: Mutex::new(()),
         })
     }
 
     fn state(&self) -> BackendResult<MutexGuard<'_, State>> {
         self.state.lock().map_err(lock_error)
+    }
+
+    fn transfer_app(&self, id: ProcessIdentity) -> BackendResult<AppTransfer<'_>> {
+        let mut state = self.state()?;
+        if state.unplugging {
+            return Err(suspended());
+        }
+        let app = state.apps.remove(&id).ok_or_else(|| {
+            BackendError::new(format!("pid {} is unavailable for handover", id.pid))
+        })?;
+        state.busy_apps.insert(id);
+        state.topology_epoch = state.topology_epoch.wrapping_add(1);
+        Ok(AppTransfer {
+            backend: self,
+            id,
+            app: Some(app),
+        })
+    }
+
+    fn hold_placement(&self, state: &mut State, slot: u32) -> BackendResult<PendingPlacement<'_>> {
+        if state.unplugging {
+            return Err(suspended());
+        }
+        if !state.pending_launches.insert(slot) {
+            return Err(BackendError::new(
+                "another placement is in progress on this display",
+            ));
+        }
+        Ok(PendingPlacement {
+            backend: self,
+            slot,
+        })
+    }
+
+    fn verify_placement(
+        &self,
+        slot: u32,
+        bounds: Monitor,
+        version: (u64, u64),
+    ) -> BackendResult<()> {
+        if !(self.host.health()?.allows_pixels()
+            && self.host.monitor(slot)? == bounds
+            && self.host.display_version(slot)? == version)
+        {
+            return Err(suspended());
+        }
+        let state = self.state()?;
+        if !state.pixels_available()
+            || !state.slots.get(&slot).is_some_and(|display| {
+                display.plugged && display.bounds == bounds && display.version == Some(version)
+            })
+        {
+            return Err(suspended());
+        }
+        Ok(())
+    }
+
+    fn placement_version(&self, slot: u32) -> BackendResult<(u64, u64)> {
+        self.state()?
+            .slots
+            .get(&slot)
+            .and_then(|display| display.version)
+            .ok_or_else(suspended)
+    }
+
+    fn attach_audio(
+        &self,
+        id: ProcessIdentity,
+        ownership: AppOwnership,
+    ) -> BackendResult<AudioAttachment> {
+        let mut attachment = AudioAttachment::attach(self.host.as_ref(), id, ownership)?;
+        if let Err(failure) = attachment.updater().refresh() {
+            attachment.release().map_err(launch_error)?;
+            return Err(failure);
+        }
+        Ok(attachment)
     }
 
     fn resolve(&self, request: &LaunchRequest) -> BackendResult<(Target, Eligibility)> {
@@ -165,21 +320,27 @@ impl DisplayBackend {
             "show" => return self.show(id),
             _ => {}
         }
-        let mut state = self.state()?;
-        let available = state.suspension.pixels_available();
-        let app = live_app(&mut state, id)?;
         match request.command.as_str() {
             "windows" => {
-                let origin = self.host.monitor(app.slot).ok();
-                Ok(
-                    json!({"pid": id.pid, "windows": window_summaries(&app.native.windows()?, origin)}),
-                )
+                let (windows, origin) = self.window_snapshot(id, false)?;
+                Ok(json!({"pid": id.pid, "windows": window_summaries(&windows, origin)}))
             }
             "window" => {
-                if !available {
+                if !self.state()?.pixels_available() {
                     return Err(suspended());
                 }
+                let mut transfer = self.transfer_app(id)?;
+                let app = transfer.app();
+                if !app.native.live() {
+                    return Err(BackendError::new(format!(
+                        "pid {} is no longer managed",
+                        id.pid
+                    )));
+                }
                 let monitor = self.host.monitor(app.slot)?;
+                if !self.host.health()?.allows_pixels() || !self.state()?.pixels_available() {
+                    return Err(suspended());
+                }
                 let windows = app.native.windows()?;
                 let window = match_window(&windows, args.opt("window"))?;
                 let width = monitor.right.saturating_sub(monitor.left);
@@ -220,6 +381,58 @@ impl DisplayBackend {
         }
     }
 
+    fn window_snapshot(
+        &self,
+        id: ProcessIdentity,
+        pixels: bool,
+    ) -> BackendResult<(Vec<Window>, Option<Monitor>)> {
+        let (slot, epoch, ownership, bounds, version) = {
+            let state = self.state()?;
+            if pixels && !state.pixels_available() {
+                return Err(suspended());
+            }
+            let app = state
+                .apps
+                .get(&id)
+                .ok_or_else(|| BackendError::new(format!("pid {} is no longer managed", id.pid)))?;
+            let display = state.slots.get(&app.slot).ok_or_else(suspended)?;
+            (
+                app.slot,
+                state.topology_epoch,
+                app.native.ownership(),
+                display.bounds,
+                display.version,
+            )
+        };
+        let mut windows = ownership.windows().map_err(launch_error)?;
+        if pixels {
+            let version = version.ok_or_else(suspended)?;
+            self.verify_placement(slot, bounds, version)?;
+            let mut positioned = Vec::new();
+            for window in windows {
+                let process = backstage_launch::ProcessIdentity {
+                    pid: window.pid,
+                    created_at: window.birth,
+                };
+                let current = ownership
+                    .positioned_window(window.hwnd, process)
+                    .map_err(launch_error)?;
+                positioned
+                    .extend(current.filter(|current| authority::contained(current.bounds, bounds)));
+            }
+            self.verify_placement(slot, bounds, version)?;
+            windows = positioned;
+        }
+        let state = self.state()?;
+        if state.topology_epoch != epoch || !state.apps.contains_key(&id) {
+            return Err(BackendError::new("window ownership or display changed"));
+        }
+        if pixels && !state.pixels_available() {
+            return Err(suspended());
+        }
+        Ok((windows, Some(bounds)))
+    }
+
     fn quit(
         &self,
         id: ProcessIdentity,
@@ -227,14 +440,16 @@ impl DisplayBackend {
         cancellation: &dyn Cancellation,
     ) -> BackendResult<Value> {
         {
-            let mut state = self.state()?;
-            let app = live_app(&mut state, id)?;
+            let mut transfer = self.transfer_app(id)?;
+            let app = transfer.app();
             if force && app.owner == AppOwner::User {
                 return Err(BackendError::new(
                     "cannot force-quit an app the user sent backstage",
                 ));
             }
-            app.native.quit(force)?;
+            if app.native.live() {
+                app.native.quit(force)?;
+            }
         }
         let timeout = if force {
             Duration::from_secs(7)
@@ -244,15 +459,11 @@ impl DisplayBackend {
         let started = Instant::now();
         loop {
             cancellation.check()?;
-            let mut state = self.state()?;
-            if !state.apps.get(&id).is_some_and(|app| app.native.live()) {
-                if let Some(app) = state.apps.get_mut(&id) {
-                    app.finished()?;
-                }
-                state.apps.remove(&id);
+            let live = self.app_live(id)?;
+            if !live {
+                self.finish_app(id)?;
                 return Ok(json!({"ok": true, "pid": id.pid}));
             }
-            drop(state);
             if started.elapsed() >= timeout {
                 break;
             }
@@ -266,12 +477,18 @@ impl DisplayBackend {
     }
 
     fn show(&self, id: ProcessIdentity) -> BackendResult<Value> {
-        let mut state = self.state()?;
-        let app = live_app(&mut state, id)?;
         let user_monitor = self.host.user_monitor()?;
+        let mut transfer = self.transfer_app(id)?;
+        let app = transfer.app();
+        if !app.native.live() {
+            return Err(BackendError::new(format!(
+                "pid {} is not a live managed app",
+                id.pid
+            )));
+        }
         app.show(user_monitor)?;
-        state.apps.remove(&id);
-        state.auto_send.exempt_process(id);
+        self.state()?.auto_send.exempt_process(id);
+        transfer.discard();
         Ok(json!({"ok": true, "pid": id.pid, "mode": "display", "taskbar": "restored"}))
     }
 
@@ -280,41 +497,37 @@ impl DisplayBackend {
         request: &CommandRequest,
         cancellation: &dyn Cancellation,
     ) -> BackendResult<Value> {
-        let state = self.state()?;
-        let epoch = state.topology_epoch;
-        let pixels = needs_pixels(request);
-        // UI Automation remains available while display coordinates and pixels are suspended.
-        if !state.suspension.pixels_available() && pixels {
-            return Err(suspended());
+        struct Revoke(Arc<DisplayOperation>);
+        impl Drop for Revoke {
+            fn drop(&mut self) {
+                self.0.revoke();
+            }
         }
-        if pixels && !self.host.health()?.allows_pixels() {
-            return Err(suspended());
-        }
-        let mut windows = Vec::new();
-        for target in &request.targets {
-            let id = ProcessIdentity {
-                pid: target.pid,
-                birth: target.birth,
-            };
-            let app = state
-                .apps
-                .get(&id)
-                .filter(|app| app.native.live())
-                .ok_or_else(|| BackendError::new("the managed app is no longer live"))?;
-            windows.extend(app.native.windows()?);
-        }
-        drop(state);
-        let unchanged = || {
-            self.state().is_ok_and(|state| {
-                state.topology_epoch == epoch && state.suspension.pixels_available()
-            })
+
+        let needs_display = !matches!(request.command.as_str(), "tree" | "find" | "wait");
+        let operation = Arc::new(DisplayOperation::new(
+            &self.state,
+            self.host.clone(),
+            request,
+            needs_display,
+        )?);
+        let _revoke = Revoke(operation.clone());
+        let refresh = operation.clone();
+        let scene = DisplayScene {
+            bounds: operation.bounds(),
+            windows: operation.refresh_windows()?,
+            authority: operation.clone(),
+            refresh: Arc::new(move || refresh.refresh_windows()),
         };
-        let cancel = || cancellation.is_cancelled() || (pixels && !unchanged());
-        let result = self.host.execute(request, &windows, &cancel);
-        if pixels && (!unchanged() || !self.host.health()?.allows_pixels()) {
-            return Err(suspended());
+        cancellation.check()?;
+        let result = self.host.execute(request, &scene, cancellation)?;
+        if matches!(
+            request.command.as_str(),
+            "screenshot" | "tree" | "find" | "wait"
+        ) {
+            operation.check_snapshot()?;
         }
-        result
+        Ok(result)
     }
 }
 
@@ -324,12 +537,12 @@ impl Backend for DisplayBackend {
     }
 
     fn health(&self) -> Availability {
-        let Ok(state) = self.state() else {
+        let Ok(pixels_available) = self.state().map(|state| state.pixels_available()) else {
             return Availability::unavailable("display state is unavailable");
         };
         match self.host.health() {
             Err(error) => Availability::unavailable(error.error),
-            Ok(health) if !state.suspension.pixels_available() || !health.allows_pixels() => {
+            Ok(health) if !pixels_available || !health.allows_pixels() => {
                 Availability::suspended("hidden display is suspended")
             }
             Ok(_) => Availability::ready(),
@@ -391,10 +604,10 @@ impl Backend for DisplayBackend {
         let Target::Executable(executable) = &target else {
             unreachable!()
         };
-        let mut state = self.state()?;
         let owner = AppOwner::Agent(request.context.session.clone());
-        let (slot, monitor) =
-            self.reserve(&mut state, request.display, &request.context, &owner)?;
+        let (pending, monitor) = self.reserve(request.display, &request.context, &owner)?;
+        let slot = pending.slot;
+        let version = self.placement_version(slot)?;
         cancellation.check()?;
         let log = self.launch_log()?;
         let options = LaunchOptions {
@@ -407,18 +620,19 @@ impl Backend for DisplayBackend {
             taskbar: request.taskbar,
             project_root: request.project_root.clone(),
         };
+        self.verify_placement(slot, monitor, version)?;
         let process = launch_display(&target, &options, monitor, self.hook.as_deref())
             .map_err(launch_error)?;
         cancellation.check()?;
         let pid = process.pid();
         let birth = process.birth();
         let id = ProcessIdentity { pid, birth };
-        let audio = if self.host.audio_available() {
-            Some(self.host.mute(id, &process.pids().map_err(launch_error)?)?)
+        let windows = window_summaries(&process.windows().map_err(launch_error)?, Some(monitor));
+        let mut audio = if self.host.audio_available() {
+            Some(self.attach_audio(id, process.ownership())?)
         } else {
             None
         };
-        let windows = window_summaries(&process.windows().map_err(launch_error)?, Some(monitor));
         let name = executable
             .file_stem()
             .unwrap_or(executable.as_os_str())
@@ -433,6 +647,17 @@ impl Backend for DisplayBackend {
             display: Some(slot),
             user_owned: false,
         };
+        let verified = self.verify_placement(slot, monitor, version);
+        let mut state = self.state()?;
+        if verified.is_err() || !state.pixels_available() || cancellation.is_cancelled() {
+            drop(state);
+            if let Some(audio) = audio.as_mut() {
+                audio.release().map_err(launch_error)?;
+            }
+            cancellation.check()?;
+            verified?;
+            return Err(suspended());
+        }
         state.apps.insert(
             id,
             DisplayApp {
@@ -459,6 +684,7 @@ impl Backend for DisplayBackend {
         cancellation.check()?;
         match request.command.as_str() {
             "status" => self.host.diagnostics(),
+            "recover" => self.host.recover_strays(request, cancellation),
             "__tray-send" if request.context.session == "user" => self.send_user(request),
             "close-display" => {
                 self.close_display(request, &Args::parse(&request.argv).map_err(error)?)
@@ -473,39 +699,36 @@ impl Backend for DisplayBackend {
     }
 
     fn is_live(&self, target: &AppTarget) -> bool {
-        self.state().is_ok_and(|state| {
-            state
-                .apps
-                .get(&ProcessIdentity {
-                    pid: target.pid,
-                    birth: target.birth,
-                })
-                .is_some_and(|app| app.native.live())
+        self.app_live(ProcessIdentity {
+            pid: target.pid,
+            birth: target.birth,
         })
+        .unwrap_or(true)
     }
 
     fn maintain(&self) -> BackendResult<()> {
-        let mut state = self.state()?;
-        self.update_topology(&mut state)?;
-        let dead = state
+        self.update_topology()?;
+        let state = self.state()?;
+        let apps = state
             .apps
             .iter()
-            .filter(|(_, app)| !app.native.live())
-            .map(|(id, _)| *id)
+            .map(|(id, app)| (*id, app.native.ownership()))
             .collect::<Vec<_>>();
-        for id in dead {
-            if let Some(app) = state.apps.get_mut(&id) {
-                app.finished()?;
-            }
-            state.apps.remove(&id);
-        }
-        for app in state.apps.values_mut() {
-            if let Some(audio) = app.audio.as_mut() {
-                audio.update(&app.native.pids()?)?;
-            }
-        }
-        self.reap_slots(&mut state)?;
+        let audio = state
+            .apps
+            .values()
+            .filter_map(|app| app.audio.as_ref().map(AudioAttachment::updater))
+            .collect::<Vec<_>>();
         drop(state);
+        self.reap_slots()?;
+        for (id, app) in apps {
+            if app.members().is_ok_and(|members| members.is_empty()) {
+                self.finish_app(id)?;
+            }
+        }
+        for update in audio {
+            update.refresh()?;
+        }
         self.auto_send()
     }
 
@@ -518,20 +741,12 @@ impl Backend for DisplayBackend {
     }
 
     fn preview_windows(&self, target: &AppTarget) -> BackendResult<Vec<TrayWindow>> {
-        let mut state = self.state()?;
-        if !state.suspension.pixels_available() || !self.host.health()?.allows_pixels() {
-            return Ok(Vec::new());
-        }
-        let app = live_app(
-            &mut state,
-            ProcessIdentity {
-                pid: target.pid,
-                birth: target.birth,
-            },
-        )?;
-        Ok(app
-            .native
-            .windows()?
+        let id = ProcessIdentity {
+            pid: target.pid,
+            birth: target.birth,
+        };
+        let (windows, _) = self.window_snapshot(id, true)?;
+        Ok(windows
             .into_iter()
             .filter(|window| window.visible)
             .map(|window| TrayWindow {
@@ -543,21 +758,47 @@ impl Backend for DisplayBackend {
     }
 
     fn shutdown(&self) -> BackendResult<()> {
-        let mut state = self.state()?;
-        let ids = state.apps.keys().copied().collect::<Vec<_>>();
+        let _transition = self.slot_transitions.lock().map_err(lock_error)?;
+        let ids = self.state()?.apps.keys().copied().collect::<Vec<_>>();
         for id in ids {
-            let app = state.apps.get_mut(&id).expect("app exists");
+            let mut transfer = self.transfer_app(id)?;
+            let app = transfer.app();
             if app.owner == AppOwner::User && app.native.live() {
                 app.show(self.host.user_monitor()?)?;
             } else {
                 app.finished()?;
             }
-            state.apps.remove(&id);
+            transfer.discard();
         }
-        for slot in state.slots.keys().copied().collect::<Vec<_>>() {
+        let slots = self.state()?.slots.keys().copied().collect::<Vec<_>>();
+        for slot in slots {
             self.host.unplug(slot)?;
-            state.slots.remove(&slot);
+            self.state()?.slots.remove(&slot);
         }
+        Ok(())
+    }
+}
+
+impl DisplayBackend {
+    fn app_live(&self, id: ProcessIdentity) -> BackendResult<bool> {
+        let state = self.state()?;
+        if state.busy_apps.contains(&id) {
+            return Ok(true);
+        }
+        let ownership = state.apps.get(&id).map(|app| app.native.ownership());
+        drop(state);
+        Ok(ownership.is_some_and(|app| app.members().map_or(true, |members| !members.is_empty())))
+    }
+
+    fn finish_app(&self, id: ProcessIdentity) -> BackendResult<()> {
+        let Ok(mut transfer) = self.transfer_app(id) else {
+            return Ok(());
+        };
+        if transfer.app().native.live() {
+            return Ok(());
+        }
+        transfer.app().finished()?;
+        transfer.discard();
         Ok(())
     }
 }
@@ -569,17 +810,20 @@ impl DisplayApp {
                 job.show(
                     monitor,
                     self.audio
-                        .as_deref_mut()
+                        .as_mut()
                         .map(|audio| audio as &mut dyn ReleaseEffects),
                 )
                 .map_err(launch_error)?;
             }
             NativeApp::User(window) => {
-                if let Some(audio) = self.audio.as_deref_mut() {
-                    audio.release().map_err(launch_error)?;
+                if let Some(audio) = self.audio.as_mut() {
+                    if let Err(failure) = audio.release() {
+                        audio.restore().map_err(launch_error)?;
+                        return Err(launch_error(failure));
+                    }
                 }
                 if let Err(failure) = window.show() {
-                    if let Some(audio) = self.audio.as_deref_mut() {
+                    if let Some(audio) = self.audio.as_mut() {
                         audio.restore().map_err(launch_error)?;
                     }
                     return Err(failure);
@@ -590,7 +834,7 @@ impl DisplayApp {
     }
 
     fn finished(&mut self) -> BackendResult<()> {
-        if let Some(audio) = self.audio.as_deref_mut() {
+        if let Some(audio) = self.audio.as_mut() {
             audio.release().map_err(launch_error)?;
         }
         if let NativeApp::User(window) = &mut self.native {
@@ -615,10 +859,10 @@ impl NativeApp {
         }
     }
 
-    fn pids(&self) -> BackendResult<Vec<u32>> {
+    fn ownership(&self) -> AppOwnership {
         match self {
-            Self::Job(job) => job.pids().map_err(launch_error),
-            Self::User(window) => Ok(vec![window.window()?.pid]),
+            Self::Job(job) => job.ownership(),
+            Self::User(window) => window.ownership(),
         }
     }
 
@@ -666,14 +910,6 @@ impl NativeApp {
             }
         }
     }
-}
-
-fn live_app(state: &mut State, id: ProcessIdentity) -> BackendResult<&mut DisplayApp> {
-    state
-        .apps
-        .get_mut(&id)
-        .filter(|app| app.native.live())
-        .ok_or_else(|| BackendError::new(format!("pid {} is not a live managed app", id.pid)))
 }
 
 fn window_summaries(windows: &[Window], origin: Option<Monitor>) -> Vec<Value> {
@@ -724,13 +960,6 @@ fn runtime_args(executable: &Path, args: &[String]) -> Vec<OsString> {
         args.push("--disable-features=CalculateNativeWinOcclusion".into());
     }
     args
-}
-
-fn needs_pixels(request: &CommandRequest) -> bool {
-    matches!(
-        request.command.as_str(),
-        "screenshot" | "drag" | "hover" | "scroll"
-    ) || (request.command == "click" && !request.argv.iter().any(|arg| arg == "--ref"))
 }
 
 fn suspended() -> BackendError {

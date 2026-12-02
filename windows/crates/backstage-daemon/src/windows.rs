@@ -198,6 +198,12 @@ fn finish(
 ) {
     let result = match result {
         Ok(Output::Json(result)) => reply_json(responder, &result, crate::result_ok(&result)),
+        Ok(Output::Text(mut text)) => {
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            reply_bytes(responder, text.as_bytes(), 0)
+        }
         Ok(Output::Log { path, lines }) => stream_log(&path, lines, responder, cancellation)
             .and_then(|()| responder.send(&Reply::Exit { code: 0 })),
         Err(error) => reply_json(responder, &error.as_json(), false),
@@ -214,14 +220,16 @@ fn reply_json(
 ) -> io::Result<()> {
     let mut data = serde_json::to_vec(value).map_err(io::Error::other)?;
     data.push(b'\n');
+    reply_bytes(responder, &data, if success { 0 } else { 1 })
+}
+
+fn reply_bytes(responder: &mut Responder, data: &[u8], code: i32) -> io::Result<()> {
     for chunk in data.chunks(32 * 1024) {
         responder.send(&Reply::Stdout {
             data: chunk.to_vec(),
         })?;
     }
-    responder.send(&Reply::Exit {
-        code: if success { 0 } else { 1 },
-    })
+    responder.send(&Reply::Exit { code })
 }
 
 fn stream_log(
