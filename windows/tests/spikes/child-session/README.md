@@ -96,7 +96,7 @@ The class 11 E0 probe records the licensed factory as optional diagnostic eviden
 
 Live class 11 `Diagnose` reached the STA message loop and AxHost handle creation on ARM64. Standard `CoCreateInstance` returned `S_OK`. The last checkpoint was `axhost_com_instance_ready` inside the host's handle creation. The stage watchdog stopped the worker before `axhost_handle_ready` or `viewer_diagnosed`. The task skipped the connection. An independent postflight confirmed that the WTS setting was still disabled and the child ID remained empty. Task Scheduler confirmed removal of the temporary task. The child connection and x64 runtime matrix remain unverified.
 
-### Native OLE containment diagnostic
+### Native OLE viewer
 
 `RdpNativeHost.cpp` hosts class 11 in a fixed-size, nonactivating Win32 window from the signed-in console. It emits a marker before and after each OLE call, including client-site attachment, persistence initialization, in-place display and detachment. `native_host_ready` requires a valid control window beneath the host. A successful process exit also requires teardown to finish.
 
@@ -104,4 +104,15 @@ Live class 11 `Diagnose` reached the STA message loop and AxHost handle creation
 cl /nologo /std:c++17 /EHsc /W4 /WX /MT RdpNativeHost.cpp /link ole32.lib oleaut32.lib user32.lib uuid.lib
 ```
 
-Run it in a bounded interactive task and capture stdout. The executable exercises local containment only. The E0 supervisor retains responsibility for any later connection, machine setting restoration and child-session ownership. [Client-site attachment](https://learn.microsoft.com/en-us/windows/win32/api/oleidl/nf-oleidl-ioleobject-setclientsite), [persistence initialization](https://learn.microsoft.com/en-us/windows/win32/api/ocidl/nf-ocidl-ipersiststreaminit-initnew), [OLE activation](https://learn.microsoft.com/en-us/windows/win32/api/oleidl/nf-oleidl-ioleobject-doverb)
+Run `RdpNativeHost.exe` without arguments in a bounded interactive task and capture stdout for read-only containment. The host reports `native_host_ready` after confirming that the ActiveX window belongs to the local container. [Client-site attachment](https://learn.microsoft.com/en-us/windows/win32/api/oleidl/nf-oleidl-ioleobject-setclientsite), [persistence initialization](https://learn.microsoft.com/en-us/windows/win32/api/ocidl/nf-ocidl-ipersiststreaminit-initnew), [OLE activation](https://learn.microsoft.com/en-us/windows/win32/api/oleidl/nf-oleidl-ioleobject-doverb)
+
+Place the same-architecture `RdpNativeHost.exe` alongside the prebuilt C# supervisor. Run native diagnosis first and check for `native_host_ready` and exit code 0. A supervised connection checks containment again, configures the fixed loopback child-session properties, and subscribes to the RDP events before requesting authorization. The supervisor rechecks the guest pins and WTS inventory at that point. In temporary-enable mode it enables WTS only after that readiness check. [Child-session property](https://learn.microsoft.com/en-us/windows/win32/termserv/imsrdpextendedsettings-property), [RDP connection events](https://learn.microsoft.com/en-us/windows/win32/termserv/imstscaxevents-interface)
+
+```powershell
+.\ChildSessionProbe.exe Diagnose --native-host
+.\ChildSessionProbe.exe EnableTemporarily GUEST-NAME GUEST-GUID GUEST-MAC --native-host
+# On a guest where WTS is already enabled
+.\ChildSessionProbe.exe Connect GUEST-NAME GUEST-GUID GUEST-MAC --native-host
+```
+
+For the PowerShell wrapper, place `RdpNativeHost.exe` alongside the script and pass `-NativeHost` with the same modes and pins. The stable connection evidence combines `rdp_login_complete`, a durable WTS child ID and logon timestamp, and `native_connection_confirmed`. The supervisor authorizes the native worker to disconnect after recording ownership. It handles logoff and restoration using the same rules as the managed path. Both the native wait and the supervisor watchdog are bounded. An authentication warning is an observable failure, and the host accepts no credential inputs. [Connected state](https://learn.microsoft.com/en-us/windows/win32/termserv/imstscax-connected)

@@ -2,25 +2,52 @@
 #include <windows.h>
 #include <ocidl.h>
 #include <olectl.h>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <cwchar>
 #include <memory>
 #include <new>
+#include <string>
 
 namespace {
 
 constexpr CLSID client11 = {0x1DF7C823, 0xB2D4, 0x4B54, {0x97, 0x5A, 0xF2, 0xAC, 0x5D, 0x7C, 0xF8, 0xB8}};
+constexpr IID extendedSettings = {0x302D8188, 0x0052, 0x4807, {0x80, 0x6A, 0x36, 0x2B, 0x62, 0x8F, 0x9A, 0xC5}};
+constexpr IID rdpEvents = {0x336D5562, 0xEFA8, 0x482E, {0x8C, 0xB3, 0xC5, 0xC0, 0xFC, 0x7A, 0x7D, 0xB6}};
 constexpr UINT runProbe = WM_APP + 1;
 constexpr wchar_t windowClass[] = L"BackstageE0NativeRdp";
+constexpr wchar_t gateName[] = L"Global\\Backstage.E0.ChildSessionProbe";
+constexpr wchar_t scratchPrefix[] = L"BackstageE0Child-";
+bool supervised = false;
+bool connecting = false;
+std::wstring permit;
 int exitCode = EXIT_FAILURE;
 
-template <typename Action>
-HRESULT step(const char* name, Action action) {
+bool checkpoint(const char* name, unsigned budget = 20000) {
     std::printf("{\"event\":\"native_host_stage\",\"stage\":\"%s\"}\n", name);
+    if (!supervised) return true;
+    HANDLE file = CreateFileW(L"viewer-stage.txt", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    char data[128];
+    const int size = std::snprintf(data, sizeof(data), "%s\n%u\n", name, budget);
+    DWORD written = 0;
+    const bool ok = size > 0 && static_cast<size_t>(size) < sizeof(data) &&
+        WriteFile(file, data, static_cast<DWORD>(size), &written, nullptr) && written == static_cast<DWORD>(size);
+    CloseHandle(file);
+    return ok;
+}
+
+template <typename Action>
+HRESULT step(const char* name, Action action, bool cleanup = false) {
+    const bool recorded = checkpoint(name);
+    if (!recorded && !cleanup) return E_FAIL;
     const HRESULT hr = action();
     std::printf("{\"event\":\"native_host_result\",\"stage\":\"%s\",\"hresult\":\"0x%08lX\"}\n",
                 name, static_cast<unsigned long>(hr));
-    return hr;
+    return recorded || FAILED(hr) ? hr : E_FAIL;
 }
 
 struct ReleaseCom {
@@ -132,6 +159,308 @@ private:
     LONG refs_ = 1;
 };
 
+struct ExtendedSettings : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE PutProperty(BSTR name, VARIANT* value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetProperty(BSTR name, VARIANT* value) = 0;
+};
+
+struct Value {
+    VARIANT data;
+    Value() { VariantInit(&data); }
+    ~Value() { VariantClear(&data); }
+    Value(const Value&) = delete;
+    Value& operator=(const Value&) = delete;
+};
+
+HRESULT invoke(IDispatch* object, const wchar_t* name, WORD flags, VARIANT* value = nullptr) {
+    LPOLESTR member = const_cast<LPOLESTR>(name);
+    DISPID id = DISPID_UNKNOWN;
+    HRESULT hr = object->GetIDsOfNames(IID_NULL, &member, 1, LOCALE_USER_DEFAULT, &id);
+    if (FAILED(hr)) return hr;
+    const bool put = flags == DISPATCH_PROPERTYPUT;
+    DISPID propertyPut = DISPID_PROPERTYPUT;
+    DISPPARAMS args = {put ? value : nullptr, put ? &propertyPut : nullptr, put ? 1u : 0u, put ? 1u : 0u};
+    return object->Invoke(id, IID_NULL, LOCALE_USER_DEFAULT, flags, &args, put ? nullptr : value, nullptr, nullptr);
+}
+
+HRESULT set_extended(ExtendedSettings* settings, const wchar_t* name, bool verify) {
+    BSTR property = SysAllocString(name);
+    if (!property) return E_OUTOFMEMORY;
+    Value value;
+    value.data.vt = VT_BOOL;
+    value.data.boolVal = VARIANT_TRUE;
+    HRESULT hr = settings->PutProperty(property, &value.data);
+    if (SUCCEEDED(hr) && verify) {
+        Value readback;
+        hr = settings->GetProperty(property, &readback.data);
+        if (SUCCEEDED(hr) && (readback.data.vt != VT_BOOL || readback.data.boolVal != VARIANT_TRUE))
+            hr = E_UNEXPECTED;
+    }
+    SysFreeString(property);
+    return hr;
+}
+
+bool configure(IDispatch* client) {
+    ExtendedSettings* rawSettings = nullptr;
+    HRESULT hr = step("native_extended_settings", [&] {
+        return client->QueryInterface(extendedSettings, reinterpret_cast<void**>(&rawSettings));
+    });
+    ComPtr<ExtendedSettings> settings(rawSettings);
+    if (FAILED(hr) ||
+        FAILED(step("native_set_ConnectToChildSession", [&] { return set_extended(settings.get(), L"ConnectToChildSession", true); })) ||
+        FAILED(step("native_set_IgnoreServerGeneratedMouseMoves", [&] { return set_extended(settings.get(), L"IgnoreServerGeneratedMouseMoves", false); })))
+        return false;
+
+    Value server;
+    server.data.vt = VT_BSTR;
+    server.data.bstrVal = SysAllocString(L"localhost");
+    if (!server.data.bstrVal ||
+        FAILED(step("native_set_Server", [&] { return invoke(client, L"Server", DISPATCH_PROPERTYPUT, &server.data); })))
+        return false;
+    Value serverReadback;
+    if (FAILED(step("native_verify_Server", [&] {
+            const HRESULT result = invoke(client, L"Server", DISPATCH_PROPERTYGET, &serverReadback.data);
+            if (FAILED(result)) return result;
+            return serverReadback.data.vt == VT_BSTR && serverReadback.data.bstrVal &&
+                std::wcscmp(serverReadback.data.bstrVal, L"localhost") == 0 ? S_OK : E_UNEXPECTED;
+        }))) return false;
+
+    Value advanced;
+    if (FAILED(step("native_get_AdvancedSettings9", [&] {
+            const HRESULT result = invoke(client, L"AdvancedSettings9", DISPATCH_PROPERTYGET, &advanced.data);
+            if (FAILED(result)) return result;
+            return advanced.data.vt == VT_DISPATCH && advanced.data.pdispVal ? S_OK : E_NOINTERFACE;
+        }))) return false;
+    IDispatch* properties = advanced.data.pdispVal;
+
+    Value audio;
+    audio.data.vt = VT_UI4;
+    audio.data.ulVal = 2;
+    if (FAILED(step("native_set_AudioRedirectionMode", [&] {
+            return invoke(properties, L"AudioRedirectionMode", DISPATCH_PROPERTYPUT, &audio.data);
+        }))) return false;
+    constexpr struct { const char* stage; const wchar_t* name; } disabled[] = {
+        {"native_set_EnableAutoReconnect", L"EnableAutoReconnect"},
+        {"native_set_AudioCaptureRedirectionMode", L"AudioCaptureRedirectionMode"},
+        {"native_set_RedirectClipboard", L"RedirectClipboard"},
+        {"native_set_RedirectDrives", L"RedirectDrives"},
+        {"native_set_RedirectPrinters", L"RedirectPrinters"},
+        {"native_set_RedirectSmartCards", L"RedirectSmartCards"},
+        {"native_set_RedirectPorts", L"RedirectPorts"},
+        {"native_set_RedirectPOSDevices", L"RedirectPOSDevices"}
+    };
+    Value disabledValue;
+    disabledValue.data.vt = VT_BOOL;
+    disabledValue.data.boolVal = VARIANT_FALSE;
+    for (const auto& property : disabled) {
+        if (FAILED(step(property.stage, [&] {
+                return invoke(properties, property.name, DISPATCH_PROPERTYPUT, &disabledValue.data);
+            }))) return false;
+    }
+    return true;
+}
+
+class RdpEvents final : public IDispatch {
+public:
+    std::atomic_bool loggedOn{false};
+    std::atomic_bool failed{false};
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** result) override {
+        if (!result) return E_POINTER;
+        *result = nullptr;
+        if (iid != IID_IUnknown && iid != IID_IDispatch && iid != rdpEvents) return E_NOINTERFACE;
+        *result = static_cast<IDispatch*>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(InterlockedIncrement(&refs_)); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const LONG count = InterlockedDecrement(&refs_);
+        if (count == 0) delete this;
+        return static_cast<ULONG>(count);
+    }
+    HRESULT STDMETHODCALLTYPE GetTypeInfoCount(UINT* count) override {
+        if (!count) return E_POINTER;
+        *count = 0;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetTypeInfo(UINT, LCID, ITypeInfo** info) override {
+        if (info) *info = nullptr;
+        return DISP_E_BADINDEX;
+    }
+    HRESULT STDMETHODCALLTYPE GetIDsOfNames(REFIID, LPOLESTR*, UINT, LCID, DISPID*) override { return DISP_E_UNKNOWNNAME; }
+    HRESULT STDMETHODCALLTYPE Invoke(DISPID id, REFIID, LCID, WORD, DISPPARAMS* args,
+                                     VARIANT*, EXCEPINFO*, UINT*) override {
+        switch (id) {
+        case 1: std::puts("{\"event\":\"rdp_connecting\"}"); break;
+        case 2: std::puts("{\"event\":\"rdp_transport_connected\"}"); break;
+        case 3:
+            loggedOn = true;
+            std::puts("{\"event\":\"rdp_login_complete\"}");
+            break;
+        case 4: report_failure("rdp_disconnected", args); break;
+        case 10: report_failure("rdp_fatal_error", args); break;
+        case 18: report_failure("rdp_authentication_dialog", args); break;
+        case 22: report_failure("rdp_logon_error", args); break;
+        }
+        return S_OK;
+    }
+private:
+    LONG refs_ = 1;
+
+    void report_failure(const char* name, DISPPARAMS* args) {
+        failed = true;
+        if (args && args->cArgs == 1 && args->rgvarg[0].vt == VT_I4)
+            std::printf("{\"event\":\"%s\",\"code\":%ld}\n", name, args->rgvarg[0].lVal);
+        else
+            std::printf("{\"event\":\"%s\"}\n", name);
+    }
+};
+
+bool mutex_held(const wchar_t* name) {
+    HANDLE gate = OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, name);
+    if (!gate) return false;
+    const DWORD status = WaitForSingleObject(gate, 0);
+    if (status == WAIT_OBJECT_0 || status == WAIT_ABANDONED) ReleaseMutex(gate);
+    CloseHandle(gate);
+    return status == WAIT_TIMEOUT;
+}
+
+bool supervisor_present() {
+    return !permit.empty() && mutex_held(gateName) && mutex_held(permit.c_str()) &&
+           GetFileType(GetStdHandle(STD_INPUT_HANDLE)) == FILE_TYPE_PIPE;
+}
+
+bool prepare_scratch() {
+    wchar_t directory[MAX_PATH];
+    const DWORD count = GetCurrentDirectoryW(MAX_PATH, directory);
+    if (count == 0 || count >= MAX_PATH) return false;
+    std::wstring name = directory;
+    const auto lastSeparator = name.find_last_of(L"\\/");
+    if (lastSeparator != std::wstring::npos) name = name.substr(lastSeparator + 1);
+    constexpr size_t prefixLength = sizeof(scratchPrefix) / sizeof(wchar_t) - 1;
+    if (name.size() != prefixLength + 32 || name.compare(0, prefixLength, scratchPrefix) != 0)
+        return false;
+    std::wstring id = name.substr(prefixLength);
+    if (id.find_first_not_of(L"0123456789abcdef") != std::wstring::npos) return false;
+    permit = std::wstring(gateName) + L"." + id;
+    return connecting ? supervisor_present() : mutex_held(gateName);
+}
+
+int read_command() {
+    HANDLE pipe = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD available = 0;
+    if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr)) return -1;
+    if (available == 0) return 0;
+    unsigned char byte = 0;
+    DWORD read = 0;
+    if (!ReadFile(pipe, &byte, 1, &read, nullptr) || read != 1) return -1;
+    // The managed Process stream may emit an encoding preamble before the raw command byte.
+    if (byte == 0xEF || byte == 0xBB || byte == 0xBF || byte == 0xFF || byte == 0xFE) return 0;
+    return byte;
+}
+
+bool pump(HWND window) {
+    MsgWaitForMultipleObjectsEx(0, nullptr, 50, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    // Bound each batch so posted messages cannot starve the connection timeout.
+    MSG message{};
+    for (unsigned count = 0; count < 32 && PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE); ++count) {
+        if (message.message == WM_QUIT) {
+            PostQuitMessage(static_cast<int>(message.wParam));
+            return false;
+        }
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
+    return IsWindow(window) != FALSE;
+}
+
+bool wait_for_grant(HWND window) {
+    if (!checkpoint("native_waiting_for_authorization")) return false;
+    const auto deadline = GetTickCount64() + 15000;
+    while (GetTickCount64() < deadline && pump(window)) {
+        const int command = read_command();
+        if (command != 0) return command == 'C' && supervisor_present();
+    }
+    return false;
+}
+
+bool wait_for_connection(HWND window, IDispatch* client, const RdpEvents& events) {
+    if (!checkpoint("native_wait_for_child", 35000)) return false;
+    const auto deadline = GetTickCount64() + 30000;
+    bool wasConnected = false;
+    bool reportedLogin = false;
+    while (GetTickCount64() < deadline && pump(window) && !events.failed) {
+        Value connection;
+        HRESULT hr = invoke(client, L"Connected", DISPATCH_PROPERTYGET, &connection.data);
+        if (FAILED(hr) || connection.data.vt != VT_I2) return false;
+        const bool connected = connection.data.iVal == 1;
+        if (connected && events.loggedOn && !reportedLogin) {
+            if (!checkpoint("native_login_live", 35000)) return false;
+            reportedLogin = true;
+        } else if (connected && !wasConnected && !checkpoint("native_transport_live", 35000)) {
+            return false;
+        }
+        if (wasConnected && !connected) return false;
+        wasConnected = connected;
+        const int command = read_command();
+        if (command != 0)
+            return command == 'D' && connected && events.loggedOn && !events.failed;
+    }
+    return false;
+}
+
+bool connect_child(HWND window, IOleObject* control) {
+    IDispatch* rawDispatch = nullptr;
+    const HRESULT dispatchHr = step("native_query_IDispatch", [&] {
+        return control->QueryInterface(IID_IDispatch, reinterpret_cast<void**>(&rawDispatch));
+    });
+    ComPtr<IDispatch> client(rawDispatch);
+    if (FAILED(dispatchHr) || !configure(client.get())) return false;
+
+    IConnectionPointContainer* rawContainer = nullptr;
+    const HRESULT containerHr = step("native_event_container", [&] {
+        return control->QueryInterface(IID_IConnectionPointContainer, reinterpret_cast<void**>(&rawContainer));
+    });
+    ComPtr<IConnectionPointContainer> container(rawContainer);
+    if (FAILED(containerHr)) return false;
+    IConnectionPoint* rawPoint = nullptr;
+    const HRESULT pointHr = step("native_find_rdp_events", [&] {
+        return container->FindConnectionPoint(rdpEvents, &rawPoint);
+    });
+    ComPtr<IConnectionPoint> point(rawPoint);
+    if (FAILED(pointHr)) return false;
+    ComPtr<RdpEvents> events(new (std::nothrow) RdpEvents);
+    if (!events) return false;
+    DWORD cookie = 0;
+    if (FAILED(step("native_advise_rdp_events", [&] { return point->Advise(events.get(), &cookie); })))
+        return false;
+
+    bool passed = false;
+    if (wait_for_grant(window)) {
+        std::puts("{\"event\":\"connect_requested\"}");
+        HRESULT connected = step("native_connect", [&] { return invoke(client.get(), L"Connect", DISPATCH_METHOD); });
+        if (SUCCEEDED(connected)) {
+            std::puts("{\"event\":\"connect_returned\"}");
+            passed = wait_for_connection(window, client.get(), *events);
+            if (passed) std::puts("{\"event\":\"native_connection_confirmed\"}");
+            else std::puts("{\"event\":\"error\",\"stage\":\"native_connection_unverified\"}");
+        }
+        Value state;
+        const HRESULT disconnected = step("native_disconnect", [&] {
+            const HRESULT hr = invoke(client.get(), L"Connected", DISPATCH_PROPERTYGET, &state.data);
+            if (FAILED(hr)) return hr;
+            if (state.data.vt != VT_I2) return E_UNEXPECTED;
+            return state.data.iVal == 0 ? S_OK : invoke(client.get(), L"Disconnect", DISPATCH_METHOD);
+        }, true);
+        passed = passed && SUCCEEDED(disconnected);
+    } else {
+        std::puts("{\"event\":\"error\",\"stage\":\"native_connect_authorization_missing\"}");
+    }
+    const HRESULT unadvised = step("native_unadvise_rdp_events", [&] { return point->Unadvise(cookie); }, true);
+    return passed && SUCCEEDED(unadvised);
+}
+
 bool diagnose(HWND window) {
     ComPtr<IOleClientSite> site(new (std::nothrow) Site(window));
     if (!site) {
@@ -187,14 +516,18 @@ bool diagnose(HWND window) {
         ComPtr<IOleInPlaceObject> inPlace(rawInPlace);
         if (passed) {
             HWND child = nullptr;
-            passed = SUCCEEDED(step("GetControlWindow", [&] { return inPlace->GetWindow(&child); })) &&
-                     child != nullptr && IsChild(window, child);
+            passed = SUCCEEDED(step("GetControlWindow", [&] {
+                const HRESULT hr = inPlace->GetWindow(&child);
+                if (FAILED(hr)) return hr;
+                return child && IsChild(window, child) ? S_OK : E_UNEXPECTED;
+            }));
         }
     }
     if (passed) std::puts("{\"event\":\"native_host_ready\"}");
+    if (passed && connecting) passed = connect_child(window, control.get());
     if (attached) {
-        const HRESULT closed = step("Close", [&] { return control->Close(OLECLOSE_NOSAVE); });
-        const HRESULT detached = step("DetachClientSite", [&] { return control->SetClientSite(nullptr); });
+        const HRESULT closed = step("Close", [&] { return control->Close(OLECLOSE_NOSAVE); }, true);
+        const HRESULT detached = step("DetachClientSite", [&] { return control->SetClientSite(nullptr); }, true);
         passed = passed && SUCCEEDED(closed) && SUCCEEDED(detached);
     }
     return passed;
@@ -216,7 +549,23 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wParam, LPARAM lP
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--supervised-diagnose") == 0) {
+        supervised = true;
+    } else if (argc == 2 && std::strcmp(argv[1], "--supervised-connect") == 0) {
+        supervised = true;
+        connecting = true;
+    } else if (argc != 1) {
+        return EXIT_FAILURE;
+    }
+    if (supervised) {
+        if (!prepare_scratch()) {
+            std::puts("{\"event\":\"error\",\"stage\":\"viewer_supervisor_required\"}");
+            return EXIT_FAILURE;
+        }
+        FILE* output = nullptr;
+        if (_wfreopen_s(&output, L"viewer.jsonl", L"wb", stdout) != 0 || !output) return EXIT_FAILURE;
+    }
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     DWORD session = 0;
     if (!ProcessIdToSessionId(GetCurrentProcessId(), &session) || session == 0 ||
@@ -238,8 +587,7 @@ int main() {
     }
     if (window) {
         ShowWindow(window, SW_SHOWNOACTIVATE);
-        std::puts("{\"event\":\"native_host_stage\",\"stage\":\"message_loop\"}");
-        if (PostMessageW(window, runProbe, 0, 0)) {
+        if (checkpoint("message_loop") && PostMessageW(window, runProbe, 0, 0)) {
             MSG message{};
             while (GetMessageW(&message, nullptr, 0, 0) > 0) {
                 TranslateMessage(&message);
@@ -250,6 +598,6 @@ int main() {
     } else {
         std::printf("{\"event\":\"error\",\"stage\":\"create_host_window\",\"win32_error\":%lu}\n", GetLastError());
     }
-    step("OleUninitialize", [] { OleUninitialize(); return S_OK; });
-    return exitCode;
+    const HRESULT uninitialized = step("OleUninitialize", [] { OleUninitialize(); return S_OK; }, true);
+    return SUCCEEDED(uninitialized) ? exitCode : EXIT_FAILURE;
 }
