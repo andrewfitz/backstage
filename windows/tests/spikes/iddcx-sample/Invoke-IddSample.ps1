@@ -34,7 +34,10 @@ if ($computer.Manufacturer -notmatch 'QEMU|UTM|Apple' -or $computer.Model -notma
 if ((Confirm-SecureBootUEFI) -ne $false) { throw 'Secure Boot must already be off for this ARM64 test run.' }
 if ([Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') { throw 'Start Windows PowerShell with -STA.' }
 
-Add-Type -Path (Join-Path $PSScriptRoot 'IddSample.Native.cs') -ReferencedAssemblies 'System.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll'
+Add-Type -AssemblyName WindowsBase, PresentationCore
+$nativeReferences = @('System.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll',
+    [System.Windows.Int32Rect].Assembly.Location, [System.Windows.Media.Imaging.WmpBitmapDecoder].Assembly.Location)
+Add-Type -Path (Join-Path $PSScriptRoot 'IddSample.Native.cs') -ReferencedAssemblies $nativeReferences
 if ($Enumeration -eq 'Root') {
     Add-Type -Path (Join-Path $PSScriptRoot 'IddSample.RootDevice.cs') -ReferencedAssemblies 'System.dll'
 }
@@ -65,7 +68,7 @@ function Assert-FrameCuePlacement($window, $target) {
 }
 
 function Wait-Frame($window, $target, [int]$phase) {
-    $fingerprint = '^(?<target>S0_Ad(?<luid>[0-9a-f]+)_T[0-9a-f]+)_Frame(?<frame>\d+)_\d+_\d+\.png$'
+    $fingerprint = '^(?<target>S0_Ad(?<luid>[0-9a-f]{1,16})_T(?<index>[0-9a-f]+))_Frame(?<frame>\d+)_\d+_\d+\.(?<format>png|jxr)$'
     if ($UseFrameCue) { Assert-FrameCuePlacement $window $target }
     $window.PaintFrame($phase)
     New-ItemProperty -LiteralPath $captureKey -Name TriggerUniqueness -PropertyType DWord -Value ($phase + 1) -Force | Out-Null
@@ -74,28 +77,39 @@ function Wait-Frame($window, $target, [int]$phase) {
         if ($UseFrameCue) { Assert-FrameCuePlacement $window $target }
         $window.PaintFrame($phase)
         $matchedFrame = $null
-        foreach ($file in Get-ChildItem -LiteralPath $captureDirectory -Filter '*.png' -File) {
-            if ($file.Name -notmatch $fingerprint -or [Convert]::ToUInt64($Matches.luid, 16) -ne $target.AdapterLuid) {
-                continue
-            }
+        foreach ($file in Get-ChildItem -LiteralPath $captureDirectory -File) {
+            if ($file.Name -notmatch $fingerprint) { continue }
             $targetKey = $Matches.target
+            $dumpAdapterLuid = [Convert]::ToUInt64($Matches.luid, 16)
+            $dumpTargetIndex = $Matches.index
+            $format = $Matches.format
             $frameNumber = [uint64]$Matches.frame
-            if ($phase -eq 1 -and $targetKey -eq $firstFrame.target -and $frameNumber -le $firstFrame.frameNumber) { continue }
-            if (-not $UseFrameCue -and $phase -eq 1 -and $targetKey -ne $firstFrame.target) { continue }
+            if ($targetKey -notin $report.observedDumpTargets) { $report.observedDumpTargets += $targetKey }
+            if (-not $UseFrameCue -and $dumpAdapterLuid -ne $target.AdapterLuid) { continue }
+            $otherDumpTarget = $phase -eq 1 -and $targetKey -ne $firstFrame.target
+            if ($phase -eq 1 -and -not $otherDumpTarget -and $frameNumber -le $firstFrame.frameNumber) { continue }
+            if (-not $UseFrameCue -and $otherDumpTarget) { continue }
             try {
                 $matchesPattern = $window.MatchesCapturedFrame($file.FullName, $phase, $target.Bounds.Width, $target.Bounds.Height)
+                if (-not $matchesPattern -and $otherDumpTarget) {
+                    # An earlier phase can finish writing after the first target was selected.
+                    $matchesPattern = $window.MatchesCapturedFrame($file.FullName, 0, $target.Bounds.Width, $target.Bounds.Height)
+                }
             } catch [System.Management.Automation.MethodInvocationException] {
-                # The frame may still be getting written. Retry it on the next paint.
+                # A newly observed dump can still be getting written.
+                $report.lastCaptureDecodeError = $_.Exception.GetBaseException().Message
                 continue
             }
             if (-not $matchesPattern) { continue }
-            if (($matchedFrame -and $targetKey -ne $matchedFrame.target) -or
-                ($phase -eq 1 -and $targetKey -ne $firstFrame.target)) {
-                throw 'The cue appeared under a different IddCx dump target.'
+            if (($matchedFrame -and $targetKey -ne $matchedFrame.target) -or $otherDumpTarget) {
+                throw "The cue appeared under a different IddCx dump target: $targetKey."
             }
             if (-not $matchedFrame) {
                 $matchedFrame = [ordered]@{
                     target = $targetKey
+                    dumpAdapterLuid = ('0x{0:X}' -f $dumpAdapterLuid)
+                    dumpTargetIndex = $dumpTargetIndex
+                    format = $format
                     frameNumber = $frameNumber
                     filename = $file.Name
                     sha256 = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
@@ -106,7 +120,7 @@ function Wait-Frame($window, $target, [int]$phase) {
         if ($matchedFrame) { return $matchedFrame }
         Start-Sleep -Milliseconds 85
     } while ([DateTime]::UtcNow -lt $deadline)
-    throw "No IddCx swap-chain PNG for pattern phase $phase on adapter $($target.AdapterLuid.ToString('X'))."
+    throw "No matching IddCx swap-chain image for phase $phase. CCD adapter $($report.ccdAdapterLuid). Observed dump targets: $($report.observedDumpTargets -join ', ')."
 }
 
 $package = (Resolve-Path -LiteralPath $PackageDirectory).Path
@@ -303,6 +317,8 @@ try {
     }
 
     $report.phase = 'capture'
+    $report.ccdAdapterLuid = ('0x{0:X}' -f $target.AdapterLuid)
+    $report.observedDumpTargets = @()
     $frameCue = if ($UseFrameCue) { $runId }
     if ($UseFrameCue) { $report.frameCue = $frameCue }
     $window = [BackstageE0.PatternWindow]::new($target.Bounds, $frameCue)

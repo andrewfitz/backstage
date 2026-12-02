@@ -2,10 +2,12 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Drawing;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
+using System.Windows.Media.Imaging;
 
 namespace BackstageE0
 {
@@ -557,46 +559,71 @@ namespace BackstageE0
             return phase == 0 ? set : !set;
         }
 
-        public bool MatchesCapturedFrame(string png, int phase, int width, int height)
+        public bool MatchesCapturedFrame(string capture, int phase, int width, int height)
         {
-            return IsPattern(png, phase, width, height, cue);
+            return IsPattern(capture, phase, width, height, cue);
         }
 
-        public static bool IsPattern(string png, int phase, int width, int height)
+        public static bool IsPattern(string capture, int phase, int width, int height)
         {
-            return IsPattern(png, phase, width, height, null);
+            return IsPattern(capture, phase, width, height, null);
         }
 
-        private static bool IsPattern(string png, int phase, int width, int height, byte[] frameCue)
+        private static bool IsPattern(string capture, int phase, int width, int height, byte[] frameCue)
         {
-            using (var image = new Bitmap(png))
+            if (String.Equals(Path.GetExtension(capture), ".jxr", StringComparison.OrdinalIgnoreCase))
+            {
+                // Windows Presentation Foundation exposes the native WIC JPEG XR decoder.
+                using (var stream = File.OpenRead(capture))
+                {
+                    var decoder = new WmpBitmapDecoder(stream, BitmapCreateOptions.PreservePixelFormat,
+                        BitmapCacheOption.OnLoad);
+                    BitmapFrame frame = decoder.Frames[0];
+                    if (frame.PixelWidth != width || frame.PixelHeight != height)
+                        return false;
+                    var pixels = new FormatConvertedBitmap(frame, System.Windows.Media.PixelFormats.Bgra32, null, 0);
+                    int stride = Edge * 4;
+                    var patch = new byte[stride * Edge];
+                    pixels.CopyPixels(new System.Windows.Int32Rect(Offset, Offset, Edge, Edge), patch, stride, 0);
+                    return MatchesPattern(phase, frameCue, (x, y) =>
+                    {
+                        int index = y * stride + x * 4;
+                        return Color.FromArgb(patch[index + 2], patch[index + 1], patch[index]);
+                    });
+                }
+            }
+
+            using (var image = new Bitmap(capture))
             {
                 if (image.Width != width || image.Height != height)
                     return false;
-                Color[] colors = phase == 0 ? first : second;
-                for (int i = 0; i < colors.Length; i++)
+                return MatchesPattern(phase, frameCue, (x, y) => image.GetPixel(Offset + x, Offset + y));
+            }
+        }
+
+        private static bool MatchesPattern(int phase, byte[] frameCue, Func<int, int, Color> readPixel)
+        {
+            Color[] colors = phase == 0 ? first : second;
+            for (int i = 0; i < colors.Length; i++)
+            {
+                Color pixel = readPixel(((i % 2) * 2 + 1) * Edge / 4, ((i / 2) * 2 + 1) * Edge / 4);
+                if (Math.Abs(pixel.R - colors[i].R) > 12 || Math.Abs(pixel.G - colors[i].G) > 12 ||
+                    Math.Abs(pixel.B - colors[i].B) > 12)
+                    return false;
+            }
+            if (frameCue != null)
+            {
+                for (int bit = 0; bit < frameCue.Length * 8; bit++)
                 {
-                    Color pixel = image.GetPixel(Offset + ((i % 2) * 2 + 1) * Edge / 4,
-                        Offset + ((i / 2) * 2 + 1) * Edge / 4);
-                    if (Math.Abs(pixel.R - colors[i].R) > 12 || Math.Abs(pixel.G - colors[i].G) > 12 ||
-                        Math.Abs(pixel.B - colors[i].B) > 12)
+                    Rectangle cell = CueCell(bit);
+                    Color pixel = readPixel(cell.X + CueCellSize / 2, cell.Y + CueCellSize / 2);
+                    int expected = CueBit(frameCue, bit, phase) ? 255 : 0;
+                    if (Math.Abs(pixel.R - expected) > 12 || Math.Abs(pixel.G - expected) > 12 ||
+                        Math.Abs(pixel.B - expected) > 12)
                         return false;
                 }
-                if (frameCue != null)
-                {
-                    for (int bit = 0; bit < frameCue.Length * 8; bit++)
-                    {
-                        Rectangle cell = CueCell(bit);
-                        Color pixel = image.GetPixel(Offset + cell.X + CueCellSize / 2,
-                            Offset + cell.Y + CueCellSize / 2);
-                        int expected = CueBit(frameCue, bit, phase) ? 255 : 0;
-                        if (Math.Abs(pixel.R - expected) > 12 || Math.Abs(pixel.G - expected) > 12 ||
-                            Math.Abs(pixel.B - expected) > 12)
-                            return false;
-                    }
-                }
-                return true;
             }
+            return true;
         }
     }
 }

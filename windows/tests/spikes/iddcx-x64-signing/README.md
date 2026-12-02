@@ -51,7 +51,7 @@ After the recorded expiry, reboot the retained trial's x64 guest with Secure Boo
 & $probe @identity -Mode ExpiredReinstall
 ~~~
 
-Collect each mode's result.json and matched PNGs from its subdirectory. Compare the boot state, package hashes and result phases. A valid control paired with a failed Secure Boot trial makes local signing unsupported in that tested configuration. A valid Secure Boot trial paired with an expired load or reinstall failure leaves the plan's timestamp decision open until the relevant result is recorded.
+Collect each mode's result.json and matched frame images from its subdirectory. Compare the boot state, package hashes and result phases. A valid control paired with a failed Secure Boot trial makes local signing unsupported in that tested configuration. A valid Secure Boot trial paired with an expired load or reinstall failure leaves the plan's timestamp decision open until the relevant result is recorded.
 
 ## Cleanup
 
