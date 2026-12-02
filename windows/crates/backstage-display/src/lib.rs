@@ -1,0 +1,17 @@
+//! Backstage's indirect display device and daemon lease ownership.
+
+mod leases;
+mod protocol;
+
+#[cfg(windows)]
+mod device;
+#[cfg(windows)]
+mod journal;
+
+pub use leases::Session;
+#[cfg(windows)]
+pub use leases::{Diagnostics, DisplayLeases, SlotDiagnostic};
+pub use protocol::{DisplayMode, DriverState, DriverVersion, MAX_SLOTS, SlotState};
+
+#[cfg(windows)]
+pub use device::{DevicePin, DriverDevice, DriverIdentity, adapter_instance};
