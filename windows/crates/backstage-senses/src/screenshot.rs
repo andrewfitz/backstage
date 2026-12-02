@@ -1,6 +1,6 @@
 use super::{QualifiedRoutes, Scene, window_by_selector};
 use backstage_backend::{BackendError, BackendResult, Cancellation, CommandRequest};
-use backstage_capture::{ImageFormat, capture_as};
+use backstage_capture::{CaptureSource, ImageFormat, capture_as};
 use backstage_core::{args::Args, session::Session};
 use backstage_launch::{Monitor, Window};
 use serde_json::{Value, json};
@@ -45,12 +45,14 @@ pub(super) fn execute(
         }
         _ => ImageFormat::Png,
     };
-    let authorized = |window: &Window| !cancellation.is_cancelled() && scene.check(window);
+    let chosen = routes.capture_source(scene);
+    let qualified = || source_valid(chosen, routes, scene) && !cancellation.is_cancelled();
+    let authorized = |window: &Window| qualified() && scene.check(window);
     let image = capture_as(
         bounds,
         &windows,
         args.double("scale").unwrap_or(1.0),
-        routes.capture_source(scene),
+        chosen,
         &authorized,
         format,
     )
@@ -58,7 +60,7 @@ pub(super) fn execute(
     let check = || {
         cancellation.check()?;
         scene.validate()?;
-        if windows.iter().all(&authorized) {
+        if qualified() && windows.iter().all(&authorized) {
             Ok(())
         } else {
             Err(BackendError::new(
@@ -122,6 +124,12 @@ pub(super) fn execute(
     Ok(result)
 }
 
+fn source_valid(chosen: CaptureSource, routes: &dyn QualifiedRoutes, scene: &Scene) -> bool {
+    chosen != CaptureSource::Unavailable
+        && routes.capture_source(scene) == chosen
+        && (scene.snapshot_valid)()
+}
+
 fn composition(args: &Args, scene: &Scene) -> BackendResult<(Monitor, Vec<Window>)> {
     let explicit = args.opt("window");
     let candidates = match explicit {
@@ -175,6 +183,27 @@ fn composition(args: &Args, scene: &Scene) -> BackendResult<(Monitor, Vec<Window
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn revoked_source_cannot_publish_even_an_empty_canvas() {
+        struct Qualification(std::sync::atomic::AtomicBool);
+        impl QualifiedRoutes for Qualification {
+            fn capture_source(&self, _: &Scene) -> CaptureSource {
+                if self.0.load(std::sync::atomic::Ordering::Acquire) {
+                    CaptureSource::WindowsGraphicsCapture
+                } else {
+                    CaptureSource::Unavailable
+                }
+            }
+        }
+        let mut scene = crate::tests::scene();
+        scene.windows.clear();
+        let policy = Qualification(true.into());
+        let chosen = policy.capture_source(&scene);
+        assert!(source_valid(chosen, &policy, &scene));
+        policy.0.store(false, std::sync::atomic::Ordering::Release);
+        assert!(!source_valid(chosen, &policy, &scene));
+    }
 
     #[test]
     fn crop_and_origin_follow_the_hidden_output_coordinate_system() {

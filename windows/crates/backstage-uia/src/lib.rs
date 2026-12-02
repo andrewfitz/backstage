@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 mod native;
 #[cfg(any(windows, test))]
 mod search;
+#[cfg(any(windows, test))]
+mod workers;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -15,6 +17,7 @@ pub enum Error {
     Unauthorized,
     StaleReference,
     Timeout,
+    Busy,
     DeliveryUnknown,
     NeedsRealInput,
     NotFound,
@@ -29,6 +32,7 @@ impl std::fmt::Display for Error {
             Self::Unavailable => f.write_str("UI Automation is unavailable"),
             Self::Unauthorized => f.write_str("window is no longer authorized"),
             Self::StaleReference => f.write_str("stale or invalid element reference"),
+            Self::Busy => f.write_str("UI Automation workers are busy"),
             Self::Timeout => f.write_str("UI Automation timed out"),
             Self::DeliveryUnknown => f.write_str("UI Automation action delivery is unknown"),
             Self::NeedsRealInput => f.write_str("element requires real input"),
@@ -85,10 +89,62 @@ pub enum Delivery {
 
 type Authority<'a> = &'a dyn Fn(&Window) -> bool;
 
-/// Share one instance across the daemon. The Windows COM client lives on its own MTA thread.
+#[derive(Clone, Copy)]
+struct Authorities<'a> {
+    uia: Authority<'a>,
+    classic_post: Option<Authority<'a>>,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy)]
+enum Effect {
+    UiaRead,
+    UiaMutation,
+    ClassicMenuPost,
+}
+
+#[cfg(any(windows, test))]
+impl Authorities<'_> {
+    fn allows(self, effect: Effect, window: &Window) -> bool {
+        match effect {
+            Effect::UiaRead | Effect::UiaMutation => (self.uia)(window),
+            Effect::ClassicMenuPost => self.classic_post.is_some_and(|authorize| authorize(window)),
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn validate_mutation_window(selected: &Window, live: &Window) -> Result<(), Error> {
+    if selected.hwnd != live.hwnd
+        || selected.pid != live.pid
+        || selected.birth != live.birth
+        || selected.bounds != live.bounds
+        || !live.visible
+        || live.minimized
+        || live.bounds.left >= live.bounds.right
+        || live.bounds.top >= live.bounds.bottom
+    {
+        return Err(Error::Unauthorized);
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn try_classic_post(
+    authorize: impl FnOnce() -> Result<bool, Error>,
+    post: impl FnOnce() -> Result<(), Error>,
+) -> Result<Option<Delivery>, Error> {
+    if !authorize()? {
+        return Ok(None);
+    }
+    post()?;
+    Ok(Some(Delivery::Queued))
+}
+
+/// Share one instance across the daemon. Windows COM clients live on bounded, process-scoped MTA workers.
 pub struct Uia {
     #[cfg(windows)]
-    worker: Option<native::Worker>,
+    workers: workers::Pool<native::Worker>,
 }
 
 impl Default for Uia {
@@ -101,7 +157,7 @@ impl Uia {
     pub fn new() -> Self {
         Self {
             #[cfg(windows)]
-            worker: native::Worker::start().ok(),
+            workers: workers::Pool::new(MAX_WORKERS),
         }
     }
 
@@ -244,10 +300,47 @@ impl Uia {
         authority: Authority<'_>,
         path: &str,
     ) -> Result<Delivery, Error> {
-        self.run(
+        self.menu_with_authorities(
             window,
-            authority,
-            Request::Menu(path.into()),
+            Authorities {
+                uia: authority,
+                classic_post: None,
+            },
+            path,
+        )
+    }
+
+    /// Execute a menu path with separate permission for a classic Win32 command post.
+    pub fn menu_with_post_authority(
+        &self,
+        window: &Window,
+        uia_authority: Authority<'_>,
+        post_authority: Authority<'_>,
+        path: &str,
+    ) -> Result<Delivery, Error> {
+        self.menu_with_authorities(
+            window,
+            Authorities {
+                uia: uia_authority,
+                classic_post: Some(post_authority),
+            },
+            path,
+        )
+    }
+
+    fn menu_with_authorities(
+        &self,
+        window: &Window,
+        authorities: Authorities<'_>,
+        path: &str,
+    ) -> Result<Delivery, Error> {
+        self.run_with_authorities(
+            window,
+            authorities,
+            Request::Menu {
+                path: path.into(),
+                allow_classic: authorities.classic_post.is_some(),
+            },
             LIMIT,
             |response| match response {
                 Response::Menu(delivery) => Some(delivery),
@@ -282,14 +375,34 @@ impl Uia {
         budget: Duration,
         decode: impl FnOnce(Response) -> Option<T>,
     ) -> Result<T, Error> {
+        self.run_with_authorities(
+            window,
+            Authorities {
+                uia: authority,
+                classic_post: None,
+            },
+            request,
+            budget,
+            decode,
+        )
+    }
+
+    fn run_with_authorities<T>(
+        &self,
+        window: &Window,
+        authorities: Authorities<'_>,
+        request: Request,
+        budget: Duration,
+        decode: impl FnOnce(Response) -> Option<T>,
+    ) -> Result<T, Error> {
         #[cfg(windows)]
         {
-            let worker = self.worker.as_ref().ok_or(Error::Unavailable)?;
-            decode(worker.run(window, authority, request, budget)?).ok_or(Error::Unavailable)
+            decode(self.workers.run(window, authorities, request, budget)?)
+                .ok_or(Error::Unavailable)
         }
         #[cfg(not(windows))]
         {
-            let _ = (window, authority, request, budget, decode);
+            let _ = (window, authorities.uia, request, budget, decode);
             Err(Error::Unavailable)
         }
     }
@@ -314,6 +427,8 @@ fn format_reference(hwnd: usize, path: &[usize], birth: u64, runtime_id: &str) -
     format!("w{hwnd}.{path}@{birth:x}:{runtime_id}")
 }
 
+#[cfg(windows)]
+const MAX_WORKERS: usize = 8;
 const LIMIT: Duration = Duration::from_secs(2);
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -323,7 +438,7 @@ enum Request {
     Press(String),
     Set(String, String),
     Action(String, String),
-    Menu(String),
+    Menu { path: String, allow_classic: bool },
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -337,7 +452,12 @@ enum Response {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_reference, reference_window};
+    use super::{
+        Authorities, Delivery, Effect, Error, format_reference, reference_window, try_classic_post,
+        validate_mutation_window,
+    };
+    use backstage_launch::{Monitor, Window};
+    use std::cell::Cell;
 
     #[test]
     fn routes_element_ref_using_the_decimal_window_prefix() {
@@ -345,5 +465,90 @@ mod tests {
         assert_eq!(reference, "w4660.0.2@abcdef:2a-1234");
         assert_eq!(reference_window(&reference), Some(0x1234));
         assert_eq!(reference_window("w12ab.root@abcdef:2a-1234"), None);
+    }
+
+    #[test]
+    fn classic_menu_post_requires_its_own_authorization() {
+        let window = test_window();
+        let authorities = Authorities {
+            uia: &|_| true,
+            classic_post: Some(&|_| false),
+        };
+        assert!(authorities.allows(Effect::UiaRead, &window));
+        assert!(authorities.allows(Effect::UiaMutation, &window));
+        let posted = Cell::new(false);
+        let denied = try_classic_post(
+            || Ok(authorities.allows(Effect::ClassicMenuPost, &window)),
+            || {
+                posted.set(true);
+                Ok(())
+            },
+        );
+        assert_eq!(denied, Ok(None));
+        assert!(!posted.get());
+
+        let allowed = try_classic_post(
+            || Ok(true),
+            || {
+                posted.set(true);
+                Ok(())
+            },
+        );
+        assert_eq!(allowed, Ok(Some(Delivery::Queued)));
+        assert!(posted.get());
+    }
+
+    #[test]
+    fn ambiguous_classic_post_propagates_without_selecting_uia_fallback() {
+        assert_eq!(
+            try_classic_post(|| Ok(true), || Err(Error::DeliveryUnknown)),
+            Err(Error::DeliveryUnknown)
+        );
+    }
+
+    fn test_window() -> Window {
+        Window {
+            hwnd: 0x1234,
+            pid: 445,
+            birth: 1234,
+            title: "Fixture".into(),
+            bounds: Monitor {
+                left: 1920,
+                top: 0,
+                right: 2560,
+                bottom: 480,
+            },
+            visible: true,
+            minimized: false,
+        }
+    }
+
+    #[test]
+    fn mutation_rejects_a_window_moved_off_its_selected_rectangle() {
+        let selected = test_window();
+        let mut live = selected.clone();
+        assert_eq!(validate_mutation_window(&selected, &live), Ok(()));
+        live.bounds = Monitor {
+            left: 0,
+            top: 0,
+            right: 640,
+            bottom: 480,
+        };
+        assert_eq!(
+            validate_mutation_window(&selected, &live),
+            Err(Error::Unauthorized)
+        );
+        live = selected.clone();
+        live.visible = false;
+        assert_eq!(
+            validate_mutation_window(&selected, &live),
+            Err(Error::Unauthorized)
+        );
+        live.visible = true;
+        live.minimized = true;
+        assert_eq!(
+            validate_mutation_window(&selected, &live),
+            Err(Error::Unauthorized)
+        );
     }
 }

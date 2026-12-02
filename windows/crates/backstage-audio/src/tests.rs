@@ -44,14 +44,29 @@ impl Drop for StateDirectory {
     }
 }
 
-#[derive(Default)]
 struct FakeSession {
+    creator: ProcessIdentity,
     mute: Cell<bool>,
     writes: RefCell<Vec<bool>>,
     fail_write: Cell<bool>,
 }
 
+impl Default for FakeSession {
+    fn default() -> Self {
+        Self {
+            creator: PROCESS,
+            mute: Cell::default(),
+            writes: RefCell::default(),
+            fail_write: Cell::default(),
+        }
+    }
+}
+
 impl Session for FakeSession {
+    fn creator(&self) -> ProcessIdentity {
+        self.creator
+    }
+
     fn current(
         &self,
         entry: &Entry,
@@ -183,4 +198,75 @@ fn journal_has_one_writer_and_fails_closed_on_invalid_data() {
     drop(journal);
     std::fs::write(directory.path(), b"[invalid").unwrap();
     assert!(Journal::open(&directory.path()).is_err());
+}
+
+#[test]
+fn a_stale_session_cannot_be_claimed_by_a_new_birth_of_the_same_pid() {
+    let directory = StateDirectory::new();
+    let mut journal = directory.open();
+    let old_session = FakeSession::default();
+    let replacement = ProcessIdentity {
+        created_at: 2000,
+        ..PROCESS
+    };
+    let mut coverage = Coverage::default();
+    guard_session(
+        &mut journal,
+        &old_session,
+        key(),
+        replacement,
+        &|id| id == replacement,
+        &mut coverage,
+    )
+    .unwrap();
+    assert_eq!(coverage, Coverage::default());
+    assert!(journal.entries().is_empty());
+    assert!(old_session.writes.borrow().is_empty());
+}
+
+#[test]
+fn release_only_authority_can_restore_after_mutation_authority_is_revoked() {
+    let directory = StateDirectory::new();
+    let mut journal = directory.open();
+    let session = FakeSession::default();
+    guard(&mut journal, &session).unwrap();
+    assert_eq!(restore(&mut journal, Some(&session), |_| false).pending, 1);
+
+    let reused_pid_session = FakeSession {
+        creator: ProcessIdentity {
+            created_at: 2000,
+            ..PROCESS
+        },
+        ..FakeSession::default()
+    };
+    assert_eq!(
+        restore(&mut journal, Some(&reused_pid_session), |id| id == PROCESS).pending,
+        1
+    );
+    assert!(reused_pid_session.writes.borrow().is_empty());
+
+    assert_eq!(
+        restore(&mut journal, Some(&session), |id| id == PROCESS).restored,
+        1
+    );
+    assert_eq!(*session.writes.borrow(), [true, false]);
+}
+
+#[test]
+fn unproven_journal_entries_remain_pending() {
+    let directory = StateDirectory::new();
+    let mut journal = directory.open();
+    let session = FakeSession::default();
+    session.mute.set(true);
+    journal
+        .insert(Entry {
+            key: key(),
+            process: PROCESS,
+            before: false,
+            written: true,
+            pinned_creator: false,
+        })
+        .unwrap();
+    assert_eq!(restore(&mut journal, Some(&session), |_| true).pending, 1);
+    assert!(session.writes.borrow().is_empty());
 }

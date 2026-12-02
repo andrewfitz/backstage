@@ -82,7 +82,7 @@ pub(super) fn observe() -> Result<Observation, PauseReason> {
     })
 }
 
-fn ordinary_input_desktop() -> bool {
+pub(super) fn ordinary_input_desktop() -> bool {
     if !session_active() {
         return false;
     }
@@ -144,7 +144,7 @@ fn object_named(object: HANDLE, expected: &str) -> bool {
     String::from_utf16(&name[..len]).is_ok_and(|name| name.eq_ignore_ascii_case(expected))
 }
 
-fn keyboard_focus(foreground: HWND) -> Result<HWND, PauseReason> {
+pub(super) fn keyboard_focus(foreground: HWND) -> Result<HWND, PauseReason> {
     if foreground.is_null() {
         return Err(PauseReason::ForegroundUnavailable);
     }
@@ -163,7 +163,7 @@ fn keyboard_focus(foreground: HWND) -> Result<HWND, PauseReason> {
     Ok(gui.hwndFocus)
 }
 
-struct Handle(HANDLE);
+pub(super) struct Handle(pub(super) HANDLE);
 
 impl Drop for Handle {
     fn drop(&mut self) {
@@ -185,32 +185,37 @@ fn window_identity(hwnd: HWND) -> Result<WindowIdentity, PauseReason> {
     if unsafe { GetProcessId(process.0) } != pid {
         return Err(PauseReason::ForegroundUnavailable);
     }
-    require_unprivileged(process.0)?;
+    if unprivileged_integrity(process.0)? >= SECURITY_MANDATORY_HIGH_RID as u32 {
+        return Err(PauseReason::ElevatedForeground);
+    }
+    let process = process_identity(process.0, pid)?;
+    let mut current_pid = 0;
+    if unsafe { GetWindowThreadProcessId(hwnd, &mut current_pid) } != thread || current_pid != pid {
+        return Err(PauseReason::ForegroundUnavailable);
+    }
+    Ok(WindowIdentity {
+        hwnd: hwnd as usize,
+        process,
+    })
+}
 
+pub(super) fn process_identity(process: HANDLE, pid: u32) -> Result<ProcessIdentity, PauseReason> {
     let mut created = FILETIME::default();
     let mut exited = FILETIME::default();
     let mut kernel = FILETIME::default();
     let mut user = FILETIME::default();
     let read =
-        unsafe { GetProcessTimes(process.0, &mut created, &mut exited, &mut kernel, &mut user) };
-    let mut current_pid = 0;
-    if read == 0
-        || unsafe { GetWindowThreadProcessId(hwnd, &mut current_pid) } != thread
-        || current_pid != pid
-    {
+        unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) };
+    if read == 0 {
         return Err(PauseReason::ForegroundUnavailable);
     }
-    Ok(WindowIdentity {
-        hwnd: hwnd as usize,
-        process: ProcessIdentity {
-            pid,
-            created_at: (u64::from(created.dwHighDateTime) << 32)
-                | u64::from(created.dwLowDateTime),
-        },
+    Ok(ProcessIdentity {
+        pid,
+        created_at: (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime),
     })
 }
 
-fn require_unprivileged(process: HANDLE) -> Result<(), PauseReason> {
+pub(super) fn unprivileged_integrity(process: HANDLE) -> Result<u32, PauseReason> {
     let mut raw = null_mut();
     if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut raw) } == 0 || raw.is_null() {
         return Err(PauseReason::ForegroundUnavailable);
@@ -264,8 +269,5 @@ fn require_unprivileged(process: HANDLE) -> Result<(), PauseReason> {
         return Err(PauseReason::ForegroundUnavailable);
     }
     let integrity = unsafe { *GetSidSubAuthority(sid, u32::from(count - 1)) };
-    if integrity >= SECURITY_MANDATORY_HIGH_RID as u32 {
-        return Err(PauseReason::ElevatedForeground);
-    }
-    Ok(())
+    Ok(integrity)
 }
