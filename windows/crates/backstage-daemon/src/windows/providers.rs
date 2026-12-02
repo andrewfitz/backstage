@@ -112,7 +112,11 @@ impl DisplayHost for NativeDisplayHost {
     }
 
     fn display_version(&self, slot: u32) -> BackendResult<(u64, u64)> {
-        Ok((self.driver()?.lease_epoch(slot)?, self.console_version()))
+        let console = self.console.as_ref().map_err(Clone::clone)?;
+        Ok((
+            self.driver()?.lease_epoch(slot)?,
+            console.snapshot().topology_generation,
+        ))
     }
 
     fn user_monitor(&self) -> BackendResult<Monitor> {

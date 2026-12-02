@@ -46,6 +46,7 @@ pub struct ConsoleObservation {
     pub real_display_on: bool,
     pub session_display_on: bool,
     pub generation: u64,
+    pub topology_generation: u64,
 }
 
 pub struct ConsoleObserver {
@@ -75,6 +76,10 @@ struct State {
 impl State {
     fn invalidate(&mut self) {
         self.observed.generation = self.observed.generation.saturating_add(1);
+    }
+
+    fn layout_change(&mut self) {
+        self.observed.topology_generation = self.observed.topology_generation.saturating_add(1);
     }
 
     fn invalidate_session(&mut self) {
@@ -136,6 +141,11 @@ impl State {
         if own || matches!(event, WTS_CONSOLE_CONNECT | WTS_CONSOLE_DISCONNECT) {
             self.invalidate_session();
         }
+        if matches!(event, WTS_CONSOLE_CONNECT | WTS_CONSOLE_DISCONNECT)
+            || (own && matches!(event, WTS_REMOTE_CONNECT | WTS_REMOTE_DISCONNECT))
+        {
+            self.invalidate_power(!self.suspended);
+        }
     }
 
     fn session_result(&mut self, started: Instant, now: Instant, epoch: u64, eligible: bool) {
@@ -156,6 +166,7 @@ impl State {
         if self.last_message.is_none() {
             return ConsoleObservation {
                 generation: self.observed.generation,
+                topology_generation: self.observed.topology_generation,
                 ..ConsoleObservation::default()
             };
         }
@@ -206,6 +217,7 @@ impl ConsoleObserver {
         let Ok(mut state) = self.shared.state.lock() else {
             return ConsoleObservation {
                 generation: u64::MAX,
+                topology_generation: u64::MAX,
                 ..ConsoleObservation::default()
             };
         };
@@ -479,7 +491,7 @@ unsafe extern "system" fn window_proc(
                 };
                 state.expire(Instant::now());
                 match message {
-                    WM_DISPLAYCHANGE => state.invalidate(),
+                    WM_DISPLAYCHANGE => state.layout_change(),
                     WM_WTSSESSION_CHANGE => {
                         state.session_change(lparam as u32 == shared.session, wparam as u32)
                     }
@@ -545,9 +557,10 @@ mod tests {
         state.power(true, true);
         let ready = state.snapshot(now);
         assert!(ready.on_console && ready.real_display_on);
-        state.invalidate(); // WM_DISPLAYCHANGE
+        state.layout_change();
         let changed = state.snapshot(now);
-        assert!(changed.generation > ready.generation && changed.real_display_on);
+        assert!(changed.topology_generation > ready.topology_generation);
+        assert!(changed.generation == ready.generation && changed.real_display_on);
 
         state.session_change(true, WTS_SESSION_LOCK);
         state.session_result(now, now, state.session_epoch, true);
