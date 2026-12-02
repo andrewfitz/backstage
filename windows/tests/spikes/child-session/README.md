@@ -60,3 +60,17 @@ cl /nologo /std:c++17 /EHsc /W4 /WX /MT RdpFactoryMatrix.cpp /link ole32.lib adv
 Run each class in its own bounded interactive task on Windows 11 24H2 for each architecture under test. Supply `12`, `11`, or `10` as the sole argument and save stdout separately. The matrix executable prints its actual process architecture and token elevation, and reads the merged, machine and user `InprocServer32` keys in the default, explicit 64-bit and explicit 32-bit views. The effective COM configuration depends on the process token and UAC state. [Registry views](https://learn.microsoft.com/en-us/windows/win32/winprog64/accessing-an-alternate-registry-view), [merged classes registry](https://learn.microsoft.com/en-us/windows/win32/sysinfo/merged-view-of-hkey-classes-root)
 
 Each invocation queries `IClassFactory` and `IClassFactory2` independently, reads the license status when available, and attempts `CoCreateInstance` and interface discovery. Activation uses `CLSCTX_INPROC_SERVER` (`0x1`) in the process's architecture. The `CLSCTX_ACTIVATE_32_BIT_SERVER` and `CLSCTX_ACTIVATE_64_BIT_SERVER` flags select the architecture of out-of-process servers. This probe stops after local activation and interface checks. A `complete` event marks collected results, including any rejected HRESULTs. Use the evidence to select a single class that activates and exposes the required interfaces on the supported architectures. [COM activation contexts](https://learn.microsoft.com/en-us/windows/win32/api/wtypesbase/ne-wtypesbase-clsctx), [class licensing interface](https://learn.microsoft.com/en-us/windows/win32/api/ocidl/nn-ocidl-iclassfactory2)
+
+### Native ARM64 results on build 26100.9711
+
+| Class | `IClassFactory` | `IClassFactory2` | `CoCreateInstance` | Required interfaces |
+| --- | --- | --- | --- | --- |
+| 12 | `0x80040111` | `0x80040111` | `0x80040111` | Instance unavailable |
+| 11 | `S_OK` | `0x80040111` | `S_OK` | Extended settings, dispatch, `AdvancedSettings9` and the RDP event connection point all resolved |
+| 10 | `S_OK` | `0x80040111` | `S_OK` | Extended settings, dispatch, `AdvancedSettings9` and the RDP event connection point all resolved |
+
+All three used the native ARM64 console with STA OLE and `mstscax.dll` loaded. Machine and merged registrations pointed to `mstscax.dll` with `Apartment` threading in all three registry views. Each per-user lookup returned `ERROR_FILE_NOT_FOUND`.
+
+The class 11 E0 probe records the licensed factory as optional diagnostic evidence and creates the unlicensed control through in-process `CoCreateInstance`, which uses the standard factory. [Class 11 control](https://learn.microsoft.com/en-us/windows/win32/termserv/msrdpclient11notsafeforscripting), [standard instance creation](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-cocreateinstance)
+
+Live class 11 `Diagnose` reached the STA message loop and AxHost handle creation on ARM64. Standard `CoCreateInstance` returned `S_OK`. The last checkpoint was `axhost_com_instance_ready` inside the host's handle creation. The stage watchdog stopped the worker before `axhost_handle_ready` or `viewer_diagnosed`. The task skipped the connection. An independent postflight confirmed that the WTS setting was still disabled and the child ID remained empty. Task Scheduler confirmed removal of the temporary task. The child connection and x64 runtime matrix remain unverified.

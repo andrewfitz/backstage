@@ -24,7 +24,8 @@ internal static class ChildSessionProbe
     private const int WtsListen = 6;
     private const int WtsSessionInfoClass = 24;
     private const short RdpConnected = 1;
-    private static readonly Guid RdpClass = new Guid("3F859AA3-C2D4-4FAA-B0E4-FD0C9C4E5E3A");
+    private const uint InProcessServer = 1;
+    private static readonly Guid RdpClass = new Guid("1DF7C823-B2D4-4B54-975A-F2AC5D7CF8B8");
     private static string viewerStage = "viewer_bootstrap";
     private static TextWriter log = Console.Out;
 
@@ -468,8 +469,8 @@ internal static class ChildSessionProbe
     {
         Guid[] classes =
         {
+            new Guid("3F859AA3-C2D4-4FAA-B0E4-FD0C9C4E5E3A"),
             RdpClass,
-            new Guid("1DF7C823-B2D4-4B54-975A-F2AC5D7CF8B8"),
             new Guid("A0C63C30-F08D-4AB4-907C-34905D770C7D")
         };
         for (int i = 0; i < classes.Length; i++)
@@ -479,6 +480,7 @@ internal static class ChildSessionProbe
                 string server = key == null ? null : key.GetValue(null) as string;
                 bool inbox = server != null && string.Equals(Path.GetFileName(server.Trim('"')), "mstscax.dll", StringComparison.OrdinalIgnoreCase);
                 Trace("rdp_class_registration", "\"client_class\":" + (12 - i) +
+                    ",\"selected\":" + Boolean(classes[i] == RdpClass) +
                     ",\"registered\":" + Boolean(key != null) + ",\"uses_mstscax\":" + Boolean(inbox));
             }
         }
@@ -497,23 +499,25 @@ internal static class ChildSessionProbe
         Guid clsid = RdpClass;
         Guid iid = new Guid("00000001-0000-0000-C000-000000000046");
         IntPtr factory;
-        int hr = CoGetClassObject(ref clsid, 1, IntPtr.Zero, ref iid, out factory);
+        int hr = CoGetClassObject(ref clsid, InProcessServer, IntPtr.Zero, ref iid, out factory);
         Trace("com_class_factory_result", "\"hresult\":\"0x" + hr.ToString("X8") + "\"");
         Marshal.ThrowExceptionForHR(hr);
+        Marshal.Release(factory);
 
+        Stage("activex_license_query");
+        iid = typeof(ILicensedClassFactory).GUID;
+        hr = CoGetClassObject(ref clsid, InProcessServer, IntPtr.Zero, ref iid, out factory);
+        Trace("activex_license_factory", "\"available\":" + Boolean(hr >= 0) + ",\"hresult\":\"0x" + hr.ToString("X8") + "\"");
+        if (hr < 0)
+            return;
         try
         {
-            Stage("activex_license_query");
             object instance = Marshal.GetObjectForIUnknown(factory);
             try
             {
-                var licensing = instance as ILicensedClassFactory;
-                if (licensing == null)
-                {
-                    Trace("activex_license", "\"factory2\":false");
-                    return;
-                }
+                var licensing = (ILicensedClassFactory)instance;
                 var info = new LicenceInfo { Size = Marshal.SizeOf(typeof(LicenceInfo)) };
+                Stage("activex_license_status");
                 hr = licensing.GetLicInfo(ref info);
                 Trace("activex_license", "\"factory2\":true,\"hresult\":\"0x" + hr.ToString("X8") +
                     "\",\"runtime_key_available\":" + Boolean(info.RuntimeKeyAvailable) +
@@ -746,10 +750,20 @@ internal static class ChildSessionProbe
 
         protected override object CreateInstanceCore(Guid clsid)
         {
-            Stage("axhost_license_and_activation", 30000);
-            object control = base.CreateInstanceCore(clsid);
-            Stage("axhost_com_instance_ready");
-            return control;
+            Stage("axhost_standard_activation", 30000);
+            Guid iid = new Guid("00000000-0000-0000-C000-000000000046");
+            IntPtr instance;
+            // Use the standard IClassFactory path exercised by the native matrix.
+            int hr = CoCreateInstance(ref clsid, IntPtr.Zero, InProcessServer, ref iid, out instance);
+            Trace("axhost_standard_activation_result", "\"hresult\":\"0x" + hr.ToString("X8") + "\"");
+            Marshal.ThrowExceptionForHR(hr);
+            try
+            {
+                object control = Marshal.GetObjectForIUnknown(instance);
+                Stage("axhost_com_instance_ready");
+                return control;
+            }
+            finally { Marshal.Release(instance); }
         }
 
         protected override void CreateHandle()
@@ -815,6 +829,9 @@ internal static class ChildSessionProbe
 
     [DllImport("ole32.dll")]
     private static extern int CoGetClassObject(ref Guid clsid, uint context, IntPtr server, ref Guid iid, out IntPtr factory);
+
+    [DllImport("ole32.dll")]
+    private static extern int CoCreateInstance(ref Guid clsid, IntPtr outer, uint context, ref Guid iid, out IntPtr instance);
 
     [DllImport("wtsapi32.dll", SetLastError = true)]
     private static extern bool WTSIsChildSessionsEnabled(out bool enabled);
