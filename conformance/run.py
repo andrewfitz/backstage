@@ -21,7 +21,7 @@ except ImportError:
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = ROOT / "spec"
 PLATFORMS = ("macos", "windows")
-OFFLINE_GROUPS = ("cli", "session", "hooks", "profile", "skill")
+OFFLINE_GROUPS = ("cli", "session", "inventory", "hooks", "profile", "skill")
 
 
 def check(condition, message):
@@ -195,6 +195,8 @@ def check_session(suite):
                 result = json.loads(suite.response(["__session"], stdin=stdin).stdout)
                 check(result == case["result"], f"expected {case['result']!r}, got {result!r}")
 
+
+def check_inventory(suite):
     with suite.test("CLI session and empty inventory"):
         status = suite.json(["status"], "status-" + suite.platform)
         check(status["session"] == {"id": "conformance-a", "from": "BACKSTAGE_SESSION"}, status)
@@ -354,7 +356,7 @@ def check_skill(suite):
 
 
 CHECKS = {
-    "cli": check_cli, "session": check_session, "hooks": check_hooks,
+    "cli": check_cli, "session": check_session, "inventory": check_inventory, "hooks": check_hooks,
     "profile": check_profile, "skill": check_skill,
 }
 

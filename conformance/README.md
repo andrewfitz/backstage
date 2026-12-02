@@ -12,9 +12,12 @@ On Windows, pass the path to `backstage.exe`. The runner defaults to the host
 platform. Use `--platform` when testing a cross-platform build or shim. The
 offline suite checks exact CLI refusals, help and version output, session derivation,
 hook classification and protocol replies, install and uninstall in a temporary
-profile, and skill generation. Use repeated `--group cli|session|hooks|profile|skill`
+profile, and skill generation. Use repeated
+`--group cli|session|inventory|hooks|profile|skill`
 to run specific groups. The offline runner uses a fresh `BACKSTAGE_HOME` and checks
 that the CLI did not start a daemon. Hooks receive shell command text as stdin data.
+The inventory group exercises the native status and list entry points. The
+session group exercises the same resolver against process snapshots on either host.
 
 Run live checks with an interactive fixture and access to the selected backend.
 The runner launches and quits the fixture through a temporary Backstage home and
