@@ -926,7 +926,7 @@ impl NativeApp {
     fn hide(&mut self) -> BackendResult<()> {
         match self {
             Self::Job(job) => job.hide().map_err(launch_error),
-            Self::User(window) => window.set_visible(false),
+            Self::User(window) => window.hide_for_suspend(),
         }
     }
 
@@ -935,7 +935,7 @@ impl NativeApp {
             Self::Job(job) => job.resume(monitor).map_err(launch_error),
             Self::User(window) => {
                 window.move_to(monitor)?;
-                window.set_visible(true)
+                window.restore_suspended_visibility()
             }
         }
     }

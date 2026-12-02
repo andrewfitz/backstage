@@ -519,6 +519,18 @@ impl UserWindowJournal {
         Ok(())
     }
 
+    fn restore_suspended_visibility(
+        &mut self,
+        path: &Path,
+        show: impl FnOnce() -> BackendResult<()>,
+    ) -> BackendResult<()> {
+        if self.hidden {
+            show()?;
+            self.record_hidden(path, false).map_err(error)?;
+        }
+        Ok(())
+    }
+
     fn restore_owned(&self, path: &Path) -> BackendResult<()> {
         self.before
             .restore_if_owned(self.written)
@@ -615,8 +627,8 @@ impl UserWindow {
         write_json(&self.journal, &self.current).map_err(error)
     }
 
-    pub(super) fn set_visible(&mut self, visible: bool) -> BackendResult<()> {
-        if !visible && !self.current.hidden {
+    pub(super) fn hide_for_suspend(&mut self) -> BackendResult<()> {
+        if !self.current.hidden {
             if !self.window.window().map_err(launch_error)?.visible {
                 return Ok(());
             }
@@ -624,18 +636,24 @@ impl UserWindow {
                 .record_hidden(&self.journal, true)
                 .map_err(error)?;
         }
-        self.window.set_visible(visible).map_err(launch_error)?;
-        if visible && self.current.hidden {
-            self.current
-                .record_hidden(&self.journal, false)
-                .map_err(error)?;
-        }
-        Ok(())
+        self.window.set_visible(false).map_err(launch_error)
+    }
+
+    pub(super) fn restore_suspended_visibility(&mut self) -> BackendResult<()> {
+        self.current
+            .restore_suspended_visibility(&self.journal, || {
+                self.window.set_visible(true).map_err(launch_error)
+            })
     }
 
     pub(super) fn show(&mut self) -> BackendResult<()> {
         self.window.restore().map_err(launch_error)?;
-        self.set_visible(true)?;
+        self.window.set_visible(true).map_err(launch_error)?;
+        if self.current.hidden {
+            self.current
+                .record_hidden(&self.journal, false)
+                .map_err(error)?;
+        }
         self.clear_journal()
     }
 
@@ -773,8 +791,10 @@ mod tests {
         place(120, 140, 330, 160);
         unsafe { ShowWindow(hwnd, SW_HIDE) };
         let user_bounds = attachment.window().unwrap().bounds;
-        attachment.set_visible(false).unwrap();
+        attachment.hide_for_suspend().unwrap();
+        attachment.restore_suspended_visibility().unwrap();
         assert!(!attachment.current.hidden);
+        assert!(!attachment.window().unwrap().visible);
 
         let mut app = super::super::DisplayApp {
             owner: AppOwner::User,
@@ -795,7 +815,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_visibility_journal_write_does_not_mark_the_window_hidden() {
+    fn suspension_visibility_ownership_is_durable_and_retryable() {
         let directory = tempfile::tempdir().unwrap();
         let blocked_parent = directory.path().join("file");
         fs::write(&blocked_parent, b"not a directory").unwrap();
@@ -826,10 +846,46 @@ mod tests {
         );
         assert!(!record.hidden);
         let available = directory.path().join("window.json");
+        record
+            .restore_suspended_visibility(&available, || {
+                panic!("resume must not reveal a window Backstage did not hide");
+            })
+            .unwrap();
+        assert!(!available.exists());
         record.record_hidden(&available, true).unwrap();
         assert!(record.hidden);
         assert!(
             read_json::<UserWindowJournal>(&available)
+                .unwrap()
+                .unwrap()
+                .hidden
+        );
+        assert!(
+            record
+                .restore_suspended_visibility(&available, || {
+                    Err(BackendError::new("the window did not confirm the reveal"))
+                })
+                .is_err()
+        );
+        assert!(record.hidden);
+        assert!(
+            read_json::<UserWindowJournal>(&available)
+                .unwrap()
+                .unwrap()
+                .hidden
+        );
+        let mut shows = 0;
+        for _ in 0..2 {
+            record
+                .restore_suspended_visibility(&available, || {
+                    shows += 1;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert_eq!(shows, 1);
+        assert!(
+            !read_json::<UserWindowJournal>(&available)
                 .unwrap()
                 .unwrap()
                 .hidden
