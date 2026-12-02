@@ -7,7 +7,8 @@ param(
     [Parameter(Mandatory)][string]$ExpectedMacAddress,
     [Parameter(Mandatory)][string]$ExpectedSupervisorSha256,
     [Parameter(Mandatory)][string]$ExpectedViewerSha256,
-    [switch]$ExplicitDesktopSize
+    [switch]$ExplicitDesktopSize,
+    [switch]$UseInteractiveShellToken
 )
 
 $ErrorActionPreference = 'Stop'
@@ -74,7 +75,8 @@ try {
     }
 
     $stage = 'protected_supervisor_launch'
-    $options = @("--native-host-limited=$ExpectedSupervisorSha256,$ExpectedViewerSha256")
+    $tokenOption = if ($UseInteractiveShellToken) { '--native-host-shell' } else { '--native-host-limited' }
+    $options = @("$tokenOption=$ExpectedSupervisorSha256,$ExpectedViewerSha256")
     if ($ExplicitDesktopSize) { $options += '--desktop-1024x768' }
     Push-Location -LiteralPath $kit
     try {
