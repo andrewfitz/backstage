@@ -65,18 +65,22 @@ impl RootDeviceSetup {
         }
 
         let path = inf_path(requested)?;
-        let apply = || -> Result<bool> {
+        let mut registered_here = false;
+        let applied = (|| -> Result<bool> {
             let mut device = match existing {
                 Some(device) => device,
-                None => create(&set, &path)?,
+                None => create(&set, &path, &mut registered_here)?,
             };
-            let reboot = bind(&set, &mut device, &path)?;
+            bind(&set, &mut device, &path)
+        })();
+        drop(set);
+        let result = applied.and_then(|reboot| {
             if !reboot {
                 wait_for_binding(requested)?;
             }
             Ok(reboot)
-        };
-        match apply() {
+        });
+        match result {
             Ok(reboot) => Ok(InstallOutcome {
                 created,
                 previous_inf: current.cloned(),
@@ -84,9 +88,9 @@ impl RootDeviceSetup {
                 reboot_required: reboot,
             }),
             Err(failure) => {
-                let rollback = if created {
+                let rollback = if registered_here {
                     self.remove(requested).map(|r| r.unwrap_or(false))
-                } else if let Some(old) = current.filter(|old| *old != requested) {
+                } else if !created && let Some(old) = previous.filter(|old| *old != requested) {
                     self.restore_binding(old, requested)
                 } else {
                     // A failed repair of the same package, or an unbound
@@ -116,6 +120,7 @@ impl RootDeviceSetup {
             return Ok(false);
         }
         let reboot = bind(&set, &mut device, &inf_path(old)?)?;
+        drop(set);
         if !reboot {
             wait_for_binding(old)?;
         }
@@ -134,6 +139,7 @@ impl RootDeviceSetup {
         let mut reboot = BOOL::default();
         unsafe { DiUninstallDevice(HWND::default(), set.0, &device, 0, Some(&mut reboot)) }
             .context("remove the verified Backstage root device")?;
+        drop(set);
         if !reboot.as_bool() {
             ensure!(
                 inventory()?.1.is_none(),
@@ -345,7 +351,7 @@ fn select_inf(set: &DeviceSet, device: &SP_DEVINFO_DATA, path: &Path) -> Result<
     Ok(())
 }
 
-fn create(set: &DeviceSet, path: &Path) -> Result<SP_DEVINFO_DATA> {
+fn create(set: &DeviceSet, path: &Path, registered_here: &mut bool) -> Result<SP_DEVINFO_DATA> {
     let id: Vec<u16> = INSTANCE_ID.encode_utf16().chain([0]).collect();
     let mut device = info();
     unsafe {
@@ -370,6 +376,9 @@ fn create(set: &DeviceSet, path: &Path) -> Result<SP_DEVINFO_DATA> {
     }
     .context("assign Backstage hardware ID")?;
     select_inf(set, &device, path)?;
+    // After this point the class installer may register the new devnode even
+    // if a later step reports failure. Never roll back a collision at create.
+    *registered_here = true;
     unsafe { SetupDiCallClassInstaller(DIF_REGISTERDEVICE, set.0, Some(&device)) }
         .context("register Backstage root device")?;
     Ok(device)
