@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use backstage_backend::{
@@ -335,13 +336,26 @@ impl DisplayBackend {
     }
 
     fn hide_and_unplug(&self, state: &mut State) -> BackendResult<()> {
-        if !state.hidden_for_suspend {
-            for app in state.apps.values_mut().filter(|app| app.native.live()) {
-                app.native.hide()?;
-            }
-            state.hidden_for_suspend = true;
+        let hides = state
+            .apps
+            .values_mut()
+            .filter(|app| app.native.live())
+            .map(|app| app.native.hide());
+        self.unplug_after_hiding(&mut state.slots, &mut state.hidden_for_suspend, hides)
+    }
+
+    fn unplug_after_hiding(
+        &self,
+        slots: &mut BTreeMap<u32, OwnedDisplay>,
+        hidden: &mut bool,
+        hides: impl Iterator<Item = BackendResult<()>>,
+    ) -> BackendResult<()> {
+        if !*hidden {
+            // Keep trying other apps even when one cannot confirm its hide.
+            hides.fold(Ok(()), Result::and)?;
+            *hidden = true;
         }
-        for (slot, record) in state.slots.iter_mut().filter(|(_, record)| record.plugged) {
+        for (slot, record) in slots.iter_mut().filter(|(_, record)| record.plugged) {
             self.host.unplug(*slot)?;
             record.plugged = false;
         }
@@ -493,6 +507,63 @@ mod tests {
         fn mute(&self, _: ProcessIdentity, _: &[u32]) -> BackendResult<Box<dyn ManagedAudio>> {
             panic!("this test does not change audio")
         }
+    }
+
+    #[test]
+    fn failed_hide_attempts_both_apps_and_keeps_slots_until_retry_succeeds() {
+        let home = tempfile::tempdir().unwrap();
+        let host = Arc::new(Host::default());
+        host.console.store(true, Ordering::Release);
+        let backend = DisplayBackend::new(home.path().into(), host.clone(), None).unwrap();
+        let mut state = backend.state().unwrap();
+        let mut context = OperationContext {
+            session: "agent".into(),
+            ..Default::default()
+        };
+        context
+            .settings
+            .insert("BACKSTAGE_EXTRA_DISPLAYS".into(), "8".into());
+        let owner = AppOwner::Agent(context.session.clone());
+        backend.reserve(&mut state, None, &context, &owner).unwrap();
+        backend
+            .reserve(&mut state, Some(DisplayRequest::New), &context, &owner)
+            .unwrap();
+
+        let mut visible = [true; 2];
+        let first_attempt = visible.iter_mut().enumerate().map(|(app, visible)| {
+            if app == 0 {
+                return Err(BackendError::new("simulated hide failure"));
+            }
+            *visible = false;
+            Ok(())
+        });
+        let State {
+            slots,
+            hidden_for_suspend,
+            ..
+        } = &mut *state;
+        assert!(
+            backend
+                .unplug_after_hiding(slots, hidden_for_suspend, first_attempt)
+                .is_err()
+        );
+        assert_eq!(visible, [true, false]);
+        assert!(!*hidden_for_suspend);
+        assert_eq!(host.slots.lock().unwrap().len(), 2);
+        assert!(slots.values().all(|slot| slot.plugged));
+
+        let retry = visible.iter_mut().map(|visible| {
+            *visible = false;
+            Ok(())
+        });
+        backend
+            .unplug_after_hiding(slots, hidden_for_suspend, retry)
+            .unwrap();
+        assert_eq!(visible, [false, false]);
+        assert!(*hidden_for_suspend);
+        assert!(host.slots.lock().unwrap().is_empty());
+        assert_eq!(slots.len(), 2);
+        assert!(slots.values().all(|slot| !slot.plugged));
     }
 
     #[test]

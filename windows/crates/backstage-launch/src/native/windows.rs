@@ -214,7 +214,7 @@ fn eligible(hwnd: HWND) -> bool {
             || ex_style & WS_EX_APPWINDOW != 0)
 }
 
-fn enumerate(job: &Handle) -> Result<Vec<WindowInfo>, LaunchError> {
+fn window_handles() -> Result<Vec<usize>, LaunchError> {
     let mut handles: Vec<usize> = Vec::new();
     unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
         let handles = unsafe { &mut *(data as *mut Vec<usize>) };
@@ -225,8 +225,12 @@ fn enumerate(job: &Handle) -> Result<Vec<WindowInfo>, LaunchError> {
         unsafe { EnumWindows(Some(collect), (&mut handles as *mut Vec<usize>) as isize) },
         "enumerate desktop windows",
     )?;
+    Ok(handles)
+}
+
+fn enumerate(job: &Handle) -> Result<Vec<WindowInfo>, LaunchError> {
     let mut windows = Vec::new();
-    for handle in handles {
+    for handle in window_handles()? {
         let hwnd = handle as HWND;
         if let Some(owner) = window_owner(hwnd, Some(job))
             && eligible(hwnd)
@@ -991,28 +995,23 @@ impl Tracking {
         job: &Handle,
         hidden: &mut HashMap<usize, WindowOwner>,
     ) -> Result<(), LaunchError> {
-        let mut changed = Vec::new();
-        for info in enumerate(job)? {
-            if !info.window.visible {
-                continue;
+        let visible = window_handles()?.into_iter().filter_map(|handle| {
+            let hwnd = handle as HWND;
+            let owner = window_owner(hwnd, Some(job))?;
+            (unsafe { IsWindowVisible(hwnd) } != 0 && eligible(hwnd)).then_some((handle, owner))
+        });
+        let result = hide_visible_windows(hidden, visible, |handle, owner| {
+            let hwnd = handle as HWND;
+            if window_owner(hwnd, Some(job)) != Some(owner) {
+                return Ok(());
             }
-            if let Err(error) =
-                change_window(&info, info.ex_style, info.window.bounds, SWP_HIDEWINDOW)
-            {
-                if window_owner(info.window.hwnd as HWND, Some(job)) != Some(info.owner) {
-                    continue;
-                }
-                return Err(restore_windows(error, changed));
+            match change_visibility(hwnd, owner, false) {
+                Err(error) if window_owner(hwnd, Some(job)) == Some(owner) => Err(error),
+                _ => Ok(()),
             }
-            changed.push(info);
-        }
-        hidden.extend(
-            changed
-                .into_iter()
-                .map(|info| (info.window.hwnd, info.owner)),
-        );
+        });
         hidden.retain(|handle, owner| window_owner(*handle as HWND, Some(job)) == Some(*owner));
-        Ok(())
+        result
     }
 
     pub fn paused(&self) -> bool {
@@ -1093,6 +1092,20 @@ impl Tracking {
     }
 }
 
+fn hide_visible_windows(
+    hidden: &mut HashMap<usize, WindowOwner>,
+    visible: impl Iterator<Item = (usize, WindowOwner)>,
+    mut hide: impl FnMut(usize, WindowOwner) -> Result<(), LaunchError>,
+) -> Result<(), LaunchError> {
+    visible
+        .map(|(handle, owner)| {
+            // A queued hide can finish after the timeout. Remember its owner for resume.
+            hidden.insert(handle, owner);
+            hide(handle, owner)
+        })
+        .fold(Ok(()), Result::and)
+}
+
 fn restore_windows(mut error: LaunchError, changed: Vec<WindowInfo>) -> LaunchError {
     for previous in changed.into_iter().rev() {
         let restore = (|| {
@@ -1109,4 +1122,58 @@ fn restore_windows(mut error: LaunchError, changed: Vec<WindowInfo>) -> LaunchEr
         }
     }
     error
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suspend_keeps_successful_window_hides_when_another_window_fails() {
+        let owner = WindowOwner {
+            process: ProcessIdentity {
+                pid: 1,
+                created_at: 2,
+            },
+            thread: 3,
+        };
+        let mut hidden = HashMap::new();
+        let mut visible = [true; 3];
+        let mut attempted = Vec::new();
+
+        let failure = hide_visible_windows(
+            &mut hidden,
+            [1, 2, 3].into_iter().map(|handle| (handle, owner)),
+            |handle, _| {
+                attempted.push(handle);
+                if handle == 2 {
+                    return Err(LaunchError::Refused(
+                        "window did not confirm its new visibility",
+                    ));
+                }
+                visible[handle - 1] = false;
+                Ok(())
+            },
+        );
+        assert!(failure.is_err());
+        assert_eq!(attempted, [1, 2, 3]);
+        assert_eq!(visible, [false, true, false]);
+        assert!(hidden == HashMap::from([(1, owner), (2, owner), (3, owner)]));
+
+        let remaining = [1, 2, 3]
+            .into_iter()
+            .filter(|handle| visible[handle - 1])
+            .map(|handle| (handle, owner))
+            .collect::<Vec<_>>();
+        attempted.clear();
+        hide_visible_windows(&mut hidden, remaining.into_iter(), |handle, _| {
+            attempted.push(handle);
+            visible[handle - 1] = false;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(attempted, [2]);
+        assert_eq!(visible, [false; 3]);
+        assert_eq!(hidden.len(), 3);
+    }
 }
