@@ -76,12 +76,14 @@ struct State {
     slots: BTreeMap<u32, slots::OwnedDisplay>,
     suspension: Suspension,
     hidden_for_suspend: bool,
+    topology_epoch: u64,
     auto_send: effects::AutoSendState,
 }
 
 struct DisplayApp {
     owner: AppOwner,
     slot: u32,
+    registered: Instant,
     native: NativeApp,
     audio: Option<Box<dyn ManagedAudio>>,
 }
@@ -279,11 +281,13 @@ impl DisplayBackend {
         cancellation: &dyn Cancellation,
     ) -> BackendResult<Value> {
         let state = self.state()?;
+        let epoch = state.topology_epoch;
+        let pixels = needs_pixels(request);
         // UI Automation remains available while display coordinates and pixels are suspended.
-        if !state.suspension.pixels_available() && needs_pixels(request) {
+        if !state.suspension.pixels_available() && pixels {
             return Err(suspended());
         }
-        if needs_pixels(request) && !self.host.health()?.allows_pixels() {
+        if pixels && !self.host.health()?.allows_pixels() {
             return Err(suspended());
         }
         let mut windows = Vec::new();
@@ -300,14 +304,17 @@ impl DisplayBackend {
             windows.extend(app.native.windows()?);
         }
         drop(state);
-        let result = self.host.execute(request, &windows, cancellation)?;
-        if needs_pixels(request)
-            && (!self.state()?.suspension.pixels_available()
-                || !self.host.health()?.allows_pixels())
-        {
+        let unchanged = || {
+            self.state().is_ok_and(|state| {
+                state.topology_epoch == epoch && state.suspension.pixels_available()
+            })
+        };
+        let cancel = || cancellation.is_cancelled() || (pixels && !unchanged());
+        let result = self.host.execute(request, &windows, &cancel);
+        if pixels && (!unchanged() || !self.host.health()?.allows_pixels()) {
             return Err(suspended());
         }
-        Ok(result)
+        result
     }
 }
 
@@ -431,6 +438,7 @@ impl Backend for DisplayBackend {
             DisplayApp {
                 owner,
                 slot,
+                registered: Instant::now(),
                 native: NativeApp::Job(process),
                 audio,
             },
@@ -669,8 +677,9 @@ fn live_app(state: &mut State, id: ProcessIdentity) -> BackendResult<&mut Displa
 }
 
 fn window_summaries(windows: &[Window], origin: Option<Monitor>) -> Vec<Value> {
-    windows.iter().map(|window| json!({
-        "id": window_ref(window.hwnd), "title": window.title, "frame": frame(window.bounds, origin),
+    windows.iter().enumerate().map(|(index, window)| json!({
+        "ref": window_ref(window.hwnd), "index": index, "title": window.title, "role": "Window",
+        "frame": frame(window.bounds, origin), "windowID": window.hwnd, "minimized": window.minimized,
     })).collect()
 }
 

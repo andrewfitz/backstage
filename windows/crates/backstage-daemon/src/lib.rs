@@ -16,6 +16,7 @@ use std::{
         Arc, Mutex, MutexGuard, RwLock,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use backstage_backend::{
@@ -57,12 +58,18 @@ pub struct Daemon {
     draining: AtomicBool,
     stopping: AtomicBool,
     tray_enabled: AtomicBool,
+    idle: Mutex<IdleClock>,
     shutdown: Box<dyn Fn() + Send + Sync>,
 }
 
 pub enum Output {
     Json(Value),
     Log { path: PathBuf, lines: u64 },
+}
+
+struct IdleClock {
+    since: Instant,
+    timeout: Duration,
 }
 
 impl Daemon {
@@ -88,6 +95,10 @@ impl Daemon {
             tray_enabled: AtomicBool::new(
                 std::env::var("BACKSTAGE_TRAY").ok().as_deref() != Some("off"),
             ),
+            idle: Mutex::new(IdleClock {
+                since: Instant::now(),
+                timeout: Duration::from_secs(1800),
+            }),
             shutdown: Box::new(shutdown),
         })
     }
@@ -115,6 +126,23 @@ impl Daemon {
         cancellation.check()?;
         let _lease = self.lifecycle.read().map_err(lock_error)?;
         self.check_running()?;
+        {
+            let mut idle = self.idle.lock().map_err(lock_error)?;
+            if matches!(args.command.as_str(), "start" | "launch")
+                && let Some(raw) = request.settings.get("BACKSTAGE_IDLE_TIMEOUT")
+            {
+                idle.timeout = raw
+                    .parse::<f64>()
+                    .ok()
+                    .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+                    .ok_or_else(|| {
+                        BackendError::new(
+                            "BACKSTAGE_IDLE_TIMEOUT must be a finite nonnegative number of seconds",
+                        )
+                    })?;
+            }
+            idle.since = Instant::now();
+        }
         self.dispatch_running(&args, request, &cancellation)
     }
 
@@ -136,6 +164,9 @@ impl Daemon {
             }
         }
         self.prune()?;
+        drop(_mutation);
+        drop(_lease);
+        self.stop_if_idle()?;
         first_error.map_or(Ok(()), Err)
     }
 
@@ -149,6 +180,41 @@ impl Daemon {
         } else {
             Ok(())
         }
+    }
+
+    fn stop_if_idle(&self) -> BackendResult<()> {
+        let has_apps = self.registry()?.list("", true).next().is_some();
+        let keep_tray = self.tray_enabled.load(Ordering::Acquire)
+            && self.load_settings()?.keep_in_tray(self.default_home);
+        {
+            let mut idle = self.idle.lock().map_err(lock_error)?;
+            if has_apps || keep_tray {
+                idle.since = Instant::now();
+                return Ok(());
+            }
+            if idle.since.elapsed() < idle.timeout {
+                return Ok(());
+            }
+        }
+        let Ok(_exclusive) = self.lifecycle.try_write() else {
+            return Ok(());
+        };
+        self.check_running()?;
+        let idle = self.idle.lock().map_err(lock_error)?;
+        // A command could have run between the preliminary check and the write lease.
+        if idle.since.elapsed() < idle.timeout
+            || self.registry()?.list("", true).next().is_some()
+            || (self.tray_enabled.load(Ordering::Acquire)
+                && self.load_settings()?.keep_in_tray(self.default_home))
+        {
+            return Ok(());
+        }
+        for backend in self.backends.iter().flatten() {
+            backend.shutdown()?;
+        }
+        self.stopping.store(true, Ordering::Release);
+        (self.shutdown)();
+        Ok(())
     }
 
     fn backend(&self, mode: BackendMode) -> Option<&dyn Backend> {

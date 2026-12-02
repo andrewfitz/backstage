@@ -85,6 +85,7 @@ pub struct Window {
     pub title: String,
     pub bounds: Monitor,
     pub visible: bool,
+    pub minimized: bool,
 }
 
 #[derive(Clone, Debug)]

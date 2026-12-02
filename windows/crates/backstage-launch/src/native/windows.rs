@@ -181,6 +181,7 @@ impl WindowInfo {
                 title: String::from_utf16_lossy(&title[..count as usize]),
                 bounds: rect.into(),
                 visible,
+                minimized: unsafe { IsIconic(hwnd) } != 0,
             },
             owner,
             ex_style,
