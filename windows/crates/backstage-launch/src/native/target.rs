@@ -299,11 +299,13 @@ fn executable_manifest_elevation(module: HMODULE) -> Result<bool, LaunchError> {
     let bytes = unsafe { std::slice::from_raw_parts(manifest.cast::<u8>(), size as usize) };
     let refused = || LaunchError::Refused("the executable manifest cannot be inspected");
     let document = if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
-        let mut pairs = bytes[2..].chunks_exact(2);
+        let (pairs, remainder) = bytes[2..].as_chunks::<2>();
+        if !remainder.is_empty() {
+            return Err(refused());
+        }
         let units: Vec<_> = pairs
-            .by_ref()
-            .map(|chunk| {
-                let pair = [chunk[0], chunk[1]];
+            .iter()
+            .map(|&pair| {
                 if bytes[0] == 0xff {
                     u16::from_le_bytes(pair)
                 } else {
@@ -311,9 +313,6 @@ fn executable_manifest_elevation(module: HMODULE) -> Result<bool, LaunchError> {
                 }
             })
             .collect();
-        if !pairs.remainder().is_empty() {
-            return Err(refused());
-        }
         String::from_utf16(&units).map_err(|_| refused())?
     } else {
         std::str::from_utf8(bytes)

@@ -729,18 +729,18 @@ impl Tracking {
             } else {
                 info.ex_style
             };
-            if bounds != info.window.bounds || style != info.ex_style || reveal {
-                if let Err(error) = change_window(
+            if (bounds != info.window.bounds || style != info.ex_style || reveal)
+                && let Err(error) = change_window(
                     &info,
                     style,
                     bounds,
                     if reveal { SWP_SHOWWINDOW } else { 0 },
-                ) {
-                    if window_owner(handle as HWND, Some(job)) != Some(info.owner) {
-                        continue;
-                    }
-                    return Err(error);
+                )
+            {
+                if window_owner(handle as HWND, Some(job)) != Some(info.owner) {
+                    continue;
                 }
+                return Err(error);
             }
             self.has_window = true;
             self.seen.insert(info.window.pid);
