@@ -14,6 +14,12 @@
 
 namespace backstage {
 
+inline bool IsInteractiveControlSession(uint32_t processSession, uint32_t tokenSession, bool interactive)
+{
+    return interactive && tokenSession != 0 && tokenSession != BSD_NO_CONSOLE_SESSION &&
+        (processSession == BSD_NO_CONSOLE_SESSION || processSession == tokenSession);
+}
+
 struct ControlIdentity {
     // Windows SIDs hold an 8-byte header and at most fifteen 32-bit subauthorities.
     static constexpr std::size_t MaxSidSize = 68;
