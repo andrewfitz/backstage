@@ -2,9 +2,8 @@
 //! from the Windows runtime while holding the appropriate state locks.
 
 mod displays;
-mod hotkey;
+pub use backstage_core::hotkey::*;
 pub use displays::*;
-pub use hotkey::*;
 
 use std::path::Path;
 

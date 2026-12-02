@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 mod routing;
+pub mod tray;
 
 pub use backstage_core::settings::{BackendMode, Mode as RequestedMode};
 pub use routing::{LaunchSelection, select_backend};
@@ -112,6 +113,7 @@ pub struct LaunchRequest {
     pub inaudible: bool,
     pub hook_dll: bool,
     pub taskbar: bool,
+    pub deadline_millis: Option<u64>,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -236,4 +238,17 @@ pub trait Backend: Send + Sync {
         request: &CommandRequest,
         cancellation: &dyn Cancellation,
     ) -> BackendResult<Value>;
+
+    /// Reports whether the backend still owns this exact process or its job.
+    fn is_live(&self, target: &AppTarget) -> bool;
+
+    /// Polls topology, guards and launch state without acting on unowned apps.
+    fn maintain(&self) -> BackendResult<()> {
+        Ok(())
+    }
+
+    /// Leaves surviving user-owned applications on the user desktop.
+    fn shutdown(&self) -> BackendResult<()> {
+        Ok(())
+    }
 }
