@@ -8,7 +8,7 @@ use backstage_core::{
 use chrono::{Local, NaiveTime, TimeZone};
 use serde_json::{Value, json};
 
-use crate::{Daemon, error};
+use crate::{Daemon, error, lock_error};
 
 impl Daemon {
     pub(crate) fn settings_command(&self, args: &Args, cwd: &Path) -> BackendResult<Value> {
@@ -40,6 +40,7 @@ impl Daemon {
                 "Start at Login is for the default Backstage home",
             ));
         }
+        let _mutation = self.mutation.lock().map_err(lock_error)?;
         let path = self.settings_path();
         let updated = Settings::update(&path, |settings| {
             self.platform
@@ -90,9 +91,11 @@ impl Daemon {
             BackendError::new("auto-send needs an executable path or AppUserModelID")
         })?;
         let confirmed = args.has("confirm");
-        let target = self
+        let resolved = self
             .platform
-            .auto_send_target(input, cwd, confirmed || !add)?;
+            .auto_send_target(input, cwd, confirmed || !add);
+        let target = if add { Some(resolved?) } else { resolved.ok() };
+        let original = cwd.join(input);
         let now = Local::now();
         let now_epoch = now.timestamp() as u64;
         let expires_at = if add {
@@ -102,10 +105,22 @@ impl Daemon {
         };
         self.update_settings(|settings| {
             settings.auto_send.retain(|rule| {
-                !same_target(&rule.target, &target)
+                let raw_match = match &rule.target {
+                    AutoSendTarget::Exe(path) => {
+                        let configured = path.to_string_lossy();
+                        let configured = configured.strip_prefix(r"\\?\").unwrap_or(&configured);
+                        let original = original.to_string_lossy();
+                        configured.eq_ignore_ascii_case(&original)
+                    }
+                    AutoSendTarget::Aumid(aumid) => aumid == input,
+                };
+                !target
+                    .as_ref()
+                    .is_some_and(|target| same_target(&rule.target, target))
+                    && (add || !raw_match)
                     && rule.expires_at.is_none_or(|expiry| expiry > now_epoch)
             });
-            if add {
+            if let Some(target) = target.filter(|_| add) {
                 settings.auto_send.push(AutoSendRule {
                     target,
                     expires_at,

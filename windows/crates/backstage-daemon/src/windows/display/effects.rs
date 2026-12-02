@@ -246,6 +246,7 @@ impl DisplayBackend {
             DisplayApp {
                 owner,
                 slot,
+                registered: Instant::now(),
                 native: NativeApp::User(native),
                 audio: Some(audio),
             },

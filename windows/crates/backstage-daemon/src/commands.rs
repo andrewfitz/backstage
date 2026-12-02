@@ -376,7 +376,7 @@ impl Daemon {
     }
 
     fn record_rehomes(&self, targets: &[AppTarget], result: &Value) -> BackendResult<()> {
-        let Some(moved) = result["rehomed"].as_array().filter(|pids| !pids.is_empty()) else {
+        let Some(moved) = result["moved"].as_array().filter(|pids| !pids.is_empty()) else {
             return Ok(());
         };
         let slot = result["movedTo"]
@@ -533,7 +533,25 @@ impl Daemon {
             }
         };
         apps.retain(|app| app.mode == mode && display.is_none_or(|slot| app.display == Some(slot)));
-        let display = display.or_else(|| apps.last().and_then(|app| app.display));
+        let display = if mode == BackendMode::Display && display.is_none() {
+            let slots = apps
+                .iter()
+                .filter_map(|app| app.display)
+                .collect::<std::collections::BTreeSet<_>>();
+            if slots.len() > 1 {
+                let slots = slots
+                    .into_iter()
+                    .map(|slot| slot.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(BackendError::new(format!(
+                    "your session's apps are on displays {slots}. Pick one with --display N"
+                )));
+            }
+            slots.last().copied()
+        } else {
+            display
+        };
         let targets: Vec<AppTarget> = apps
             .into_iter()
             .filter(|app| display.is_none_or(|slot| app.display == Some(slot)))

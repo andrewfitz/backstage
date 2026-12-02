@@ -210,3 +210,24 @@ fn stop_all_cancels_an_active_wait_and_drains_before_releasing_apps() {
     assert_eq!(stopped["daemon"], "stopped");
     assert!(matches!(worker.join().unwrap(), Err(error) if error.error == "command cancelled"));
 }
+
+#[test]
+fn an_idle_private_daemon_can_shut_down() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = Daemon::new(
+        home.path().into(),
+        false,
+        None,
+        None,
+        Arc::new(TestPlatform),
+        || {},
+    )
+    .unwrap();
+    let mut start = request(home.path(), &["start"]);
+    start
+        .settings
+        .insert("BACKSTAGE_IDLE_TIMEOUT".into(), "0".into());
+    assert!(daemon.dispatch(&start, &|| false).is_ok());
+    daemon.maintain().unwrap();
+    assert!(daemon.stopping());
+}
