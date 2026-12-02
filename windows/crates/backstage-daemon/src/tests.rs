@@ -127,12 +127,68 @@ impl Backend for Fixture {
         if request.command == "tree" && !request.argv.iter().any(|arg| arg == "--json") {
             return Ok(Value::String("[0] Window".into()));
         }
+        if request.command == "close-display" {
+            let mut failure = BackendError::new("display unplugged but cleanup failed");
+            failure.details.insert("movedTo".into(), json!(1));
+            failure.details.insert(
+                "moved".into(),
+                json!(
+                    request
+                        .targets
+                        .iter()
+                        .map(|target| target.pid)
+                        .collect::<Vec<_>>()
+                ),
+            );
+            return Err(failure);
+        }
         Ok(json!({"ok": true, "windows": []}))
     }
 
     fn is_live(&self, _: &AppTarget) -> bool {
         true
     }
+}
+
+#[test]
+fn close_display_error_persists_completed_rehomes() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = Daemon::new(
+        home.path().into(),
+        false,
+        Some(Fixture::new(BackendMode::Display, None)),
+        None,
+        Arc::new(TestPlatform),
+        || {},
+    )
+    .unwrap();
+    dispatch(&daemon, home.path(), &["launch", "editor.exe"]).unwrap();
+    let id = {
+        let mut registry = daemon.registry().unwrap();
+        let id = registry.list("agent-a", false).next().unwrap().identity;
+        registry.set_display(id, Some(8)).unwrap();
+        daemon.store_registry(&registry).unwrap();
+        id
+    };
+
+    let failure = dispatch(&daemon, home.path(), &["close-display", "8"]).unwrap_err();
+    assert_eq!(failure.error, "display unplugged but cleanup failed");
+    assert_eq!(failure.details["moved"], json!([id.pid]));
+    assert_eq!(
+        daemon
+            .registry()
+            .unwrap()
+            .list("agent-a", false)
+            .next()
+            .unwrap()
+            .display,
+        Some(1)
+    );
+    let saved = backstage_core::registry::Registry::load(&home.path().join("apps.json")).unwrap();
+    assert_eq!(
+        saved.list("agent-a", false).next().unwrap().display,
+        Some(1)
+    );
 }
 
 fn request(home: &Path, args: &[&str]) -> Request {
