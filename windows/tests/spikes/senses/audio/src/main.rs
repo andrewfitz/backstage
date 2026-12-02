@@ -1,3 +1,4 @@
+mod guest;
 mod sessions;
 mod windows_test;
 
@@ -22,10 +23,19 @@ const ATTENUATION: f32 = 0.00001;
 
 struct OwnedChild(Child);
 
+impl OwnedChild {
+    fn stop(&mut self) -> Result<()> {
+        if self.0.try_wait()?.is_none() {
+            self.0.kill()?;
+        }
+        self.0.wait()?;
+        Ok(())
+    }
+}
+
 impl Drop for OwnedChild {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.stop();
     }
 }
 
@@ -81,14 +91,14 @@ struct Recording {
 }
 
 impl Recording {
-    fn start(exe: &Path, output: &Path, inventory: usize) -> Result<Self> {
+    fn start(exe: &Path, output: &Path, endpoint: &str) -> Result<Self> {
         let raw = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(output)?;
         let mut child = OwnedChild(
             Command::new(exe)
-                .args(["4", "440"])
+                .args(["4", "440", endpoint])
                 .stdout(Stdio::piped())
                 .spawn()?,
         );
@@ -96,14 +106,14 @@ impl Recording {
         let mut recording = Self {
             child,
             events,
-            inventory,
+            inventory: 1,
             raw,
         };
         match recording.next()? {
             Some(RecorderEvent::Ready {
-                endpoints,
+                endpoints: 1,
                 tone_hz: 440,
-            }) if endpoints == inventory => Ok(recording),
+            }) => Ok(recording),
             _ => Err("recorder did not confirm baseline endpoint coverage".into()),
         }
     }
@@ -130,6 +140,7 @@ impl Recording {
                     peak_tone,
                 }) if index < self.inventory
                     && discontinuities == 0
+                    && windows > 0
                     && tone_windows <= windows
                     && windows <= sample_frames
                     && peak_tone.is_finite()
@@ -139,7 +150,7 @@ impl Recording {
                     detections[index] = Some(tone_windows);
                 }
                 Some(RecorderEvent::Done) => break,
-                _ => return Err("missing or invalid recorder evidence".into()),
+                _ => return Err("missing, empty, or discontinuous recorder evidence".into()),
             }
         }
         if self.next()?.is_some() || !self.child.0.wait()?.success() {
@@ -254,11 +265,13 @@ fn measure(
     output: &Path,
 ) -> Result<Vec<u64>> {
     sessions.assert_same_session(session)?;
-    let recording = Recording::start(recorder, output, sessions.len())?;
+    sessions.require_sole_endpoint(&session.endpoint)?;
+    let recording = Recording::start(recorder, output, &session.endpoint)?;
     let mute = session.muted()?;
     let volume = session.volume()?;
     let meter: Option<IAudioMeterInformation> = session.control.cast().ok();
     let mut peak = None::<f32>;
+    sessions.require_sole_endpoint(&session.endpoint)?;
     let command_qpc = play(pid)?;
     for _ in 0..30 {
         if let Some(meter) = &meter {
@@ -281,26 +294,27 @@ fn measure(
     Ok(detections)
 }
 
-fn run(mode: &str, fixture: PathBuf, recorder: PathBuf, output: PathBuf) -> Result<()> {
-    require_test_desktop()?;
-    if !fixture.is_file()
-        || !fixture
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.eq_ignore_ascii_case("BackstageWin32Fixture.exe"))
-        || !recorder.is_file()
+fn run(mode: &str, endpoint: &str, output: PathBuf) -> Result<()> {
+    let controller = std::env::current_exe()?;
+    let fixture = controller.with_file_name("BackstageWin32Fixture.exe");
+    let recorder = controller.with_file_name("audio.exe");
+    if !fs::symlink_metadata(&fixture)?.file_type().is_file()
+        || !fs::symlink_metadata(&recorder)?.file_type().is_file()
     {
-        return Err("supply the built BackstageWin32Fixture.exe and audio recorder".into());
+        return Err(
+            "stage the pinned native fixture and recorder beside the E11 controller".into(),
+        );
     }
+    let _apartment = Apartment::new()?;
+    let sessions = Sessions::new()?;
+    sessions.require_sole_endpoint(endpoint)?;
     fs::create_dir(&output)?;
     let output = output.canonicalize()?;
     let isolated_fixture = output.join("BackstageWin32Fixture.exe");
     fs::copy(fixture, &isolated_fixture)?;
-    let _apartment = Apartment::new()?;
-    let fixture = OwnedChild(Command::new(isolated_fixture).spawn()?);
+    let mut fixture = OwnedChild(Command::new(isolated_fixture).spawn()?);
     let pid = fixture.0.id();
     let _ = fixture_window(pid)?;
-    let sessions = Sessions::new()?;
     let qpc_frequency = sessions::qpc_frequency()?;
     emit(
         json!({"event": "ready", "mode": mode, "fixture_pid": pid, "endpoints": sessions.len(), "qpc_frequency": qpc_frequency}),
@@ -310,7 +324,8 @@ fn run(mode: &str, fixture: PathBuf, recorder: PathBuf, output: PathBuf) -> Resu
     if sessions.find_owned(pid)?.is_some() {
         return Err("fixture created an audio session before the first Play Tone".into());
     }
-    let first = Recording::start(&recorder, &output.join("first-tone.jsonl"), sessions.len())?;
+    let first = Recording::start(&recorder, &output.join("first-tone.jsonl"), endpoint)?;
+    sessions.require_sole_endpoint(endpoint)?;
     let command_qpc = play(pid)?;
     let (endpoint_index, notification_qpc) =
         notices.receiver.recv_timeout(Duration::from_secs(2))?;
@@ -331,6 +346,9 @@ fn run(mode: &str, fixture: PathBuf, recorder: PathBuf, output: PathBuf) -> Resu
         session.set_mute(true)?;
     }
     let mute_qpc = if mode == "race" { Some(qpc()?) } else { None };
+    if notification_qpc < command_qpc || mute_qpc.is_some_and(|mute| mute < notification_qpc) {
+        return Err("first-tone command, notification and mute were not observed in order".into());
+    }
     if mode == "race" && !session.muted()? {
         return Err("session mute did not read back during the first-tone race".into());
     }
@@ -421,16 +439,40 @@ fn run(mode: &str, fixture: PathBuf, recorder: PathBuf, output: PathBuf) -> Resu
     if notices.receiver.try_recv().is_ok() {
         return Err("fixture opened an additional audio session during the run".into());
     }
-    emit(json!({"event":"done"}))
+    sessions.require_sole_endpoint(endpoint)?;
+    fixture.stop()?;
+    emit(json!({"event":"done", "fixture_exited":true}))
 }
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
         [worker, journal] if worker == "--mute-worker" => mute_worker(Path::new(journal)),
-        [mode, fixture, recorder, output] if mode == "levels" || mode == "race" => {
-            run(mode.to_str().unwrap(), fixture.into(), recorder.into(), output.into())
+        [mode, name, guid, mac] if mode == "inventory" => {
+            require_test_desktop()?;
+            verify_pins(name, guid, mac)?;
+            let _apartment = Apartment::new()?;
+            let sessions = Sessions::new()?;
+            emit(json!({"event":"inventory","active_render_endpoints":sessions.endpoint_ids().collect::<Vec<_>>()}))
         }
-        _ => Err("usage: backstage-e11-audio-probe (levels|race) FIXTURE_EXE AUDIO_RECORDER_EXE NEW_OUTPUT_DIRECTORY".into()),
+        [mode, name, guid, mac, endpoint, output] if mode == "levels" || mode == "race" => {
+            require_test_desktop()?;
+            verify_pins(name, guid, mac)?;
+            let approved = endpoint.to_str().ok_or("invalid approved endpoint identifier")?;
+            run(mode.to_str().unwrap(), approved, output.into())
+        }
+        _ => Err("usage: backstage-e11-audio-probe inventory GUEST MACHINE_GUID MAC\n       backstage-e11-audio-probe (levels|race) GUEST MACHINE_GUID MAC APPROVED_ENDPOINT NEW_OUTPUT_DIRECTORY".into()),
     }
+}
+
+fn verify_pins(
+    name: &std::ffi::OsStr,
+    guid: &std::ffi::OsStr,
+    mac: &std::ffi::OsStr,
+) -> Result<()> {
+    guest::verify(
+        name.to_str().ok_or("invalid guest name")?,
+        guid.to_str().ok_or("invalid guest MachineGuid")?,
+        mac.to_str().ok_or("invalid guest MAC address")?,
+    )
 }

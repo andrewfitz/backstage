@@ -127,6 +127,19 @@ impl Sessions {
         self.endpoints.len()
     }
 
+    pub fn endpoint_ids(&self) -> impl Iterator<Item = &str> {
+        self.endpoints.iter().map(|endpoint| endpoint.id.as_str())
+    }
+
+    pub fn require_sole_endpoint(&self, approved: &str) -> Result<()> {
+        if self.len() != 1 || self.endpoints[0].id != approved {
+            return Err(
+                "the approved silent test route is not the sole active render endpoint".into(),
+            );
+        }
+        self.assert_same_endpoints()
+    }
+
     pub fn assert_same_endpoints(&self) -> Result<()> {
         let current = render_endpoints(&self.enumerator)?;
         if !current
@@ -274,14 +287,22 @@ impl<'a> Restore<'a> {
 
     pub fn restore(&mut self) -> Result<()> {
         if self.mute_written {
-            if self.session.muted()? {
-                self.session.set_mute(self.mute)?;
+            if !self.session.muted()? {
+                return Err("fixture mute changed before compare-and-restore".into());
+            }
+            self.session.set_mute(self.mute)?;
+            if self.session.muted()? != self.mute {
+                return Err("the original fixture mute did not read back".into());
             }
             self.mute_written = false;
         }
         if self.volume_written {
-            if (self.session.volume()? - ATTENUATION).abs() <= f32::EPSILON {
-                self.session.set_volume(self.volume)?;
+            if (self.session.volume()? - ATTENUATION).abs() > f32::EPSILON {
+                return Err("fixture volume changed before compare-and-restore".into());
+            }
+            self.session.set_volume(self.volume)?;
+            if self.session.volume()? != self.volume {
+                return Err("the original fixture volume did not read back".into());
             }
             self.volume_written = false;
         }

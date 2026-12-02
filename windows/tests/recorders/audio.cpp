@@ -170,8 +170,8 @@ struct Endpoint {
 
 int wmain(int argc, wchar_t** argv) {
     try {
-        if (argc != 3) {
-            throw std::runtime_error("usage: audio SECONDS FIXTURE_TONE_HZ");
+        if (argc < 3 || argc > 4) {
+            throw std::runtime_error("usage: audio SECONDS FIXTURE_TONE_HZ [SOLE_RENDER_ENDPOINT_ID]");
         }
         const auto duration = number(argv[1], 1, 600) * 1000;
         const auto frequency = number(argv[2], 300, 8000);
@@ -187,10 +187,22 @@ int wmain(int argc, wchar_t** argv) {
         if (!count) {
             throw std::runtime_error("no active render endpoints");
         }
+        if (argc == 4 && count != 1) {
+            throw std::runtime_error("the approved render endpoint is not the sole active endpoint");
+        }
         std::vector<Endpoint> endpoints(count);
         for (UINT index = 0; index < count; ++index) {
             ComPtr<IMMDevice> device;
             check(collection->Item(index, &device), "get render endpoint");
+            if (argc == 4) {
+                LPWSTR id = nullptr;
+                check(device->GetId(&id), "read render endpoint identity");
+                const bool matches = id && std::wcscmp(id, argv[3]) == 0;
+                CoTaskMemFree(id);
+                if (!matches) {
+                    throw std::runtime_error("active render endpoint identity differs from the approved route");
+                }
+            }
             endpoints[index].initialize(*device.Get(), frequency);
         }
         for (auto& endpoint : endpoints) {
