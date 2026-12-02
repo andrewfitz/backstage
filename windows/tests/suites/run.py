@@ -12,6 +12,7 @@ import sys
 from tempfile import mkdtemp
 import traceback
 
+from guest import add_identity_arguments, verify_identity
 from support import Suite, SuiteSkip
 
 
@@ -90,6 +91,7 @@ def main(argv=None):
     parser.add_argument("--mode", choices=("display", "isolated"), help="backend the guest has prepared")
     parser.add_argument("--suite", choices=tuple(SUITES), action="append", help="select suites in the requested order")
     parser.add_argument("--disposable-guest", action="store_true", help="run live fixture operations in the test guest")
+    add_identity_arguments(parser)
     parser.add_argument("--evidence", type=Path, help="directory of separately collected observations")
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT, help="parent for new per-run evidence directories")
     parser.add_argument("--iterations", type=int, default=8, help="maximum load rounds")
@@ -116,6 +118,10 @@ def main(argv=None):
     args.binary = args.binary.resolve()
     args.fixture = args.fixture.resolve()
     args.evidence = args.evidence.resolve() if args.evidence else None
+    try:
+        verify_identity(args)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
 
     args.output.mkdir(parents=True, exist_ok=True)
     output = Path(mkdtemp(prefix=f"{args.mode}-", dir=args.output)).resolve()
