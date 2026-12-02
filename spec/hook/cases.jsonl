@@ -115,7 +115,8 @@
 {"id":"explorer-name","platforms":["windows"],"decision":"deny","command":"explorer fixture"}
 {"id":"explorer-exe","platforms":["windows"],"decision":"deny","command":"explorer.exe fixture"}
 {"id":"explorer-case","platforms":["windows"],"decision":"deny","command":"EXPLORER.EXE fixture"}
-{"id":"explorer-absolute","platforms":["windows"],"decision":"deny","command":"\"C:\\Windows\\explorer.exe\" fixture"}
+{"id":"explorer-absolute","platforms":["windows"],"decision":"deny","powershellDecision":"allow","command":"\"C:\\Windows\\explorer.exe\" fixture"}
+{"id":"explorer-absolute-powershell-invocation","platforms":["windows"],"decision":"deny","command":"& \"C:\\Windows\\explorer.exe\" fixture","shell":"powershell"}
 {"id":"explorer-unc","platforms":["windows"],"decision":"deny","command":"explorer.exe \"\\\\example.invalid\\fixture\""}
 {"id":"mshta-name","platforms":["windows"],"decision":"deny","command":"mshta fixture.hta"}
 {"id":"mshta-exe","platforms":["windows"],"decision":"deny","command":"mshta.exe fixture.hta"}

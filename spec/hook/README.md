@@ -8,6 +8,7 @@ classifier. A test runner passes them over stdin as data and must never execute 
 | `id` | Stable, unique test identifier |
 | `platforms` | Platforms where the expected decision applies, `macos` or `windows` |
 | `decision` | `allow` or `deny` |
+| `powershellDecision` | Optional Windows override for a PowerShell tool call or Codex PowerShell argv |
 | `command` | Shell command text to interpolate into each applicable payload shape |
 | `payload` | Literal JSON input, including null or a non-object value |
 | `stdin` | Literal text to encode as UTF-8 and send on stdin |
@@ -46,9 +47,9 @@ JSON reply described below. The OpenCode plugin uses the direct executable form.
 
 Windows uses `backstage hook pre-tool-use --json --host HOST` for the JSON host forms.
 The OpenCode plugin uses `backstage hook pre-tool-use`, checks exit 2 and reads stderr
-on deny. The Windows hook implementation defines which shell hints it can infer from the
-payload. When an argv wrapper adds a shell hint, check the case only if its decision is
-valid under that shell and the default unknown-shell rule.
+on deny. The Windows hook implementation infers PowerShell from a PowerShell tool call
+or a PowerShell argv wrapper. Use `powershellDecision` when this context changes what the
+command string does.
 
 | JSON host | Reply |
 |---|---|
