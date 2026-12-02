@@ -375,7 +375,7 @@ pub struct GuestPin {
 
 fn matching_mac(mac: &[u8; 6]) -> Result<bool> {
     let mut table = null_mut();
-    unsafe { GetIfTable2(&mut table).ok()? };
+    unsafe { GetIfTable2(&mut table).ok() }.context("Read guest interfaces with GetIfTable2")?;
     ensure!(!table.is_null(), "GetIfTable2 returned no interface table");
     let found = unsafe {
         let rows = std::slice::from_raw_parts(
@@ -409,7 +409,8 @@ impl GuestPin {
 
         let mut name = [0u16; 256];
         let mut length = name.len() as u32;
-        unsafe { GetComputerNameW(Some(PWSTR(name.as_mut_ptr())), &mut length)? };
+        unsafe { GetComputerNameW(Some(PWSTR(name.as_mut_ptr())), &mut length) }
+            .context("Read the guest computer name")?;
         ensure!(
             utf16(&name)?.eq_ignore_ascii_case(&self.name),
             "Guest computer name mismatch"
@@ -427,8 +428,9 @@ impl GuestPin {
                 Some(machine_guid.as_mut_ptr().cast()),
                 Some(&mut bytes),
             )
-            .ok()?;
+            .ok()
         }
+        .context("Read the guest MachineGuid registry value")?;
         ensure!(
             parse_guid(&utf16(&machine_guid)?)? == expected_guid,
             "Guest MachineGuid mismatch"
@@ -437,7 +439,8 @@ impl GuestPin {
 
         let mut process = IMAGE_FILE_MACHINE_UNKNOWN;
         let mut native = IMAGE_FILE_MACHINE_UNKNOWN;
-        unsafe { IsWow64Process2(GetCurrentProcess(), &mut process, Some(&mut native))? };
+        unsafe { IsWow64Process2(GetCurrentProcess(), &mut process, Some(&mut native)) }
+            .context("Read the probe process and guest architectures")?;
         ensure!(
             process == IMAGE_FILE_MACHINE_UNKNOWN
                 && matches!(native, IMAGE_FILE_MACHINE_ARM64 | IMAGE_FILE_MACHINE_AMD64),
@@ -478,10 +481,10 @@ impl Session {
     pub fn read() -> Result<Self> {
         let mut process = 0;
         let mut token = HANDLE::default();
-        unsafe {
-            ProcessIdToSessionId(GetCurrentProcessId(), &mut process)?;
-            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)?;
-        }
+        unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut process) }
+            .context("Read the probe process session ID")?;
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
+            .context("Open the probe process token for query")?;
         let token = Handle(token);
         let mut elevation = TOKEN_ELEVATION::default();
         let capacity = size_of_val(&elevation) as u32;
@@ -493,8 +496,9 @@ impl Session {
                 Some((&mut elevation as *mut TOKEN_ELEVATION).cast()),
                 capacity,
                 &mut returned,
-            )?;
+            )
         }
+        .context("Read the probe process token elevation")?;
         ensure!(returned == capacity, "Unexpected token elevation response");
         Ok(Self {
             process,
