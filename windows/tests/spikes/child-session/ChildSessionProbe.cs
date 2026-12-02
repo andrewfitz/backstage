@@ -9,6 +9,7 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 internal static class ChildSessionProbe
 {
@@ -16,10 +17,15 @@ internal static class ChildSessionProbe
     private const int ErrorNotFound = 1168;
     private const string ChildIdFile = "owned-child.txt";
     private const string WorkerLogFile = "viewer.jsonl";
+    private const string WorkerStageFile = "viewer-stage.txt";
+    private const int StartBudgetMs = 45000;
+    private const int OverallBudgetMs = 100000;
     private const int WtsActive = 0;
     private const int WtsListen = 6;
     private const int WtsSessionInfoClass = 24;
     private const short RdpConnected = 1;
+    private static readonly Guid RdpClass = new Guid("3F859AA3-C2D4-4FAA-B0E4-FD0C9C4E5E3A");
+    private static string viewerStage = "viewer_bootstrap";
     private static TextWriter log = Console.Out;
 
     [STAThread]
@@ -31,18 +37,23 @@ internal static class ChildSessionProbe
 
         try
         {
-            Environment.CurrentDirectory = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
-            if (args[0] == "--viewer")
+            if (args[0] == "--viewer" || args[0] == "--viewer-diagnose")
             {
-                using (var viewerLog = new StreamWriter(WorkerLogFile) { AutoFlush = true })
+                using (var file = new FileStream(WorkerLogFile, FileMode.CreateNew, FileAccess.Write, FileShare.Read))
+                using (var viewerLog = new StreamWriter(file) { AutoFlush = true })
                 {
                     log = viewerLog;
-                    try { return RunViewer(); }
+                    try
+                    {
+                        Stage("viewer_managed_entry");
+                        return RunViewer(args[0] == "--viewer-diagnose");
+                    }
+                    catch (Exception error) { return Fail(viewerStage, error); }
                     finally { log = Console.Out; }
                 }
             }
 
-            if (args[0] != "Inspect" && args[0] != "Connect" && args[0] != "EnableTemporarily")
+            if (args[0] != "Inspect" && args[0] != "Diagnose" && args[0] != "Connect" && args[0] != "EnableTemporarily")
                 return Fail("invalid_arguments", null);
 
             // All instances of this probe share the lock, including launches from a task.
@@ -90,48 +101,47 @@ internal static class ChildSessionProbe
 
         if (mode == "Inspect")
             return 0;
+        bool diagnose = mode == "Diagnose";
         if (previousChild != NoSession)
             return Fail("preexisting_child_session", null);
         Dictionary<uint, int> baseline = RequireSingleConsole(parent);
-        if (!wasEnabled && mode != "EnableTemporarily")
+        if (!wasEnabled && !diagnose && mode != "EnableTemporarily")
             return Fail("child_sessions_disabled", null);
 
         bool changedSetting = false;
         bool viewerStarted = false;
+        bool viewerExited = false;
         int result = 1;
+        string scratch = Path.Combine(Path.GetTempPath(), "BackstageE0Child-" + Guid.NewGuid().ToString("N"));
         try
         {
-            if (!wasEnabled)
+            Directory.CreateDirectory(scratch);
+            if (!wasEnabled && !diagnose)
             {
                 EnableChildSessions(true);
                 changedSetting = true;
                 Trace("temporarily_enabled", null);
             }
 
-            if (!ChildSessionsEnabled())
+            if (!diagnose && !ChildSessionsEnabled())
                 return Fail("temporary_enable_unverified", null);
 
-            var start = new ProcessStartInfo(Assembly.GetExecutingAssembly().Location, "--viewer")
+            var start = new ProcessStartInfo(Assembly.GetExecutingAssembly().Location, diagnose ? "--viewer-diagnose" : "--viewer")
             {
                 UseShellExecute = false,
                 CreateNoWindow = true,
-                WorkingDirectory = Directory.GetCurrentDirectory()
+                WorkingDirectory = scratch
             };
+            Trace("viewer_launch", null);
             using (Process viewer = Process.Start(start))
             {
                 viewerStarted = true;
-                if (viewer.WaitForExit(45000))
+                try { result = WatchViewer(viewer, Path.Combine(scratch, WorkerStageFile)); }
+                finally
                 {
-                    result = viewer.ExitCode;
-                    if (result != 0)
-                        Trace("viewer_exit", "\"exit_code\":" + result);
-                }
-                else
-                {
-                    viewer.Kill();
-                    if (!viewer.WaitForExit(5000))
-                        Fail("viewer_termination_unverified", null);
-                    Fail("viewer_watchdog_timeout", null);
+                    if (!viewer.HasExited)
+                        TerminateViewer(viewer);
+                    viewerExited = viewer.HasExited;
                 }
             }
         }
@@ -143,13 +153,18 @@ internal static class ChildSessionProbe
         {
             try
             {
-                if (File.Exists(WorkerLogFile))
+                try
                 {
-                    foreach (string line in File.ReadAllLines(WorkerLogFile))
-                        log.WriteLine(line);
+                    ReplayViewerLog(Path.Combine(scratch, WorkerLogFile));
                 }
-                if (viewerStarted)
-                    VerifyAndCleanChild(parent, baseline);
+                catch (Exception error)
+                {
+                    result = Fail("read_viewer_trace", error);
+                }
+                if (viewerStarted && !viewerExited)
+                    result = Fail("viewer_termination_unverified", null);
+                else if (viewerStarted && !diagnose)
+                    VerifyAndCleanChild(parent, baseline, Path.Combine(scratch, ChildIdFile));
             }
             catch (Exception error)
             {
@@ -170,6 +185,15 @@ internal static class ChildSessionProbe
                 {
                     result = Fail("setting_restore_failed", error);
                 }
+                try
+                {
+                    if (Directory.Exists(scratch))
+                        Directory.Delete(scratch, true);
+                }
+                catch (Exception error)
+                {
+                    result = Fail("viewer_scratch_cleanup", error);
+                }
             }
         }
 
@@ -177,150 +201,366 @@ internal static class ChildSessionProbe
         return result;
     }
 
-    private static int RunViewer()
+    private static void ReplayViewerLog(string path)
     {
-        string stage = "viewer_preflight";
+        if (!File.Exists(path))
+            return;
+        using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+        using (var reader = new StreamReader(file))
+        {
+            string line;
+            while ((line = reader.ReadLine()) != null)
+            {
+                if (line.StartsWith("{\"event\":\"") && line.EndsWith("}"))
+                    log.WriteLine(line);
+            }
+        }
+    }
+
+    private static int WatchViewer(Process viewer, string checkpoint)
+    {
+        var overall = Stopwatch.StartNew();
+        var stageClock = Stopwatch.StartNew();
+        string stage = "viewer_bootstrap";
+        int budgetMs = StartBudgetMs;
+
+        while (!viewer.WaitForExit(200))
+        {
+            try
+            {
+                string[] parts;
+                using (var file = new FileStream(checkpoint, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                using (var reader = new StreamReader(file))
+                    parts = reader.ReadToEnd().Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries);
+                int nextBudget;
+                if (parts.Length == 2 && parts[0] != stage && IsStageName(parts[0]) &&
+                    int.TryParse(parts[1], out nextBudget) && nextBudget > 0 && nextBudget <= OverallBudgetMs)
+                {
+                    stage = parts[0];
+                    budgetMs = nextBudget;
+                    stageClock.Restart();
+                }
+            }
+            catch (IOException)
+            {
+                // The viewer can be starting up or replacing the current checkpoint.
+            }
+
+            if (overall.ElapsedMilliseconds < OverallBudgetMs && stageClock.ElapsedMilliseconds < budgetMs)
+                continue;
+
+            bool overallLimit = overall.ElapsedMilliseconds >= OverallBudgetMs;
+            Trace("error", "\"stage\":\"viewer_watchdog_timeout\",\"viewer_stage\":\"" + stage +
+                "\",\"limit\":\"" + (overallLimit ? "overall" : "stage") +
+                "\",\"limit_ms\":" + (overallLimit ? OverallBudgetMs : budgetMs));
+            return 1;
+        }
+
+        int result = viewer.ExitCode;
+        Trace("viewer_exit", "\"exit_code\":" + result + ",\"exit_hex\":\"0x" + result.ToString("X8") + "\"");
+        return result;
+    }
+
+    private static void TerminateViewer(Process viewer)
+    {
+        try { viewer.Kill(); }
+        catch (InvalidOperationException)
+        {
+            if (!viewer.HasExited)
+                throw;
+        }
+        if (!viewer.WaitForExit(5000))
+            throw new TimeoutException("The viewer did not exit after termination.");
+    }
+
+    private static void Stage(string stage, int budgetMs = 20000)
+    {
+        viewerStage = stage;
+        Trace("viewer_stage", "\"stage\":\"" + stage + "\",\"budget_ms\":" + budgetMs);
+        File.WriteAllLines(WorkerStageFile, new[] { stage, budgetMs.ToString() });
+    }
+
+    private static bool IsStageName(string stage)
+    {
+        foreach (char character in stage)
+        {
+            if ((character < 'a' || character > 'z') && (character < 'A' || character > 'Z') &&
+                (character < '0' || character > '9') && character != '_')
+                return false;
+        }
+        return stage.Length > 0 && stage.Length <= 64;
+    }
+
+    private static int RunViewer(bool diagnose)
+    {
         try
         {
+            Stage("viewer_preflight");
             uint parent = ParentSession();
             Dictionary<uint, int> baseline = RequireSingleConsole(parent);
             if (ChildId() != NoSession)
                 return Fail("preexisting_child_session", null);
 
-            stage = "create_activex_host";
+            Stage("inspect_rdp_registration");
+            InspectRdpRegistration();
+            Stage("ole_initialize");
             Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
+            if (Application.OleRequired() != ApartmentState.STA)
+                return Fail("viewer_not_sta", null);
+            InspectClassFactory();
+
+            Stage("create_viewer_form");
             using (var window = new ViewerWindow())
-            using (var host = new RdpHost())
+            using (var timer = new System.Windows.Forms.Timer { Interval = 50 })
+            using (var context = new ApplicationContext())
             {
                 window.Text = "Backstage E0 child session probe";
                 window.ClientSize = new Size(640, 480);
                 window.ShowInTaskbar = false;
-                host.Dock = DockStyle.Fill;
-                host.BeginInit();
-                window.Controls.Add(host);
-                host.EndInit();
-                window.Show();
-                object client = host.GetOcx();
-
-                stage = "configure_activex";
-                ComSet(client, "Server", "localhost");
-                var extended = (IRdpExtendedSettings)client;
-                SetExtended(extended, "ConnectToChildSession", true);
-                SetExtended(extended, "IgnoreServerGeneratedMouseMoves", true);
-                object advanced = ComGet(client, "AdvancedSettings9");
-                ComSet(advanced, "EnableAutoReconnect", false);
-                ComSet(advanced, "AudioRedirectionMode", 2u);
-                ComSet(advanced, "AudioCaptureRedirectionMode", false);
-                ComSet(advanced, "RedirectClipboard", false);
-                ComSet(advanced, "RedirectDrives", false);
-                ComSet(advanced, "RedirectPrinters", false);
-                ComSet(advanced, "RedirectSmartCards", false);
-                ComSet(advanced, "RedirectPorts", false);
-                ComSet(advanced, "RedirectPOSDevices", false);
-
+                RdpHost host = null;
+                object client = null;
+                bool connectRequested = false;
                 bool loggedOn = false;
                 bool failed = false;
-                var events = new Guid("336D5562-EFA8-482E-8CB3-C5C0FC7A7DB6");
-                ComEventsHelper.Combine(client, events, 3, (Action)(() =>
+                int result = -1;
+                var connectionClock = new Stopwatch();
+                uint ownedChild = NoSession;
+                Action<int> finish = code =>
                 {
-                    loggedOn = true;
-                    Trace("rdp_login_complete", null);
-                }));
-                ComEventsHelper.Combine(client, events, 4, (Action<int>)(reason =>
-                {
-                    failed = true;
-                    Trace("rdp_disconnected", "\"reason\":" + reason);
-                }));
-                ComEventsHelper.Combine(client, events, 10, (Action<int>)(code =>
-                {
-                    failed = true;
-                    Trace("rdp_fatal_error", "\"code\":" + code);
-                }));
-                ComEventsHelper.Combine(client, events, 18, (Action)(() =>
-                {
-                    failed = true;
-                    Trace("rdp_authentication_dialog", null);
-                }));
-                ComEventsHelper.Combine(client, events, 22, (Action<int>)(code =>
-                {
-                    failed = true;
-                    Trace("rdp_logon_error", "\"code\":" + code);
-                }));
+                    result = code;
+                    timer.Stop();
+                    window.Close();
+                };
 
-                // Check again immediately before starting this control's connection.
-                stage = "connect";
-                RequireSingleConsole(parent);
-                if (ChildId() != NoSession)
-                    return Fail("preexisting_child_session", null);
-                Trace("connect_requested", null);
-                try
+                window.FormClosing += (sender, args) =>
                 {
-                    ComInvoke(client, "Connect");
-                    stage = "wait_for_child";
-                    var clock = Stopwatch.StartNew();
-                    uint ownedChild = NoSession;
-                    while (!failed && clock.ElapsedMilliseconds < 30000)
+                    timer.Stop();
+                    if (connectRequested)
                     {
-                        Application.DoEvents();
-                        if (window.IsDisposed)
-                            return Fail("viewer_closed", null);
-                        if (failed)
-                            break;
-                        uint child = ChildId();
-                        if (ownedChild == NoSession && child != NoSession &&
-                            child != parent && child != 0 && !baseline.ContainsKey(child) &&
-                            Convert.ToInt16(ComGet(client, "Connected")) == RdpConnected)
-                        {
-                            Dictionary<uint, int> current = Sessions();
-                            int state;
-                            if (current.TryGetValue(child, out state) && state == WtsActive)
-                            {
-                                long logonTime = SessionLogonTime(child);
-                                if (logonTime > 0)
-                                {
-                                    ownedChild = child;
-                                    // The logon timestamp guards against ID reuse after Disconnect.
-                                    File.WriteAllLines(ChildIdFile + ".tmp", new[] { child.ToString(), logonTime.ToString() });
-                                    File.Move(ChildIdFile + ".tmp", ChildIdFile);
-                                    Trace("owned_child_observed", "\"child_session_id\":" + child);
-                                }
-                            }
-                        }
-                        if (!failed && loggedOn && ownedChild != NoSession && child == ownedChild)
-                        {
-                            Trace("connected", "\"child_session_id\":" + child);
-                            return 0;
-                        }
-                        Thread.Sleep(50);
-                    }
-                    return Fail(failed ? "rdp_connection_failed" : "child_connection_timeout", null);
-                }
-                finally
-                {
-                    try
-                    {
-                        if (!window.IsDisposed && Convert.ToInt16(ComGet(client, "Connected")) != 0)
+                        Stage("disconnect_activex");
+                        if (Convert.ToInt16(ComGet(client, "Connected")) != 0)
                             ComInvoke(client, "Disconnect");
                     }
-                    catch
+                    Stage("dispose_activex");
+                };
+
+                timer.Tick += (sender, args) =>
+                {
+                    if (failed || connectionClock.ElapsedMilliseconds >= 30000)
                     {
-                        stage = "disconnect_activex";
-                        throw;
+                        finish(Fail(failed ? "rdp_connection_failed" : "child_connection_timeout", null));
+                        return;
                     }
-                }
+
+                    uint child = ChildId();
+                    if (ownedChild == NoSession && child != NoSession && child != parent && child != 0 &&
+                        !baseline.ContainsKey(child) && Convert.ToInt16(ComGet(client, "Connected")) == RdpConnected)
+                        ownedChild = RecordActiveChild(child);
+                    if (loggedOn && ownedChild != NoSession && child == ownedChild)
+                    {
+                        Trace("connected", "\"child_session_id\":" + child);
+                        finish(0);
+                    }
+                };
+
+                window.Shown += (sender, args) =>
+                {
+                    Stage("viewer_window_shown");
+                    window.BeginInvoke((Action)(() =>
+                    {
+                        Stage("get_activex_object");
+                        client = host.GetOcx();
+                        ConfigureClient(client);
+                        Stage("subscribe_activex_events");
+                        SubscribeEvents(client, () => loggedOn = true, () => failed = true);
+                        if (diagnose)
+                        {
+                            Trace("viewer_diagnosed", null);
+                            finish(0);
+                            return;
+                        }
+
+                        Stage("viewer_connection_preflight");
+                        RequireSingleConsole(parent);
+                        if (ChildId() != NoSession)
+                        {
+                            finish(Fail("preexisting_child_session", null));
+                            return;
+                        }
+                        Stage("rdp_connect");
+                        connectRequested = true;
+                        Trace("connect_requested", null);
+                        ComInvoke(client, "Connect");
+                        Trace("connect_returned", null);
+                        Stage("wait_for_child", 35000);
+                        connectionClock.Start();
+                        timer.Start();
+                    }));
+                };
+
+                EventHandler startWindow = null;
+                startWindow = (sender, args) =>
+                {
+                    Application.Idle -= startWindow;
+                    Stage("viewer_message_loop_ready");
+                    context.MainForm = window;
+                    Stage("create_axhost");
+                    host = new RdpHost { Dock = DockStyle.Fill };
+                    Stage("axhost_begin_init");
+                    host.BeginInit();
+                    window.Controls.Add(host);
+                    Stage("axhost_end_init");
+                    host.EndInit();
+                    Stage("show_activex_window");
+                    window.Show();
+                };
+                Application.Idle += startWindow;
+                Stage("viewer_message_loop_start", 30000);
+                try { Application.Run(context); }
+                finally { Application.Idle -= startWindow; }
+                Trace("viewer_message_loop_exit", null);
+                return result >= 0 ? result : Fail("viewer_closed", null);
             }
         }
         catch (Exception error)
         {
-            return Fail(stage, error);
+            return Fail(viewerStage, error);
         }
     }
 
-    private static void VerifyAndCleanChild(uint parent, Dictionary<uint, int> baseline)
+    private static uint RecordActiveChild(uint child)
+    {
+        int state;
+        if (!Sessions().TryGetValue(child, out state) || state != WtsActive)
+            return NoSession;
+        long logonTime = SessionLogonTime(child);
+        if (logonTime <= 0)
+            return NoSession;
+
+        // The logon timestamp guards against ID reuse after Disconnect.
+        File.WriteAllLines(ChildIdFile + ".tmp", new[] { child.ToString(), logonTime.ToString() });
+        File.Move(ChildIdFile + ".tmp", ChildIdFile);
+        Trace("owned_child_observed", "\"child_session_id\":" + child);
+        return child;
+    }
+
+    private static void ConfigureClient(object client)
+    {
+        Stage("query_rdp_extended_settings");
+        var extended = (IRdpExtendedSettings)client;
+        SetExtended(extended, "ConnectToChildSession", true);
+        SetExtended(extended, "IgnoreServerGeneratedMouseMoves", true);
+        SetClientProperty(client, "Server", "localhost");
+        Stage("get_AdvancedSettings9");
+        object advanced = ComGet(client, "AdvancedSettings9");
+        SetClientProperty(advanced, "EnableAutoReconnect", false);
+        SetClientProperty(advanced, "AudioRedirectionMode", 2u);
+        SetClientProperty(advanced, "AudioCaptureRedirectionMode", false);
+        SetClientProperty(advanced, "RedirectClipboard", false);
+        SetClientProperty(advanced, "RedirectDrives", false);
+        SetClientProperty(advanced, "RedirectPrinters", false);
+        SetClientProperty(advanced, "RedirectSmartCards", false);
+        SetClientProperty(advanced, "RedirectPorts", false);
+        SetClientProperty(advanced, "RedirectPOSDevices", false);
+    }
+
+    private static void InspectRdpRegistration()
+    {
+        Guid[] classes =
+        {
+            RdpClass,
+            new Guid("1DF7C823-B2D4-4B54-975A-F2AC5D7CF8B8"),
+            new Guid("A0C63C30-F08D-4AB4-907C-34905D770C7D")
+        };
+        for (int i = 0; i < classes.Length; i++)
+        {
+            using (RegistryKey key = Registry.ClassesRoot.OpenSubKey(@"CLSID\" + classes[i].ToString("B") + @"\InprocServer32"))
+            {
+                string server = key == null ? null : key.GetValue(null) as string;
+                bool inbox = server != null && string.Equals(Path.GetFileName(server.Trim('"')), "mstscax.dll", StringComparison.OrdinalIgnoreCase);
+                Trace("rdp_class_registration", "\"client_class\":" + (12 - i) +
+                    ",\"registered\":" + Boolean(key != null) + ",\"uses_mstscax\":" + Boolean(inbox));
+            }
+        }
+        string inboxLibrary = Path.Combine(Environment.SystemDirectory, "mstscax.dll");
+        if (File.Exists(inboxLibrary))
+        {
+            FileVersionInfo version = FileVersionInfo.GetVersionInfo(inboxLibrary);
+            Trace("mstscax_version", "\"version\":\"" + version.FileMajorPart + "." +
+                version.FileMinorPart + "." + version.FileBuildPart + "." + version.FilePrivatePart + "\"");
+        }
+    }
+
+    private static void InspectClassFactory()
+    {
+        Stage("com_class_factory", 30000);
+        Guid clsid = RdpClass;
+        Guid iid = new Guid("00000001-0000-0000-C000-000000000046");
+        IntPtr factory;
+        int hr = CoGetClassObject(ref clsid, 1, IntPtr.Zero, ref iid, out factory);
+        Trace("com_class_factory_result", "\"hresult\":\"0x" + hr.ToString("X8") + "\"");
+        Marshal.ThrowExceptionForHR(hr);
+
+        try
+        {
+            Stage("activex_license_query");
+            object instance = Marshal.GetObjectForIUnknown(factory);
+            try
+            {
+                var licensing = instance as ILicensedClassFactory;
+                if (licensing == null)
+                {
+                    Trace("activex_license", "\"factory2\":false");
+                    return;
+                }
+                var info = new LicenceInfo { Size = Marshal.SizeOf(typeof(LicenceInfo)) };
+                hr = licensing.GetLicInfo(ref info);
+                Trace("activex_license", "\"factory2\":true,\"hresult\":\"0x" + hr.ToString("X8") +
+                    "\",\"runtime_key_available\":" + Boolean(info.RuntimeKeyAvailable) +
+                    ",\"machine_licensed\":" + Boolean(info.LicenseVerified));
+            }
+            finally { Marshal.ReleaseComObject(instance); }
+        }
+        finally { Marshal.Release(factory); }
+    }
+
+    private static void SubscribeEvents(object client, Action logon, Action failure)
+    {
+        var events = new Guid("336D5562-EFA8-482E-8CB3-C5C0FC7A7DB6");
+        ComEventsHelper.Combine(client, events, 1, (Action)(() => Trace("rdp_connecting", null)));
+        ComEventsHelper.Combine(client, events, 2, (Action)(() => Trace("rdp_transport_connected", null)));
+        ComEventsHelper.Combine(client, events, 3, (Action)(() =>
+        {
+            logon();
+            Trace("rdp_login_complete", null);
+        }));
+        ComEventsHelper.Combine(client, events, 4, (Action<int>)(reason =>
+        {
+            failure();
+            Trace("rdp_disconnected", "\"reason\":" + reason);
+        }));
+        ComEventsHelper.Combine(client, events, 10, (Action<int>)(code =>
+        {
+            failure();
+            Trace("rdp_fatal_error", "\"code\":" + code);
+        }));
+        ComEventsHelper.Combine(client, events, 18, (Action)(() =>
+        {
+            failure();
+            Trace("rdp_authentication_dialog", null);
+        }));
+        ComEventsHelper.Combine(client, events, 22, (Action<int>)(code =>
+        {
+            failure();
+            Trace("rdp_logon_error", "\"code\":" + code);
+        }));
+    }
+
+    private static void VerifyAndCleanChild(uint parent, Dictionary<uint, int> baseline, string ownershipPath)
     {
         uint ownedChild = NoSession;
         long logonTime = 0;
-        string[] ownership = File.Exists(ChildIdFile) ? File.ReadAllLines(ChildIdFile) : new string[0];
+        string[] ownership = File.Exists(ownershipPath) ? File.ReadAllLines(ownershipPath) : new string[0];
         bool hasOwnedChild = ownership.Length == 2 &&
             uint.TryParse(ownership[0], NumberStyles.None, CultureInfo.InvariantCulture, out ownedChild) &&
             long.TryParse(ownership[1], NumberStyles.None, CultureInfo.InvariantCulture, out logonTime) && logonTime > 0;
@@ -460,6 +700,12 @@ internal static class ChildSessionProbe
         target.GetType().InvokeMember(name, BindingFlags.SetProperty, null, target, new[] { value });
     }
 
+    private static void SetClientProperty(object target, string name, object value)
+    {
+        Stage("set_" + name);
+        ComSet(target, name, value);
+    }
+
     private static void ComInvoke(object target, string name)
     {
         target.GetType().InvokeMember(name, BindingFlags.InvokeMethod, null, target, null);
@@ -467,6 +713,7 @@ internal static class ChildSessionProbe
 
     private static void SetExtended(IRdpExtendedSettings settings, string key, object value)
     {
+        Stage("set_" + key);
         settings.PutProperty(key, ref value);
     }
 
@@ -495,7 +742,22 @@ internal static class ChildSessionProbe
 
     private sealed class RdpHost : AxHost
     {
-        internal RdpHost() : base("3F859AA3-C2D4-4FAA-B0E4-FD0C9C4E5E3A") { }
+        internal RdpHost() : base(RdpClass.ToString()) { }
+
+        protected override object CreateInstanceCore(Guid clsid)
+        {
+            Stage("axhost_license_and_activation", 30000);
+            object control = base.CreateInstanceCore(clsid);
+            Stage("axhost_com_instance_ready");
+            return control;
+        }
+
+        protected override void CreateHandle()
+        {
+            Stage("axhost_create_handle", 30000);
+            base.CreateHandle();
+            Stage("axhost_handle_ready");
+        }
     }
 
     private sealed class ViewerWindow : Form
@@ -509,6 +771,24 @@ internal static class ChildSessionProbe
     private interface IRdpExtendedSettings
     {
         void PutProperty([MarshalAs(UnmanagedType.BStr)] string name, [In, MarshalAs(UnmanagedType.Struct)] ref object value);
+    }
+
+    [ComImport]
+    [Guid("B196B28F-BAB4-101A-B69C-00AA00341D07")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface ILicensedClassFactory
+    {
+        void CreateInstance(IntPtr outer, ref Guid iid, out IntPtr instance);
+        void LockServer([MarshalAs(UnmanagedType.Bool)] bool locked);
+        [PreserveSig] int GetLicInfo(ref LicenceInfo info);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LicenceInfo
+    {
+        internal int Size;
+        [MarshalAs(UnmanagedType.Bool)] internal bool RuntimeKeyAvailable;
+        [MarshalAs(UnmanagedType.Bool)] internal bool LicenseVerified;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -532,6 +812,9 @@ internal static class ChildSessionProbe
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool IsWow64Process2(IntPtr process, out ushort processMachine, out ushort nativeMachine);
+
+    [DllImport("ole32.dll")]
+    private static extern int CoGetClassObject(ref Guid clsid, uint context, IntPtr server, ref Guid iid, out IntPtr factory);
 
     [DllImport("wtsapi32.dll", SetLastError = true)]
     private static extern bool WTSIsChildSessionsEnabled(out bool enabled);
