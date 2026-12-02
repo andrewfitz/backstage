@@ -7,6 +7,8 @@ mod protocol;
 mod device;
 #[cfg(windows)]
 mod journal;
+#[cfg(windows)]
+pub mod topology;
 
 pub use leases::Session;
 #[cfg(windows)]

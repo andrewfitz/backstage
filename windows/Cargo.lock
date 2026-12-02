@@ -85,6 +85,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "backstage-display"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "windows",
+]
+
+[[package]]
 name = "backstage-driver-setup"
 version = "0.1.0"
 dependencies = [
