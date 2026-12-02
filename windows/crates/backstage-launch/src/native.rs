@@ -24,6 +24,8 @@ pub use cooperative::CooperativeHook;
 pub use target::{classify, resolve};
 pub use windows::{AdoptedWindow, AppOwnership, WindowRestore, foreground_window, order_windows};
 
+const HOOK_WAIT_OPERATION: &str = "wait for fixture acknowledgment";
+
 struct Handle(OwnedHandle);
 
 impl Handle {
@@ -535,7 +537,10 @@ fn wait_for_hook(
     verify()?;
     match ready {
         Ok(()) => Ok(true),
-        Err(LaunchError::System { source, .. }) if source.kind() == io::ErrorKind::TimedOut => {
+        Err(LaunchError::System {
+            operation: HOOK_WAIT_OPERATION,
+            source,
+        }) if source.kind() == io::ErrorKind::TimedOut => {
             // The same process and channel remain owned. A later release still needs its
             // correlated acknowledgement and cannot infer anything from this timeout.
             Ok(false)
@@ -991,7 +996,7 @@ mod tests {
         }
 
         let timeout = || LaunchError::System {
-            operation: "wait for Ready",
+            operation: HOOK_WAIT_OPERATION,
             source: io::ErrorKind::TimedOut.into(),
         };
         assert!(matches!(
