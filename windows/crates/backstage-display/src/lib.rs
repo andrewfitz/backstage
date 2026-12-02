@@ -2,6 +2,8 @@
 
 mod leases;
 mod protocol;
+#[cfg(any(windows, test))]
+mod request;
 
 #[cfg(windows)]
 mod device;

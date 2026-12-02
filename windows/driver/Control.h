@@ -43,5 +43,8 @@ inline bool SameControlIdentity(const ControlIdentity& first, const ControlIdent
 #ifdef _WIN32
 NTSTATUS BsdControlConfigure(PWDFDEVICE_INIT deviceInit);
 NTSTATUS BsdControlInitialize(WDFDEVICE device);
+NTSTATUS BsdControlStart(WDFDEVICE device);
+NTSTATUS BsdControlStop(WDFDEVICE device);
+void BsdControlCloseAdmission(WDFDEVICE device);
 EVT_IDD_CX_DEVICE_IO_CONTROL BsdControlDeviceIoControl;
 #endif

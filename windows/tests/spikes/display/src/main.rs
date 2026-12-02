@@ -1,5 +1,9 @@
 #[cfg(windows)]
 mod device;
+#[cfg(any(windows, test))]
+mod production;
+#[cfg(windows)]
+mod root_node;
 #[cfg(windows)]
 mod run;
 #[cfg(any(windows, test))]

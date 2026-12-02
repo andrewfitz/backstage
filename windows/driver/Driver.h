@@ -10,6 +10,6 @@
 
 #include "Protocol.h"
 
-// The control layer serializes both operations, including timer and cleanup calls.
+// The control layer serializes monitor operations on each slot.
 NTSTATUS BsdMonitorPlug(WDFDEVICE device, const BSD_PLUG& request);
 NTSTATUS BsdMonitorUnplug(WDFDEVICE device, UINT32 slot);
