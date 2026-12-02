@@ -435,8 +435,7 @@ impl DisplayBackend {
                 {
                     continue;
                 }
-                let pending = self.hold_placement(&mut state, slot)?;
-                pending
+                self.hold_placement(&mut state, slot)?
             };
             if self.unplug_slot(slot, 0, Some(slot))? {
                 self.state()?.slots.remove(&slot);
@@ -541,9 +540,11 @@ impl DisplayBackend {
         hides: impl Iterator<Item = BackendResult<bool>>,
     ) -> BackendResult<()> {
         // Keep trying other apps even when one cannot confirm its hide.
-        let complete = hides.fold(Ok(true), |all, hidden| {
-            all.and_then(|all| hidden.map(|hidden| all && hidden))
-        })?;
+        let mut complete = Ok(true);
+        for hidden in hides {
+            complete = complete.and_then(|all| hidden.map(|hidden| all && hidden));
+        }
+        let complete = complete?;
         let slots = {
             let mut state = self.state()?;
             if !complete || !state.pending_launches.is_empty() || !state.busy_apps.is_empty() {
@@ -642,8 +643,7 @@ impl DisplayBackend {
                 .iter()
                 .filter_map(|(&id, app)| monitors.get(&app.slot).map(|&monitor| (id, monitor)))
                 .collect::<Vec<_>>();
-            let work = apps
-                .into_iter()
+            apps.into_iter()
                 .map(|(id, monitor)| {
                     let app = state
                         .apps
@@ -659,8 +659,7 @@ impl DisplayBackend {
                         monitor,
                     )
                 })
-                .collect::<Vec<_>>();
-            work
+                .collect::<Vec<_>>()
         };
         for (mut transfer, monitor) in work {
             let app = transfer.app();
