@@ -67,6 +67,7 @@
     <ClCompile Include="Control.cpp" />
     <ClInclude Include="Driver.h" />
     <ClInclude Include="Control.h" />
+    <ClInclude Include="ControlSlot.h" />
     <ClInclude Include="Protocol.h" />
     <ClInclude Include="Edid.h" />
     <Inf Include="BackstageDisplay.inf">

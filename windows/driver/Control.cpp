@@ -1,5 +1,6 @@
 #include "Driver.h"
 #include "Control.h"
+#include "ControlSlot.h"
 
 #include <bcrypt.h>
 #include <cstring>
@@ -9,7 +10,9 @@ constexpr GUID ControlInterface{
     0x75af3b33, 0x656e, 0x4d8b, {0xb7, 0x0a, 0x2b, 0x58, 0xb9, 0x3e, 0xbb, 0x38}
 };
 using backstage::ControlIdentity;
+using backstage::ControlSlot;
 using backstage::SameControlIdentity;
+using backstage::SlotPhase;
 static_assert(ControlIdentity::MaxSidSize == SECURITY_MAX_SID_SIZE);
 
 struct FileState {
@@ -19,30 +22,28 @@ struct FileState {
 };
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(FileState, GetFileState)
 
-struct Slot {
-    BSD_PLUG mode;
-    BSD_LEASE lease;
-    WDFFILEOBJECT owner;
-    ControlIdentity identity;
-    uint32_t lingerSeconds;
-    uint64_t deadline;
+struct DepartureContext {
+    size_t index;
 };
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DepartureContext, GetDepartureContext)
 
-// IddCx swap-chain callbacks never enter the control dispatcher. The
-// control lock can therefore span monitor arrival/departure while keeping
-// cleanup, timer expiry and request dispatch in a single ordering.
 struct ControlState {
     SRWLOCK lock;
-    Slot slots[BSD_MAX_SLOTS];
+    bool running;
+    ControlSlot slots[BSD_MAX_SLOTS];
+    WDFWORKITEM departures[BSD_MAX_SLOTS];
+    WDFTIMER timer;
 };
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(ControlState, GetControlState)
 
 class ControlLock {
 public:
-    explicit ControlLock(SRWLOCK& lock) : lock_(lock) { AcquireSRWLockExclusive(&lock_); }
-    ~ControlLock() { ReleaseSRWLockExclusive(&lock_); }
+    explicit ControlLock(SRWLOCK& lock) : lock_(lock) { Acquire(); }
+    ~ControlLock() { Release(); }
     ControlLock(const ControlLock&) = delete;
     ControlLock& operator=(const ControlLock&) = delete;
+    void Acquire() { AcquireSRWLockExclusive(&lock_); }
+    void Release() { ReleaseSRWLockExclusive(&lock_); }
 
 private:
     SRWLOCK& lock_;
@@ -146,24 +147,37 @@ NTSTATUS NewLease(BSD_LEASE& lease)
     return BCryptGenRandom(nullptr, lease.bytes, sizeof(lease.bytes), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
 }
 
-void ExpireSlots(WDFDEVICE device, ControlState& control, uint32_t active, uint64_t now)
+void ScheduleExpiredSlots(ControlState& control, uint32_t active, uint64_t now)
 {
-    for (auto& slot : control.slots) {
-        if (slot.mode.slot == 0) {
-            continue;
-        }
-        if (slot.identity.session != active) {
-            slot.owner = nullptr;
-            slot.deadline = now;
-        }
-        if (slot.owner == nullptr && now >= slot.deadline) {
-            // Keep the slot reserved, but unclaimable, while a failed departure is retried.
-            NTSTATUS status = BsdMonitorUnplug(device, slot.mode.slot);
-            if (NT_SUCCESS(status) || status == STATUS_NOT_FOUND) {
-                slot = {};
-            }
+    for (size_t index = 0; index < BSD_MAX_SLOTS; ++index) {
+        auto& slot = control.slots[index];
+        slot.ObserveConsole(active, now);
+        if (control.running && slot.BeginExpiredDeparture(now)) {
+            WdfWorkItemEnqueue(control.departures[index]);
         }
     }
+}
+
+void DepartExpiredMonitor(WDFWORKITEM workItem)
+{
+    auto device = static_cast<WDFDEVICE>(WdfWorkItemGetParentObject(workItem));
+    auto& control = *GetControlState(device);
+    auto index = GetDepartureContext(workItem)->index;
+
+    {
+        ControlLock lock(control.lock);
+        if (!control.running) {
+            // A suspend raced with the enqueue. A restart can retry this slot.
+            control.slots[index].FinishDeparture(false);
+            return;
+        }
+    }
+
+    // The slot was reserved before enqueueing. Other slots and file cleanup
+    // can still run while IddCx waits for this monitor's frame callbacks.
+    NTSTATUS status = BsdMonitorUnplug(device, static_cast<uint32_t>(index + 1));
+    ControlLock lock(control.lock);
+    control.slots[index].FinishDeparture(NT_SUCCESS(status) || status == STATUS_NOT_FOUND);
 }
 
 BSD_STATE Snapshot(const ControlState& control, WDFFILEOBJECT caller, uint32_t active, uint64_t now)
@@ -172,11 +186,12 @@ BSD_STATE Snapshot(const ControlState& control, WDFFILEOBJECT caller, uint32_t a
     state.activeConsoleSessionId = active;
     for (size_t index = 0; index < BSD_MAX_SLOTS; ++index) {
         const auto& slot = control.slots[index];
-        if (slot.mode.slot != 0) {
+        if (slot.phase != SlotPhase::Free) {
+            bool owned = slot.phase == SlotPhase::Present && slot.owner != nullptr;
             state.slots[index] = {
-                slot.owner ? 1u : 2u, slot.identity.session, slot.owner == caller ? 1u : 0u,
+                owned ? 1u : 2u, slot.identity.session, owned && slot.owner == caller ? 1u : 0u,
                 slot.mode.width, slot.mode.height, slot.mode.scalePercent,
-                slot.owner == nullptr && slot.deadline > now
+                slot.CanClaim(now)
                     ? static_cast<uint32_t>(slot.deadline - now) : 0u
             };
         }
@@ -217,9 +232,12 @@ bool ValidMode(const BSD_PLUG& mode)
         (mode.scalePercent == 100 || mode.scalePercent == 200);
 }
 
-NTSTATUS SlotControl(WDFDEVICE device, Slot& slot, ULONG code, const void* input, void* output,
-    WDFFILEOBJECT file, const ControlIdentity& caller, uint32_t active, uint64_t now)
+NTSTATUS SlotControl(WDFDEVICE device, ControlLock& lock, ControlState& control, size_t index,
+    ULONG code, const void* input, void* output, WDFFILEOBJECT file, const FileState& client,
+    uint32_t active, uint64_t now)
 {
+    auto& slot = control.slots[index];
+    const auto& caller = client.identity;
     if ((code == IOCTL_BSD_PLUG || code == IOCTL_BSD_CLAIM) && caller.session != active) {
         return STATUS_ACCESS_DENIED;
     }
@@ -229,27 +247,43 @@ NTSTATUS SlotControl(WDFDEVICE device, Slot& slot, ULONG code, const void* input
         if (!ValidMode(mode)) {
             return STATUS_INVALID_PARAMETER;
         }
-        if (slot.mode.slot != 0) {
+        if (slot.phase != SlotPhase::Free) {
             return STATUS_DEVICE_BUSY;
         }
 
         BSD_LEASE lease{};
         NTSTATUS status = NewLease(lease);
-        if (NT_SUCCESS(status)) {
-            status = BsdMonitorPlug(device, mode);
+        if (!NT_SUCCESS(status)) {
+            return status;
         }
-        if (NT_SUCCESS(status)) {
-            slot = {mode, lease, file, caller, 0, 0};
-            std::memcpy(output, &lease, sizeof(lease));
+        slot.BeginArrival(mode, lease, file, caller);
+        lock.Release();
+        status = BsdMonitorPlug(device, mode);
+        lock.Acquire();
+
+        active = WTSGetActiveConsoleSessionId();
+        now = GetTickCount64();
+        slot.ObserveConsole(active, now);
+        bool publishLease = slot.FinishArrival(NT_SUCCESS(status));
+        if (!NT_SUCCESS(status)) {
+            return status;
         }
-        return status;
+        if (!publishLease) {
+            ScheduleExpiredSlots(control, active, now);
+            return client.closed ? STATUS_FILE_CLOSED : STATUS_ACCESS_DENIED;
+        }
+        std::memcpy(output, &lease, sizeof(lease));
+        return STATUS_SUCCESS;
     }
 
     if (code == IOCTL_BSD_SET_LINGER && Read<BSD_LINGER>(input).seconds > 300) {
         return STATUS_INVALID_PARAMETER;
     }
-    if (slot.mode.slot == 0) {
+    if (slot.phase == SlotPhase::Free) {
         return STATUS_NOT_FOUND;
+    }
+    if (slot.phase != SlotPhase::Present) {
+        return STATUS_DEVICE_BUSY;
     }
     if (code == IOCTL_BSD_CLAIM) {
         if (!SameControlIdentity(slot.identity, caller) ||
@@ -259,16 +293,13 @@ NTSTATUS SlotControl(WDFDEVICE device, Slot& slot, ULONG code, const void* input
         if (slot.owner != nullptr) {
             return STATUS_DEVICE_BUSY;
         }
-        if (now >= slot.deadline) {
+        if (!slot.CanClaim(now)) {
             return STATUS_NOT_FOUND;
         }
         BSD_LEASE lease{};
         NTSTATUS status = NewLease(lease);
         if (NT_SUCCESS(status)) {
-            slot.owner = file;
-            slot.lease = lease;
-            slot.lingerSeconds = 0;
-            slot.deadline = 0;
+            slot.Claim(file, lease);
             std::memcpy(output, &lease, sizeof(lease));
         }
         return status;
@@ -282,18 +313,23 @@ NTSTATUS SlotControl(WDFDEVICE device, Slot& slot, ULONG code, const void* input
         return STATUS_SUCCESS;
     }
 
-    NTSTATUS status = BsdMonitorUnplug(device, slot.mode.slot);
-    if (NT_SUCCESS(status)) {
-        slot = {};
-    }
+    slot.phase = SlotPhase::Departing;
+    lock.Release();
+    NTSTATUS status = BsdMonitorUnplug(device, static_cast<uint32_t>(index + 1));
+    lock.Acquire();
+    slot.FinishDeparture(NT_SUCCESS(status) || status == STATUS_NOT_FOUND);
+    ScheduleExpiredSlots(control, WTSGetActiveConsoleSessionId(), GetTickCount64());
     return status;
 }
 
-NTSTATUS Dispatch(WDFDEVICE device, WDFREQUEST request, ULONG code, size_t inputLength,
-    size_t outputLength, WDFFILEOBJECT file, FileState& client)
+NTSTATUS Dispatch(WDFDEVICE device, ControlLock& lock, ControlState& control, WDFREQUEST request,
+    ULONG code, size_t inputLength, size_t outputLength, WDFFILEOBJECT file, FileState& client)
 {
     if (client.closed) {
         return STATUS_FILE_CLOSED;
+    }
+    if (!control.running) {
+        return STATUS_DEVICE_NOT_READY;
     }
     if (code == IOCTL_BSD_GET_VERSION) {
         client.negotiated = false;
@@ -328,10 +364,9 @@ NTSTATUS Dispatch(WDFDEVICE device, WDFREQUEST request, ULONG code, size_t input
         return STATUS_SUCCESS;
     }
 
-    auto& control = *GetControlState(device);
     uint32_t active = WTSGetActiveConsoleSessionId();
     uint64_t now = GetTickCount64();
-    ExpireSlots(device, control, active, now);
+    ScheduleExpiredSlots(control, active, now);
     if (code == IOCTL_BSD_GET_STATE) {
         if (!output) {
             return STATUS_INVALID_PARAMETER;
@@ -345,8 +380,7 @@ NTSTATUS Dispatch(WDFDEVICE device, WDFREQUEST request, ULONG code, size_t input
     if (number == 0 || number > BSD_MAX_SLOTS) {
         return STATUS_INVALID_PARAMETER;
     }
-    return SlotControl(device, control.slots[number - 1], code, input, output,
-        file, client.identity, active, now);
+    return SlotControl(device, lock, control, number - 1, code, input, output, file, client, active, now);
 }
 
 void FileCreate(WDFDEVICE, WDFREQUEST request, WDFFILEOBJECT file)
@@ -380,12 +414,9 @@ void FileCleanup(WDFFILEOBJECT file)
     client.closed = true;
     uint64_t now = GetTickCount64();
     for (auto& slot : control.slots) {
-        if (slot.owner == file) {
-            slot.owner = nullptr;
-            slot.deadline = now + 1000ull * slot.lingerSeconds;
-        }
+        slot.CloseOwner(file, now);
     }
-    ExpireSlots(device, control, WTSGetActiveConsoleSessionId(), now);
+    ScheduleExpiredSlots(control, WTSGetActiveConsoleSessionId(), now);
 }
 
 void TimerTick(WDFTIMER timer)
@@ -393,7 +424,7 @@ void TimerTick(WDFTIMER timer)
     auto device = static_cast<WDFDEVICE>(WdfTimerGetParentObject(timer));
     auto& control = *GetControlState(device);
     ControlLock lock(control.lock);
-    ExpireSlots(device, control, WTSGetActiveConsoleSessionId(), GetTickCount64());
+    ScheduleExpiredSlots(control, WTSGetActiveConsoleSessionId(), GetTickCount64());
 }
 } // namespace
 
@@ -421,22 +452,64 @@ NTSTATUS BsdControlInitialize(WDFDEVICE device)
     }
     InitializeSRWLock(&control->lock);
 
+    for (size_t index = 0; index < BSD_MAX_SLOTS; ++index) {
+        WDF_WORKITEM_CONFIG workConfig;
+        WDF_WORKITEM_CONFIG_INIT(&workConfig, DepartExpiredMonitor);
+        workConfig.AutomaticSerialization = FALSE;
+        WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, DepartureContext);
+        attributes.ParentObject = device;
+        status = WdfWorkItemCreate(&workConfig, &attributes, &control->departures[index]);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+        GetDepartureContext(control->departures[index])->index = index;
+    }
+
     WDF_TIMER_CONFIG timerConfig;
     WDF_TIMER_CONFIG_INIT_PERIODIC(&timerConfig, TimerTick, 1000);
     timerConfig.AutomaticSerialization = FALSE;
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
     attributes.ParentObject = device;
-    WDFTIMER timer = nullptr;
-    status = WdfTimerCreate(&timerConfig, &attributes, &timer);
+    status = WdfTimerCreate(&timerConfig, &attributes, &control->timer);
     if (!NT_SUCCESS(status)) {
         return status;
     }
 
-    status = WdfDeviceCreateDeviceInterface(device, &ControlInterface, nullptr);
-    if (NT_SUCCESS(status)) {
-        WdfTimerStart(timer, WDF_REL_TIMEOUT_IN_MS(1000));
+    return WdfDeviceCreateDeviceInterface(device, &ControlInterface, nullptr);
+}
+
+NTSTATUS BsdControlStart(WDFDEVICE device)
+{
+    auto& control = *GetControlState(device);
+    ControlLock lock(control.lock);
+    control.running = true;
+    ScheduleExpiredSlots(control, WTSGetActiveConsoleSessionId(), GetTickCount64());
+    WdfTimerStart(control.timer, WDF_REL_TIMEOUT_IN_MS(1000));
+    return STATUS_SUCCESS;
+}
+
+void BsdControlCloseAdmission(WDFDEVICE device)
+{
+    if (auto* control = GetControlState(device)) {
+        ControlLock lock(control->lock);
+        control->running = false;
     }
-    return status;
+}
+
+NTSTATUS BsdControlStop(WDFDEVICE device)
+{
+    auto& control = *GetControlState(device);
+    BsdControlCloseAdmission(device);
+
+    // Self-managed I/O stops before D0 exit. The WDFDEVICE parents these
+    // objects. Stop the timer and drain their callbacks before the class
+    // extension finishes shutting down the device. Queued departures that
+    // have not started skip IddCx and can be retried after a restart.
+    WdfTimerStop(control.timer, TRUE);
+    for (auto workItem : control.departures) {
+        WdfWorkItemFlush(workItem);
+    }
+    return STATUS_SUCCESS;
 }
 
 _Use_decl_annotations_
@@ -447,12 +520,18 @@ void BsdControlDeviceIoControl(WDFDEVICE device, WDFREQUEST request, size_t outp
     auto caller = Authenticate(request, RequestSession(request));
     NTSTATUS status = STATUS_ACCESS_DENIED;
     if (file && caller.Available()) {
-        auto& client = *GetFileState(file);
-        auto& control = *GetControlState(device);
-        ControlLock lock(control.lock);
-        if (SameControlIdentity(client.identity, caller)) {
-            status = Dispatch(device, request, code, inputLength, outputLength, file, client);
+        // File cleanup may run while a slot's arrival/departure waits inside
+        // IddCx. Pin the file context until dispatch has reacquired the lock.
+        WdfObjectReference(file);
+        {
+            auto& client = *GetFileState(file);
+            auto& control = *GetControlState(device);
+            ControlLock lock(control.lock);
+            if (SameControlIdentity(client.identity, caller)) {
+                status = Dispatch(device, lock, control, request, code, inputLength, outputLength, file, client);
+            }
         }
+        WdfObjectDereference(file);
     }
     size_t written = NT_SUCCESS(status) ? SizesFor(code).output : 0;
     WdfRequestCompleteWithInformation(request, status, written);

@@ -295,6 +295,10 @@ NTSTATUS DeviceAdd(WDFDRIVER, PWDFDEVICE_INIT deviceInit)
     WDF_PNPPOWER_EVENT_CALLBACKS power;
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&power);
     power.EvtDeviceD0Entry = DeviceD0Entry;
+    power.EvtDeviceSelfManagedIoInit = BsdControlStart;
+    power.EvtDeviceSelfManagedIoRestart = BsdControlStart;
+    power.EvtDeviceSelfManagedIoSuspend = BsdControlStop;
+    power.EvtDeviceSurpriseRemoval = BsdControlCloseAdmission;
     WdfDeviceInitSetPnpPowerEventCallbacks(deviceInit, &power);
 
     IDD_CX_CLIENT_CONFIG idd;
