@@ -149,28 +149,69 @@ function Save-ConsoleConfig {
     else { [IO.File]::Move($pending, $config) }
 }
 function Invoke-LoggedNative([string]$Name, [string]$Program, [string[]]$NativeArguments) {
-    if ($NativeArguments -match '["\r\n]') { throw 'Unexpected character in a native argument.' }
-    $arguments = ($NativeArguments | ForEach-Object { '"' + ($_ -replace '(\\+)$', '$1$1') + '"' }) -join ' '
-    $launch = @{
-        FilePath = $Program
-        WorkingDirectory = Split-Path -Parent $Program
-        ArgumentList = $arguments
-        NoNewWindow = $true
-        PassThru = $true
-        RedirectStandardOutput = Join-Path $protected "$Name.stdout.txt"
-        RedirectStandardError = Join-Path $protected "$Name.stderr.txt"
+    if ($Name -notmatch '^[a-z0-9][a-z0-9-]{0,63}$' -or -not [IO.Path]::IsPathRooted($Program) -or
+        $Program -match '["\x00\r\n]' -or $NativeArguments -match '["\x00\r\n]') {
+        throw 'Unexpected native program, log name or argument.'
     }
-    $process = Start-Process @launch
+    if ($report.nativeProcessExit -eq 'unverified') { throw 'A previous native process still needs recovery.' }
+    if ($report.native.Contains($Name)) { throw "Native evidence already exists for $Name." }
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $Program
+    $start.WorkingDirectory = [IO.Path]::GetDirectoryName($Program)
+    $start.Arguments = ($NativeArguments | ForEach-Object { '"' + ($_ -replace '(\\+)$', '$1$1') + '"' }) -join ' '
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $process = [Diagnostics.Process]::new()
+    $process.StartInfo = $start
+    $stdout = $stderr = $null
+    $record = [ordered]@{
+        phase = $report.phase; pid = $null; exitCode = $null; timedOut = $false; logsDrained = $false
+    }
+    $report.native[$Name] = $record
     try {
+        $stdout = [IO.File]::Open((Join-Path $protected "$Name.stdout.txt"), 'CreateNew', 'Write', 'Read')
+        $stderr = [IO.File]::Open((Join-Path $protected "$Name.stderr.txt"), 'CreateNew', 'Write', 'Read')
+        # Journal ambiguity before launch and retain the original process
+        # handle even if the executable exits before its first wait.
+        $report.nativeProcessExit = 'unverified'
+        Save-Report
+        if (-not $process.Start()) { throw "No process handle was created for $Name." }
+        if ($process.Handle -eq [IntPtr]::Zero) { throw "No process handle was retained for $Name." }
+        $record.pid = $process.Id
+        Save-Report
+        $drains = [Threading.Tasks.Task[]]@(
+            $process.StandardOutput.BaseStream.CopyToAsync($stdout)
+            $process.StandardError.BaseStream.CopyToAsync($stderr)
+        )
         if (-not $process.WaitForExit($TaskWaitSeconds * 1000)) {
-            $report.timedOutNative = [ordered]@{ name = $Name; pid = $process.Id; phase = $report.phase }
+            $record.timedOut = $true
             Save-Report
             try { $process.Kill() } catch { if (-not $process.HasExited) { throw } }
             if (-not $process.WaitForExit(10000)) { throw "$Name remains active after its deadline. Inspect the protected journal." }
-            throw "$Name exceeded its deadline. Inspect the recorded device and package state."
         }
-        if ($process.ExitCode -ne 0) { throw "$Name exited with $($process.ExitCode). See protected evidence." }
-    } finally { $process.Dispose() }
+        $code = $process.ExitCode
+        if ($code -isnot [int]) { throw "$Name has no verified exit code. Inspect the protected journal." }
+        $record.exitCode = $code
+        if (-not [Threading.Tasks.Task]::WaitAll($drains, 10000)) {
+            throw "$Name did not close both log streams. Inspect the protected journal."
+        }
+        $stdout.Flush($true)
+        $stderr.Flush($true)
+        $record.logsDrained = $true
+        $report.nativeProcessExit = 'verified'
+        if ($record.timedOut) { throw "$Name exceeded its deadline. Inspect the recorded device and package state." }
+        if ($code -ne 0) { throw "$Name exited with $code. See protected evidence." }
+    } finally {
+        try { Save-Report }
+        catch { $report.nativeProcessExit = 'unverified'; throw }
+        finally {
+            $process.Dispose()
+            if ($null -ne $stdout) { $stdout.Dispose() }
+            if ($null -ne $stderr) { $stderr.Dispose() }
+        }
+    }
 }
 
 function Assert-StagedOwnership($Entry) {
@@ -270,14 +311,19 @@ function Remove-OwnedTask([string]$Name) {
     if (Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue) { throw "Task $Name remains registered." }
 }
 
-function Invoke-Cleanup([string]$Name, [scriptblock]$Action) {
+function Invoke-Cleanup([string]$Operation, [scriptblock]$Action) {
+    if ($report.nativeProcessExit -eq 'unverified') { return }
     try { & $Action }
-    catch { $report.cleanupErrors += "$Name failed. $($_.ToString())" }
+    catch { $report.cleanupErrors += "$Operation failed. $($_.ToString())" }
 }
 
 function Invoke-ProtectedTeardown([scriptblock]$Action) {
     if ($report.exerciseProcessExit -eq 'unverified') {
         $report.cleanupErrors += 'Console exercise processes may still be active. The task, devnode, package and test certificate were retained. Verify process-tree exit before recovery.'
+        return
+    }
+    if ($report.nativeProcessExit -eq 'unverified') {
+        $report.cleanupErrors += 'A native operation has no verified exit and log completion. The devnode, package and test certificate were retained. Inspect the protected evidence before recovery.'
         return
     }
     & $Action
@@ -337,6 +383,7 @@ $report = [ordered]@{
     plannedTasks = @(); console = [ordered]@{}; consoleTaskExit = [ordered]@{}
     baselinePnp = @(); restoredPnp = @()
     error = $null; cleanupErrors = @(); exerciseProcessExit = 'not-started'
+    native = [ordered]@{}; nativeProcessExit = 'not-started'
 }
 $stageAttempted = $false
 $success = $false
@@ -503,7 +550,9 @@ try {
             }
         }
         $report.ok = $success -and -not $report.cleanupErrors.Count
-        $report.phase = if ($report.exerciseProcessExit -eq 'unverified') { 'recovery-required' } else { 'complete' }
+        $report.phase = if ($report.exerciseProcessExit -eq 'unverified' -or $report.nativeProcessExit -eq 'unverified') {
+            'recovery-required'
+        } else { 'complete' }
         try { Save-Report }
         finally { Write-Host "ARM64 E2 evidence: $reportPath" }
     }
