@@ -1,9 +1,9 @@
 use super::search::{Fields, Search};
+use super::workers::{ActionGate, Pool, Reservation};
 use super::{Authorities, Bounds, Delivery, Effect, Error, Node, Press, Request, Response};
-use backstage_launch::{Monitor, Window};
+use backstage_launch::{Monitor, ProcessIdentity, Window};
 use std::cell::Cell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
@@ -29,6 +29,7 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BSTR, Interface};
 
+#[derive(Clone)]
 pub(super) struct Worker(SyncSender<Job>);
 
 struct Job {
@@ -36,7 +37,8 @@ struct Job {
     request: Request,
     deadline: Instant,
     events: Sender<Event>,
-    mutating: Arc<AtomicBool>,
+    actions: Arc<ActionGate>,
+    _reservation: Reservation<Worker>,
 }
 
 enum Event {
@@ -45,14 +47,17 @@ enum Event {
 }
 
 impl Worker {
-    pub(super) fn start() -> std::io::Result<Self> {
+    fn start() -> Result<Self, Error> {
         let (jobs, receiver) = mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("backstage-uia".into())
-            .spawn(move || serve(receiver))?;
+            .spawn(move || serve(receiver))
+            .map_err(|_| Error::Unavailable)?;
         Ok(Self(jobs))
     }
+}
 
+impl Pool<Worker> {
     pub(super) fn run(
         &self,
         window: &Window,
@@ -60,19 +65,33 @@ impl Worker {
         request: Request,
         budget: Duration,
     ) -> Result<Response, Error> {
+        if budget.is_zero() {
+            return Err(Error::Timeout);
+        }
         let deadline = Instant::now().checked_add(budget).ok_or(Error::Timeout)?;
+        let identity = ProcessIdentity {
+            pid: window.pid,
+            created_at: window.birth,
+        };
+        let reservation = self.reserve(identity, Worker::start)?;
+        if Instant::now() >= deadline {
+            return Err(Error::Timeout);
+        }
+        let worker = reservation.worker().clone();
         let (events, receiver) = mpsc::channel();
-        let mutating = Arc::new(AtomicBool::new(false));
-        self.0
+        let actions = Arc::new(ActionGate::default());
+        worker
+            .0
             .try_send(Job {
                 window: window.clone(),
                 request,
                 deadline,
                 events,
-                mutating: mutating.clone(),
+                actions: actions.clone(),
+                _reservation: reservation,
             })
             .map_err(|err| match err {
-                mpsc::TrySendError::Full(_) => Error::Timeout,
+                mpsc::TrySendError::Full(_) => Error::Busy,
                 mpsc::TrySendError::Disconnected(_) => Error::Unavailable,
             })?;
         loop {
@@ -84,9 +103,9 @@ impl Worker {
                 }
                 Ok(Event::Complete(result)) => {
                     if Instant::now() >= deadline {
-                        return Err(timeout(&mutating));
+                        return Err(actions.timeout());
                     }
-                    if result.is_ok() && !mutating.load(Ordering::Acquire) {
+                    if result.is_ok() && !actions.started() {
                         if !(authorities.uia)(window) || !live_window(window) {
                             return Err(Error::Unauthorized);
                         }
@@ -97,17 +116,9 @@ impl Worker {
                     return result;
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Err(Error::Unavailable),
-                _ => return Err(timeout(&mutating)),
+                _ => return Err(actions.timeout()),
             }
         }
-    }
-}
-
-fn timeout(mutating: &AtomicBool) -> Error {
-    if mutating.load(Ordering::Acquire) {
-        Error::DeliveryUnknown
-    } else {
-        Error::Timeout
     }
 }
 
@@ -123,7 +134,9 @@ fn serve(jobs: Receiver<Job>) {
                 Ok(client) => client.execute(&job),
                 Err(error) => Err(*error),
             };
-            let _ = job.events.send(Event::Complete(result));
+            let events = job.events.clone();
+            drop(job);
+            let _ = events.send(Event::Complete(result));
         }
     }
     unsafe { CoUninitialize() };
@@ -231,7 +244,7 @@ impl Client {
                 Ok(Response::Menu(Delivery::Confirmed))
             }
         };
-        if !job.mutating.load(Ordering::Acquire) {
+        if !job.actions.started() {
             scope.authorize()?;
         }
         result
@@ -252,7 +265,7 @@ impl Scope<'_> {
     fn remaining(&self) -> Result<Duration, Error> {
         let remaining = self.job.deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(timeout(&self.job.mutating));
+            return Err(self.job.actions.timeout());
         }
         Ok(remaining)
     }
@@ -286,7 +299,7 @@ impl Scope<'_> {
         self.job
             .events
             .send(Event::Authorize(effect, fresh, reply))
-            .map_err(|_| timeout(&self.job.mutating))?;
+            .map_err(|_| self.job.actions.timeout())?;
         match result.recv_timeout(self.remaining()?) {
             Ok(true) => {
                 let window = &self.job.window;
@@ -304,7 +317,7 @@ impl Scope<'_> {
                 Ok(true)
             }
             Ok(false) => Ok(false),
-            Err(_) => Err(timeout(&self.job.mutating)),
+            Err(_) => Err(self.job.actions.timeout()),
         }
     }
 
@@ -384,9 +397,7 @@ impl Scope<'_> {
     }
 
     fn mark_mutating(&self) -> Result<(), Error> {
-        self.job.mutating.store(true, Ordering::Release);
-        self.remaining()?;
-        Ok(())
+        self.job.actions.begin(self.job.deadline)
     }
 
     fn mutate(

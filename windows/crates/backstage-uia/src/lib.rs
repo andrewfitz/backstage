@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 mod native;
 #[cfg(any(windows, test))]
 mod search;
+#[cfg(any(windows, test))]
+mod workers;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -15,6 +17,7 @@ pub enum Error {
     Unauthorized,
     StaleReference,
     Timeout,
+    Busy,
     DeliveryUnknown,
     NeedsRealInput,
     NotFound,
@@ -29,6 +32,7 @@ impl std::fmt::Display for Error {
             Self::Unavailable => f.write_str("UI Automation is unavailable"),
             Self::Unauthorized => f.write_str("window is no longer authorized"),
             Self::StaleReference => f.write_str("stale or invalid element reference"),
+            Self::Busy => f.write_str("UI Automation workers are busy"),
             Self::Timeout => f.write_str("UI Automation timed out"),
             Self::DeliveryUnknown => f.write_str("UI Automation action delivery is unknown"),
             Self::NeedsRealInput => f.write_str("element requires real input"),
@@ -137,10 +141,10 @@ fn try_classic_post(
     Ok(Some(Delivery::Queued))
 }
 
-/// Share one instance across the daemon. The Windows COM client lives on its own MTA thread.
+/// Share one instance across the daemon. Windows COM clients live on bounded, process-scoped MTA workers.
 pub struct Uia {
     #[cfg(windows)]
-    worker: Option<native::Worker>,
+    workers: workers::Pool<native::Worker>,
 }
 
 impl Default for Uia {
@@ -153,7 +157,7 @@ impl Uia {
     pub fn new() -> Self {
         Self {
             #[cfg(windows)]
-            worker: native::Worker::start().ok(),
+            workers: workers::Pool::new(MAX_WORKERS),
         }
     }
 
@@ -393,8 +397,8 @@ impl Uia {
     ) -> Result<T, Error> {
         #[cfg(windows)]
         {
-            let worker = self.worker.as_ref().ok_or(Error::Unavailable)?;
-            decode(worker.run(window, authorities, request, budget)?).ok_or(Error::Unavailable)
+            decode(self.workers.run(window, authorities, request, budget)?)
+                .ok_or(Error::Unavailable)
         }
         #[cfg(not(windows))]
         {
@@ -423,6 +427,8 @@ fn format_reference(hwnd: usize, path: &[usize], birth: u64, runtime_id: &str) -
     format!("w{hwnd}.{path}@{birth:x}:{runtime_id}")
 }
 
+#[cfg(windows)]
+const MAX_WORKERS: usize = 8;
 const LIMIT: Duration = Duration::from_secs(2);
 
 #[cfg_attr(not(windows), allow(dead_code))]
