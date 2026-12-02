@@ -1,0 +1,418 @@
+#Requires -Version 5.1
+#Requires -RunAsAdministrator
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$PackageDirectory,
+    [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{64}$')][string]$ExpectedInfSha256,
+    [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{64}$')][string]$ExpectedDllSha256,
+    [Parameter(Mandatory)][string]$ProbeExe,
+    [Parameter(Mandatory)][string]$ControlContractExe,
+    [Parameter(Mandatory)][string]$RunDirectory,
+    [Parameter(Mandatory)][string]$KitRoot,
+    [ValidatePattern('^10\.0\.\d+\.\d+$')][string]$KitVersion,
+    [Parameter(Mandatory)][ValidatePattern('^[a-z0-9][a-z0-9_-]{0,14}$')][string]$ExpectedComputerName,
+    [Parameter(Mandatory)][guid]$ExpectedMachineGuid,
+    [Parameter(Mandatory)][ValidatePattern('^(?:[0-9a-f]{12}|(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2})$')][string]$ExpectedMacAddress,
+    [ValidateRange(45, 1200)][int]$TaskWaitSeconds = 420
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$mac = $ExpectedMacAddress -replace '[:-]'
+$machineGuid = $ExpectedMachineGuid.ToString('D')
+if ($ExpectedMachineGuid -eq [guid]::Empty -or $mac -eq '000000000000' -or
+    $env:COMPUTERNAME -ine $ExpectedComputerName -or
+    [guid](Get-ItemPropertyValue -Path 'HKLM:\SOFTWARE\Microsoft\Cryptography' -Name MachineGuid) -ne $ExpectedMachineGuid) {
+    throw 'The host does not match the pinned disposable ARM64 guest.'
+}
+$nics = @(Get-CimInstance Win32_NetworkAdapter | Where-Object {
+    $_.MACAddress -and ($_.MACAddress -replace '[:-]') -ieq $mac
+})
+$computer = Get-CimInstance Win32_ComputerSystem
+$os = Get-CimInstance Win32_OperatingSystem
+if ($nics.Count -ne 1 -or $computer.Manufacturer -notmatch 'QEMU|UTM|Apple' -or
+    $computer.Model -notmatch 'QEMU|UTM|Virtual Machine' -or $os.ProductType -ne 1 -or [int]$os.BuildNumber -lt 26100) {
+    throw 'Expected the pinned QEMU/UTM Windows 11 guest, build 26100 or newer.'
+}
+if ((Confirm-SecureBootUEFI) -ne $false) { throw 'Secure Boot must already be off in this disposable VM.' }
+$nativeSource = Join-Path $PSScriptRoot '..\iddcx-sample\IddSample.Native.cs'
+Add-Type -Path $nativeSource -ReferencedAssemblies 'System.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll'
+if (-not [BackstageE0.Native]::IsNativeArm64() -or ([BackstageE0.Native]::CodeIntegrityOptions() -band 2) -eq 0) {
+    throw 'Run native ARM64 Windows PowerShell on the already TESTSIGN-enabled guest.'
+}
+if (-not $computer.UserName) { throw 'No signed-in console user.' }
+$consoleSid = ([Security.Principal.NTAccount]$computer.UserName).Translate([Security.Principal.SecurityIdentifier])
+$administrators = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+$system = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+
+function New-TrialDirectory([string]$Path, [string]$ConsoleAccess) {
+    $acl = [Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetOwner($administrators)
+    $acl.SetAccessRuleProtection($true, $false)
+    $inheritance = [Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit'
+    foreach ($sid in $administrators, $system) {
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            $sid, 'FullControl', $inheritance, 'None', 'Allow'))
+    }
+    if ($ConsoleAccess) {
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            $consoleSid, $ConsoleAccess, $inheritance, 'None', 'Allow'))
+    }
+    [IO.Directory]::CreateDirectory($Path, $acl) | Out-Null
+}
+
+function Assert-Arm64File([string]$Path) {
+    $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($Path))
+    try {
+        if ($reader.ReadUInt16() -ne 0x5a4d) { throw "Missing DOS header in $Path." }
+        $reader.BaseStream.Position = 0x3c
+        $reader.BaseStream.Position = $reader.ReadUInt32()
+        if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0xaa64) {
+            throw "Expected a native ARM64 PE file at $Path."
+        }
+    } finally { $reader.Dispose() }
+}
+
+function Get-BackstagePackages {
+    Get-WindowsDriver -Online | Where-Object {
+        $_.OriginalFileName -and (Split-Path $_.OriginalFileName -Leaf) -ieq 'BackstageDisplay.inf'
+    }
+}
+function Get-BackstageNodes([object[]]$Devices) {
+    $Devices | Where-Object {
+        $_.InstanceId -like 'ROOT\BACKSTAGEDISPLAY\*' -or
+        ($_.PSObject.Properties['HardwareID'] -and $_.HardwareID -contains 'Root\BackstageDisplay')
+    }
+}
+function Save-Report {
+    $pending = "$reportPath.pending"
+    $report | ConvertTo-Json -Depth 15 | Set-Content -LiteralPath $pending -Encoding UTF8
+    if ([IO.File]::Exists($reportPath)) { [IO.File]::Replace($pending, $reportPath, [NullString]::Value) }
+    else { [IO.File]::Move($pending, $reportPath) }
+}
+function Set-Phase([string]$Phase) {
+    $report.phase = $Phase
+    Save-Report
+}
+function Invoke-LoggedNative([string]$Name, [string]$Program, [string[]]$NativeArguments) {
+    if ($NativeArguments -match '["\r\n]') { throw 'Unexpected character in a native argument.' }
+    $arguments = ($NativeArguments | ForEach-Object { '"' + ($_ -replace '(\\+)$', '$1$1') + '"' }) -join ' '
+    $launch = @{
+        FilePath = $Program
+        ArgumentList = $arguments
+        NoNewWindow = $true
+        Wait = $true
+        PassThru = $true
+        RedirectStandardOutput = Join-Path $protected "$Name.stdout.txt"
+        RedirectStandardError = Join-Path $protected "$Name.stderr.txt"
+    }
+    $process = Start-Process @launch
+    try {
+        if ($process.ExitCode -ne 0) { throw "$Name exited with $($process.ExitCode). See protected evidence." }
+    } finally { $process.Dispose() }
+}
+
+function Assert-StagedOwnership($Entry) {
+    if ($Entry.Driver -notmatch '^oem\d+\.inf$') { throw 'Unexpected OEM INF name.' }
+    $installed = Join-Path $env:windir "INF\$($Entry.Driver)"
+    $installedCat = Join-Path (Split-Path $Entry.OriginalFileName) 'BackstageDisplay.cat'
+    if ((Get-FileHash -LiteralPath $installed).Hash -ine $report.infSha256 -or
+        (Get-FileHash -LiteralPath $installedCat).Hash -ine $report.catalogSha256) {
+        throw "OEM INF $($Entry.Driver) or its catalog differs from this trial."
+    }
+}
+
+function Invoke-ConsolePhase([string]$Phase) {
+    $actionArgs = "-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File ""$worker"" -ConfigPath ""$config"" -Phase $Phase"
+    $action = New-ScheduledTaskAction -Execute $powerShell -Argument $actionArgs
+    $principal = New-ScheduledTaskPrincipal -UserId $consoleSid.Value -LogonType Interactive -RunLevel Limited
+    $taskSettings = @{
+        Hidden = $true
+        ExecutionTimeLimit = New-TimeSpan -Seconds ($TaskWaitSeconds + 15)
+        AllowStartIfOnBatteries = $true
+        DontStopIfGoingOnBatteries = $true
+    }
+    $settings = New-ScheduledTaskSettingsSet @taskSettings
+    $taskName = "$taskPrefix-$Phase"
+    $plannedTasks.Add($taskName)
+    $report.plannedTasks = @($plannedTasks.ToArray())
+    Save-Report
+    Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings | Out-Null
+    Start-ScheduledTask -TaskName $taskName
+    $resultPath = Join-Path $consoleOutput "$Phase.json"
+    $elapsed = [Diagnostics.Stopwatch]::StartNew()
+    while ($elapsed.Elapsed.TotalSeconds -lt $TaskWaitSeconds) {
+        if ((Test-Path -LiteralPath $resultPath -PathType Leaf) -and
+            (Get-ScheduledTask -TaskName $taskName).State -ne 'Running') {
+            $result = Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-Json
+            $report.console[$Phase] = $result
+            Save-Report
+            if (-not $result.ok) { throw "Console phase $Phase failed. $($result.error)" }
+            if ((Get-ScheduledTaskInfo -TaskName $taskName).LastTaskResult -ne 0) {
+                throw "Console phase $Phase returned a nonzero task result."
+            }
+            return $result
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    $taskInfo = Get-ScheduledTaskInfo -TaskName $taskName
+    throw "Console phase $Phase timed out. Last task result $($taskInfo.LastTaskResult)."
+}
+
+function Remove-OwnedTask([string]$Name) {
+    $task = Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue
+    if (-not $task) { return }
+    if ($task.TaskPath -ne '\' -or @($task.Actions).Count -ne 1 -or
+        $task.Actions[0].Execute -ine $powerShell -or
+        -not $task.Actions[0].Arguments.Contains('"' + $config + '"')) {
+        throw "Refusing to remove an unrelated scheduled task named $Name."
+    }
+    if ($task.State -eq 'Running' -or $task.State -eq 'Queued') { Stop-ScheduledTask -InputObject $task }
+    Unregister-ScheduledTask -InputObject $task -Confirm:$false
+    if (Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue) { throw "Task $Name remains registered." }
+}
+
+function Invoke-Cleanup([string]$Name, [scriptblock]$Action) {
+    try { & $Action }
+    catch { $report.cleanupErrors += "$Name failed. $($_.ToString())" }
+}
+
+$package = (Resolve-Path -LiteralPath $PackageDirectory).Path
+$sourceInf = Join-Path $package 'BackstageDisplay.inf'
+$sourceDll = Join-Path $package 'BackstageDisplay.dll'
+$probeSource = (Resolve-Path -LiteralPath $ProbeExe).Path
+$contractSource = (Resolve-Path -LiteralPath $ControlContractExe).Path
+foreach ($path in $sourceDll, $probeSource, $contractSource) { Assert-Arm64File $path }
+if ((Get-FileHash -LiteralPath $sourceInf).Hash -ine $ExpectedInfSha256 -or
+    (Get-FileHash -LiteralPath $sourceDll).Hash -ine $ExpectedDllSha256 -or
+    (Get-AuthenticodeSignature -LiteralPath $sourceDll).Status -ne 'NotSigned') {
+    throw 'Expected the pinned unsigned Backstage INF and ARM64 DLL.'
+}
+$kitBin = Join-Path (Resolve-Path -LiteralPath $KitRoot).Path 'bin'
+if (-not $KitVersion) {
+    $KitVersion = Get-ChildItem -LiteralPath $kitBin -Directory |
+        Where-Object Name -Match '^10\.0\.\d+\.\d+$' | Sort-Object { [version]$_.Name } -Descending |
+        Select-Object -First 1 -ExpandProperty Name
+}
+if (-not $KitVersion) { throw "No Windows kit version in $kitBin." }
+$kitBin = Join-Path $kitBin $KitVersion
+$signTool = 'arm64', 'x64', 'x86' | ForEach-Object { Join-Path $kitBin "$_\signtool.exe" } |
+    Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+$inf2Cat = 'x64', 'x86', 'arm64' | ForEach-Object { Join-Path $kitBin "$_\Inf2Cat.exe" } |
+    Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+if (-not $signTool -or -not $inf2Cat) { throw "SignTool and Inf2Cat are required under $kitBin." }
+
+$run = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RunDirectory)
+if ($run -match '["\r\n]' -or (Test-Path -LiteralPath $run)) {
+    throw 'Set RunDirectory to a new local evidence directory.'
+}
+$parentDirectory = Get-Item -LiteralPath (Split-Path $run)
+if (-not $parentDirectory.PSIsContainer -or $parentDirectory.PSDrive.Name -ne $env:SystemDrive.TrimEnd(':')) {
+    throw 'The evidence parent must exist on the system drive.'
+}
+for ($ancestor = $parentDirectory; $ancestor; $ancestor = $ancestor.Parent) {
+    if ($ancestor.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Evidence paths cannot traverse reparse points.' }
+}
+
+$runId = [guid]::NewGuid().ToString('N')
+$taskPrefix = "Backstage ARM E2 $runId"
+$plannedTasks = [Collections.Generic.List[string]]::new()
+$protected = Join-Path $run 'protected'
+$consoleOutput = Join-Path $run 'console'
+$inputs = Join-Path $run 'inputs'
+$worker = Join-Path $inputs 'Run-ArmE2Console.ps1'
+$config = Join-Path $inputs 'config.json'
+$probe = Join-Path $inputs 'backstage-display-probe.exe'
+$nodeProbe = Join-Path $protected 'node-probe.exe'
+$nodeMarker = Join-Path $protected 'ws2-root-ownership.txt'
+$nodePending = Join-Path $protected 'ws2-root-registration-pending.txt'
+$instance = 'ROOT\BACKSTAGEDISPLAY\0000'
+$powerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+$pnputil = Join-Path $env:SystemRoot 'System32\pnputil.exe'
+$reportPath = Join-Path $protected 'result.json'
+$report = [ordered]@{
+    ok = $false; phase = 'preflight'; runId = $runId; platform = 'ARM64'; kitVersion = $KitVersion
+    expectedComputer = $ExpectedComputerName; expectedGuid = $machineGuid; expectedMac = $mac
+    infSha256 = $ExpectedInfSha256; unsignedDllSha256 = $ExpectedDllSha256; catalogSha256 = $null
+    signedDllSha256 = $null; certificate = $null; publishedInf = $null; instance = $instance
+    plannedTasks = @(); console = [ordered]@{}; baselinePnp = @(); restoredPnp = @()
+    error = $null; cleanupErrors = @()
+}
+$stageAttempted = $false
+$success = $false
+$storePaths = 'CurrentUser\My', 'LocalMachine\Root', 'LocalMachine\TrustedPublisher'
+$mutex = [Threading.Mutex]::new($false, 'Global\Backstage-E2-Arm64')
+try { $ownsMutex = $mutex.WaitOne(0) }
+catch [Threading.AbandonedMutexException] { $ownsMutex = $true }
+if (-not $ownsMutex) { $mutex.Dispose(); throw 'An ARM64 E2 trial is already running.' }
+
+try {
+    $deviceInventory = @(Get-PnpDevice)
+    if (@(Get-BackstageNodes $deviceInventory).Count -or @(Get-BackstagePackages).Count) {
+        throw 'A Backstage devnode or staged package already exists.'
+    }
+    if (Test-Path -LiteralPath $run) { throw 'The evidence directory already exists.' }
+    New-TrialDirectory $run 'ReadAndExecute'
+    New-TrialDirectory $protected ''
+    New-TrialDirectory $inputs 'ReadAndExecute'
+    New-TrialDirectory $consoleOutput 'Modify'
+    $report.baselinePnp = @(Get-PnpDevice -PresentOnly | Sort-Object InstanceId |
+        Select-Object InstanceId, Status)
+    Save-Report
+    Copy-Item -LiteralPath $nativeSource -Destination $inputs
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Run-ArmE2Console.ps1') -Destination $worker
+    Copy-Item -LiteralPath $probeSource -Destination $probe
+    Copy-Item -LiteralPath $probeSource -Destination $nodeProbe
+    Copy-Item -LiteralPath $contractSource -Destination (Join-Path $inputs 'control-contract.exe')
+    [ordered]@{
+        output = $consoleOutput; consoleSid = $consoleSid.Value
+        computer = $ExpectedComputerName; machineGuid = $machineGuid; mac = $mac
+    } | ConvertTo-Json | Set-Content -LiteralPath $config -Encoding UTF8
+    $baseline = Invoke-ConsolePhase 'Baseline'
+
+    Set-Phase 'sign'
+    $signing = Join-Path $protected 'package'
+    New-Item -Path $signing -ItemType Directory | Out-Null
+    $inf = Join-Path $signing 'BackstageDisplay.inf'
+    $dll = Join-Path $signing 'BackstageDisplay.dll'
+    $cat = Join-Path $signing 'BackstageDisplay.cat'
+    Copy-Item -LiteralPath $sourceInf, $sourceDll -Destination $signing
+    if ((Get-FileHash -LiteralPath $inf).Hash -ine $ExpectedInfSha256 -or
+        (Get-FileHash -LiteralPath $dll).Hash -ine $ExpectedDllSha256) { throw 'Copied package changed.' }
+    $certParams = @{
+        Type = 'CodeSigningCert'; Subject = "CN=Backstage ARM E2 $runId"
+        CertStoreLocation = 'Cert:\CurrentUser\My'; KeyExportPolicy = 'NonExportable'
+        HashAlgorithm = 'SHA256'; NotAfter = (Get-Date).AddDays(2)
+    }
+    $cert = New-SelfSignedCertificate @certParams
+    $report.certificate = $cert.Thumbprint
+    Save-Report
+    Invoke-LoggedNative 'sign-dll' $signTool @('sign', '/fd', 'SHA256', '/sha1', $report.certificate, $dll)
+    Invoke-LoggedNative 'make-catalog' $inf2Cat @("/driver:$signing", '/os:10_GE_ARM64', '/uselocaltime')
+    Invoke-LoggedNative 'sign-catalog' $signTool @('sign', '/fd', 'SHA256', '/sha1', $report.certificate, $cat)
+    $cer = Join-Path $protected 'trial-public.cer'
+    Export-Certificate -Cert $cert -FilePath $cer | Out-Null
+    foreach ($store in 'Root', 'TrustedPublisher') {
+        Import-Certificate -FilePath $cer -CertStoreLocation "Cert:\LocalMachine\$store" | Out-Null
+    }
+    Invoke-LoggedNative 'verify-catalog' $signTool @('verify', '/pa', $cat)
+    Invoke-LoggedNative 'verify-inf-member' $signTool @('verify', '/pa', '/c', $cat, $inf)
+    Invoke-LoggedNative 'verify-dll-member' $signTool @('verify', '/pa', '/c', $cat, $dll)
+    foreach ($file in $dll, $cat) {
+        $signature = Get-AuthenticodeSignature -LiteralPath $file
+        if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ine $report.certificate) {
+            throw "Signed file $file did not verify with this trial's certificate."
+        }
+    }
+    $keyEntry = "Cert:\CurrentUser\My\$($report.certificate)"
+    Remove-Item -LiteralPath $keyEntry -DeleteKey
+    if (Test-Path -LiteralPath $keyEntry) { throw 'The trial signing key still exists.' }
+    $report.catalogSha256 = (Get-FileHash -LiteralPath $cat).Hash
+    $report.signedDllSha256 = (Get-FileHash -LiteralPath $dll).Hash
+    Set-Phase 'stage'
+    $stageAttempted = $true
+    $report.publishedInf = [BackstageE0.Native]::StagePackage($inf)
+    Save-Report
+    $staged = @(Get-BackstagePackages | Where-Object Driver -eq $report.publishedInf)
+    if ($staged.Count -ne 1) { throw 'Cannot locate the exact staged trial package.' }
+    Assert-StagedOwnership $staged[0]
+
+    Set-Phase 'node-create'
+    $pins = @($ExpectedComputerName, $machineGuid, $mac, $protected, $report.publishedInf)
+    Invoke-LoggedNative 'node-create' $nodeProbe (@('node-create') + $pins)
+    $binding = Get-PnpDeviceProperty -InstanceId $instance -KeyName DEVPKEY_Device_DriverInfPath
+    $problem = Get-PnpDeviceProperty -InstanceId $instance -KeyName DEVPKEY_Device_ProblemCode
+    $report.binding = [ordered]@{ inf = $binding.Data; problem = $problem.Data }
+    if ($binding.Data -ine $report.publishedInf -or $problem.Data -ne 0) {
+        throw 'The exact trial node did not start with the staged trial package.'
+    }
+
+    Set-Phase 'exercise'
+    $null = Invoke-ConsolePhase 'Exercise'
+    $success = $true
+} catch {
+    $report.error = $_.ToString()
+} finally {
+    if (Test-Path -LiteralPath $reportPath) {
+        Invoke-Cleanup 'Journal cleanup' { Set-Phase 'cleanup' }
+        foreach ($name in $plannedTasks.ToArray()) {
+            Invoke-Cleanup "Remove scheduled task $name" { Remove-OwnedTask $name }
+        }
+        $registrationRecords = @($nodeMarker, $nodePending)
+        if (Test-Path -LiteralPath $registrationRecords -PathType Leaf | Where-Object { $_ }) {
+            Invoke-Cleanup 'Remove owned devnode' {
+                if ($report.publishedInf -notmatch '^oem\d+\.inf$') { throw 'No pinned published INF for removal.' }
+                $pins = @($ExpectedComputerName, $machineGuid, $mac, $protected, $report.publishedInf)
+                Invoke-LoggedNative 'node-remove' $nodeProbe (@('node-remove') + $pins)
+                if (Test-Path -LiteralPath $registrationRecords | Where-Object { $_ }) {
+                    throw 'A native registration record remains.'
+                }
+            }
+        }
+        if ($stageAttempted) {
+            Invoke-Cleanup 'Remove owned driver package' {
+                if ((Test-Path -LiteralPath $registrationRecords | Where-Object { $_ }) -or
+                    @(Get-BackstageNodes @(Get-PnpDevice)).Count) {
+                    throw 'A Backstage devnode or registration record remains. Inspect the protected evidence before removal.'
+                }
+                $entries = @(Get-BackstagePackages)
+                if ($entries.Count -gt 1) { throw 'More than one Backstage package is present.' }
+                if ($entries.Count -eq 1) {
+                    Assert-StagedOwnership $entries[0]
+                    if ($report.publishedInf -and $entries[0].Driver -ine $report.publishedInf) {
+                        throw 'Staged package number changed.'
+                    }
+                    $report.publishedInf = $entries[0].Driver
+                    Save-Report
+                    Invoke-LoggedNative 'delete-package' $pnputil @('/delete-driver', $report.publishedInf)
+                }
+                if (@(Get-BackstagePackages).Count) { throw 'A Backstage package remains staged.' }
+            }
+        }
+        if ($report.certificate) {
+            foreach ($store in $storePaths) {
+                Invoke-Cleanup "Remove trial certificate from $store" {
+                    $entry = "Cert:\$store\$($report.certificate)"
+                    if (Test-Path -LiteralPath $entry) {
+                        if ($store -eq 'CurrentUser\My') { Remove-Item -LiteralPath $entry -DeleteKey }
+                        else { Remove-Item -LiteralPath $entry }
+                    }
+                    if (Test-Path -LiteralPath $entry) { throw 'The trial certificate remains.' }
+                }
+            }
+        }
+        if ($stageAttempted) {
+            Invoke-Cleanup 'Verify PnP baseline' {
+                $deadline = [DateTime]::UtcNow.AddSeconds(20)
+                do {
+                    $remaining = @(Get-BackstageNodes @(Get-PnpDevice))
+                    $report.restoredPnp = @(Get-PnpDevice -PresentOnly | Sort-Object InstanceId |
+                        Select-Object InstanceId, Status)
+                    if (-not $remaining.Count -and
+                        ($report.baselinePnp | ConvertTo-Json -Compress) -ceq ($report.restoredPnp | ConvertTo-Json -Compress)) {
+                        break
+                    }
+                    if ([DateTime]::UtcNow -ge $deadline) { throw 'The original present PnP inventory was not restored.' }
+                    Start-Sleep -Milliseconds 500
+                } while ($true)
+            }
+            Invoke-Cleanup 'Verify console topology baseline' {
+                $restored = Invoke-ConsolePhase 'Restored'
+                if (($baseline.targets | ConvertTo-Json -Depth 5 -Compress) -cne
+                    ($restored.targets | ConvertTo-Json -Depth 5 -Compress)) {
+                    throw 'The original active console topology was not restored.'
+                }
+            }
+            Invoke-Cleanup 'Remove the restored-state task' { Remove-OwnedTask "$taskPrefix-Restored" }
+        }
+        $report.ok = $success -and -not $report.cleanupErrors.Count
+        $report.phase = 'complete'
+        try { Save-Report }
+        finally { Write-Host "ARM64 E2 evidence: $reportPath" }
+    }
+    $mutex.ReleaseMutex()
+    $mutex.Dispose()
+}
+if (-not $report.ok) {
+    throw (@($report.error) + @($report.cleanupErrors) -join [Environment]::NewLine)
+}
