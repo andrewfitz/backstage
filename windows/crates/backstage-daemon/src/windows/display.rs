@@ -230,14 +230,19 @@ impl DisplayBackend {
         bounds: Monitor,
         version: (u64, u64),
     ) -> BackendResult<()> {
+        let console = self.host.console_version();
         if !(self.host.health()?.allows_pixels()
             && self.host.monitor(slot)? == bounds
-            && self.host.display_version(slot)? == version)
+            && self.host.display_version(slot)? == version
+            && self.host.console_version() == console)
         {
             return Err(suspended());
         }
         let state = self.state()?;
         if !state.pixels_available()
+            || state
+                .console_version
+                .is_some_and(|observed| observed != console)
             || !state.slots.get(&slot).is_some_and(|display| {
                 display.plugged && display.bounds == bounds && display.version == Some(version)
             })
@@ -477,7 +482,6 @@ impl DisplayBackend {
     }
 
     fn show(&self, id: ProcessIdentity) -> BackendResult<Value> {
-        let user_monitor = self.host.user_monitor()?;
         let mut transfer = self.transfer_app(id)?;
         let app = transfer.app();
         if !app.native.live() {
@@ -486,7 +490,7 @@ impl DisplayBackend {
                 id.pid
             )));
         }
-        app.show(user_monitor)?;
+        app.show(self.host.as_ref())?;
         self.state()?.auto_send.exempt_process(id);
         transfer.discard();
         Ok(json!({"ok": true, "pid": id.pid, "mode": "display", "taskbar": "restored"}))
@@ -763,7 +767,7 @@ impl Backend for DisplayBackend {
             let mut transfer = self.transfer_app(id)?;
             let app = transfer.app();
             if app.owner == AppOwner::User && app.native.live() {
-                app.show(self.host.user_monitor()?)?;
+                app.show(self.host.as_ref())?;
             } else {
                 app.finished()?;
             }
@@ -803,11 +807,11 @@ impl DisplayBackend {
 }
 
 impl DisplayApp {
-    fn show(&mut self, monitor: Monitor) -> BackendResult<()> {
+    fn show(&mut self, host: &dyn DisplayHost) -> BackendResult<()> {
         match &mut self.native {
             NativeApp::Job(job) => {
                 job.show(
-                    monitor,
+                    host.user_monitor()?,
                     self.audio
                         .as_mut()
                         .map(|audio| audio as &mut dyn ReleaseEffects),
