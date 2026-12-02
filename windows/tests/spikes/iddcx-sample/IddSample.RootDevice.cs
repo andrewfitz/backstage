@@ -103,6 +103,11 @@ namespace BackstageE0
 
         public void Open(string publishedInf)
         {
+            Open(publishedInf, null);
+        }
+
+        public void Open(string publishedInf, Action<string> recordOwnership)
+        {
             if (Stage != "not called")
                 throw new InvalidOperationException("This root device instance has already been used.");
 
@@ -125,6 +130,11 @@ namespace BackstageE0
                 Check(SetupDiCreateDeviceInfo(list, RequestedInstance, ref displayClass,
                     "Backstage E0 Microsoft IddCx root sample", IntPtr.Zero, 0, ref device));
                 OwnsCandidate = true;
+                if (recordOwnership != null)
+                {
+                    Stage = "record exact root device ownership";
+                    recordOwnership(RequestedInstance);
+                }
                 byte[] hardwareIds = Encoding.Unicode.GetBytes(HardwareId + "\0\0");
                 Stage = "SetupDiSetDeviceRegistryProperty (hardware ID)";
                 Check(SetupDiSetDeviceRegistryProperty(list, ref device, HardwareIdProperty, hardwareIds,

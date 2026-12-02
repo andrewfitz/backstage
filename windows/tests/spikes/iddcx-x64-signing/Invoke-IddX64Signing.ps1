@@ -12,6 +12,7 @@ param(
     [string]$PackageDirectory,
     [string]$KitRoot,
     [datetime]$CertificateExpiry,
+    [ValidateSet('Software', 'Root')][string]$Enumeration,
     [ValidateRange(5, 120)][int]$FrameWaitSeconds = 15,
     [switch]$RetainForExpiry,
     [switch]$RequireMemoryIntegrity
@@ -79,6 +80,19 @@ function Save-State {
     else { [IO.File]::Move($temporary, $statePath) }
 }
 
+function Initialize-TrialEnumeration {
+    param($TrialState, [string]$Requested)
+
+    # Trials prepared before root enumeration always used a software device.
+    if (-not $TrialState.PSObject.Properties['enumeration']) {
+        $TrialState | Add-Member -NotePropertyName enumeration -NotePropertyValue 'Software'
+    }
+    if ($TrialState.enumeration -notin 'Software', 'Root') { throw 'The trial records an invalid enumeration method.' }
+    if ($Requested -and $Requested -ne $TrialState.enumeration) {
+        throw "This trial was prepared for $($TrialState.enumeration) enumeration. Use the recorded method or prepare a fresh trial."
+    }
+}
+
 function Staged-Samples {
     Get-WindowsDriver -Online | Where-Object {
         $_.OriginalFileName -and (Split-Path $_.OriginalFileName -Leaf) -ieq 'IddSampleDriver.inf'
@@ -115,7 +129,11 @@ function Remove-TrialPackage {
 
 function Remove-TrialDevice {
     if (-not $state.deviceInstance) { return }
-    Remove-SamplePnpInstance -InstanceId $state.deviceInstance
+    if ($state.enumeration -eq 'Root') {
+        Remove-RootSamplePnpInstance -InstanceId $state.deviceInstance
+    } else {
+        Remove-SamplePnpInstance -InstanceId $state.deviceInstance
+    }
     $state.deviceInstance = $null
     Save-State
 }
@@ -205,6 +223,7 @@ try {
         Copy-Item -LiteralPath (Join-Path $PackageDirectory 'LICENSE.Microsoft.txt') -Destination $trial
         $state = [ordered]@{
             revision = $revision
+            enumeration = if ($Enumeration) { $Enumeration } else { 'Software' }
             kit = $build.kitBuild
             thumbprint = $testKey.Thumbprint
             endsUtcTicks = $testKey.NotAfter.ToUniversalTime().Ticks
@@ -228,6 +247,7 @@ try {
         $state.machineGuid -ne $ExpectedMachineGuid.ToString() -or $state.mac -ne $expectedMac) {
         throw 'Trial metadata does not identify this approved guest and stock sample.'
     }
+    Initialize-TrialEnumeration -TrialState $state -Requested $Enumeration
     $certificate = [Security.Cryptography.X509Certificates.X509Certificate2]::new($certificatePath)
     if ($certificate.Thumbprint -ne $state.thumbprint -or $certificate.Subject -notmatch '^CN=Backstage E1 IddCx ' -or
         $certificate.NotAfter.ToUniversalTime().Ticks -ne $state.endsUtcTicks) {
@@ -298,7 +318,12 @@ try {
         $_.HardwareID -icontains 'IddSampleDriver' -or $_.HardwareID -icontains 'ROOT\IddSampleDriver'
     })
     if ($present.Count) { throw 'A sample device is already present.' }
-    $previousInstances = @(Get-SamplePnpInstances | Select-Object -ExpandProperty InstanceId)
+    if ($state.enumeration -eq 'Root') {
+        Add-Type -Path (Join-Path $sampleProbeDirectory 'IddSample.RootDevice.cs') -ReferencedAssemblies 'System.dll'
+        $previousInstances = @(Get-RootSamplePnpInstances | Select-Object -ExpandProperty InstanceId)
+    } else {
+        $previousInstances = @(Get-SamplePnpInstances | Select-Object -ExpandProperty InstanceId)
+    }
 
     $run = Join-Path $trial "$Mode-$([guid]::NewGuid().ToString('N'))"
     $captureDirectory = Join-Path $run 'capture'
@@ -312,6 +337,7 @@ try {
         ok = $false
         phase = 'signerTrust'
         mode = $Mode
+        enumeration = $state.enumeration
         secureBoot = $secureBoot
         testSigning = $testSigning
         codeIntegrityOptions = $integrity
@@ -335,7 +361,7 @@ try {
         } catch { $result.defenderError = $_.Exception.Message }
     }
 
-    $device = $null
+    $device = $rootDevice = $null
     $cleanupStores = [Collections.Generic.List[string]]::new()
     $keepTrustForReinstall = $false
     $captureOn = $debugOn = $false
@@ -373,15 +399,28 @@ try {
         New-ItemProperty -LiteralPath $graphicsKey -Name IddCxDebugCtrl -PropertyType DWord -Value 0x2200 | Out-Null
         $debugOn = $true
 
-        $device = [BackstageE0.SampleDevice]::new()
-        $device.Open()
-        $state.deviceInstance = Resolve-NewSamplePnpInstance -Device $device -PreviousInstances $previousInstances
-        Save-State
-        $result.device = $device.InstanceId
+        if ($state.enumeration -eq 'Root') {
+            $rootDevice = [BackstageE0.RootSampleDevice]::new()
+            Assert-NewRootSamplePnpInstance -InstanceId $rootDevice.RequestedInstance -PreviousInstances $previousInstances
+            $installedInf = Join-Path $env:windir "INF\$($state.publishedInf)"
+            $rootDevice.Open($installedInf, [Action[string]]{
+                param([string]$OwnedInstance)
+
+                # SetupAPI has successfully created this exact ID but has yet to register it.
+                $state.deviceInstance = $OwnedInstance
+                Save-State
+            })
+        } else {
+            $device = [BackstageE0.SampleDevice]::new()
+            $device.Open()
+            $state.deviceInstance = Resolve-NewSamplePnpInstance -Device $device -PreviousInstances $previousInstances
+            Save-State
+        }
+        $result.device = $state.deviceInstance
         $deadline = [DateTime]::UtcNow.AddSeconds(20)
         do {
-            $deviceInf = Get-PnpDeviceProperty -InstanceId $device.InstanceId -KeyName DEVPKEY_Device_DriverInfPath -ErrorAction SilentlyContinue
-            $problem = Get-PnpDeviceProperty -InstanceId $device.InstanceId -KeyName DEVPKEY_Device_ProblemCode -ErrorAction SilentlyContinue
+            $deviceInf = Get-PnpDeviceProperty -InstanceId $result.device -KeyName DEVPKEY_Device_DriverInfPath -ErrorAction SilentlyContinue
+            $problem = Get-PnpDeviceProperty -InstanceId $result.device -KeyName DEVPKEY_Device_ProblemCode -ErrorAction SilentlyContinue
             $ready = $deviceInf -and $deviceInf.Data -eq $state.publishedInf -and $problem -and $problem.Data -eq 0
             if (-not $ready) { Start-Sleep -Milliseconds 250 }
         } while (-not $ready -and [DateTime]::UtcNow -lt $deadline)
@@ -391,7 +430,7 @@ try {
         }
 
         $result.phase = 'capture'
-        Test-Frames $device.InstanceId $captureDirectory
+        Test-Frames $result.device $captureDirectory
         $result.phase = 'verified'
         $result.ok = $true
     } catch {
@@ -420,11 +459,18 @@ try {
                 } catch { $result.cleanupErrors += $_.Exception.Message }
             }
         }
+        if ($rootDevice) {
+            $result.deviceCreation = Get-RootSampleDeviceCreation $rootDevice
+            if ($rootDevice.OwnsCandidate) {
+                $result.device = $rootDevice.RequestedInstance
+                $state.deviceInstance = $rootDevice.RequestedInstance
+            }
+        }
         $keepPackageForExpiry = $RetainForExpiry -and $result.ok -and -not $result.cleanupErrors.Count
         $keepTrustForReinstall = $keepTrustForReinstall -and -not $result.cleanupErrors.Count
         $result.cleanupErrors += @(Invoke-TrialCleanup -Stores $cleanupStores `
             -KeepPackageForExpiry:$keepPackageForExpiry -KeepTrustForReinstall:$keepTrustForReinstall)
-        if ($device) {
+        if ($device -or $rootDevice) {
             try { Wait-RestoredDisplayTopology -Baseline $baseline -Report $result }
             catch {
                 $result.cleanupErrors += $_.Exception.Message
