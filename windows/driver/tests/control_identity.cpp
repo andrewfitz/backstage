@@ -6,7 +6,19 @@
 int main()
 {
     using backstage::ControlIdentity;
+    using backstage::IsInteractiveControlSession;
     using backstage::SameControlIdentity;
+
+    assert(IsInteractiveControlSession(BSD_NO_CONSOLE_SESSION, 2, true));
+    assert(IsInteractiveControlSession(2, 2, true));
+    assert(!IsInteractiveControlSession(3, 2, true));
+    assert(!IsInteractiveControlSession(0, 2, true));
+    assert(!IsInteractiveControlSession(0, 0, true));
+    assert(!IsInteractiveControlSession(BSD_NO_CONSOLE_SESSION, 0, true));
+    assert(!IsInteractiveControlSession(BSD_NO_CONSOLE_SESSION, BSD_NO_CONSOLE_SESSION, true));
+    assert(!IsInteractiveControlSession(2, BSD_NO_CONSOLE_SESSION, true));
+    assert(!IsInteractiveControlSession(BSD_NO_CONSOLE_SESSION, 2, false));
+    assert(!IsInteractiveControlSession(2, 2, false));
 
     const ControlIdentity owner{
         {1, 1, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0}, 12, 2, 0xbd932f, 4

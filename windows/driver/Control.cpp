@@ -15,6 +15,7 @@ constexpr GUID ControlInterface{
 using backstage::ControlIdentity;
 using backstage::ControlAdmission;
 using backstage::ControlSlot;
+using backstage::IsInteractiveControlSession;
 using backstage::SameControlIdentity;
 using backstage::SlotPhase;
 static_assert(ControlIdentity::MaxSidSize == SECURITY_MAX_SID_SIZE);
@@ -132,11 +133,17 @@ bool IsInteractive(HANDLE token)
         CheckTokenMembership(token, interactive, &member) && member;
 }
 
+struct CallerInspection {
+    uint32_t processSession;
+    ControlIdentity identity;
+};
+
 EVT_WDF_REQUEST_IMPERSONATE InspectCaller;
 _Use_decl_annotations_
 void InspectCaller(WDFREQUEST, void* context)
 {
-    auto& caller = *static_cast<ControlIdentity*>(context);
+    auto& inspection = *static_cast<CallerInspection*>(context);
+    auto& caller = inspection.identity;
     HANDLE token = nullptr;
     if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token)) {
         return;
@@ -150,8 +157,8 @@ void InspectCaller(WDFREQUEST, void* context)
     DWORD session = BSD_NO_CONSOLE_SESSION;
     if (GetTokenInformation(token, TokenIntegrityLevel, &integrity, sizeof(integrity), &length) &&
         GetTokenInformation(token, TokenSessionId, &session, sizeof(session), &length) &&
-        session == caller.session && IsValidSid(integrity.label.Label.Sid) &&
-        IsInteractive(token)) {
+        IsValidSid(integrity.label.Label.Sid) &&
+        IsInteractiveControlSession(inspection.processSession, session, IsInteractive(token))) {
         auto sid = integrity.label.Label.Sid;
         BYTE count = *GetSidSubAuthorityCount(sid);
         SID_IDENTIFIER_AUTHORITY authority = SECURITY_MANDATORY_LABEL_AUTHORITY;
@@ -170,6 +177,7 @@ void InspectCaller(WDFREQUEST, void* context)
                 DWORD sidSize = GetLengthSid(principal.user.User.Sid);
                 if (sidSize <= sizeof(caller.sid) &&
                     CopySid(static_cast<DWORD>(sizeof(caller.sid)), caller.sid, principal.user.User.Sid)) {
+                    caller.session = session;
                     caller.logonLow = statistics.AuthenticationId.LowPart;
                     caller.logonHigh = statistics.AuthenticationId.HighPart;
                     caller.sidSize = sidSize;
@@ -190,20 +198,19 @@ uint32_t RequestSession(WDFREQUEST request)
     return BSD_NO_CONSOLE_SESSION;
 }
 
-ControlIdentity Authenticate(WDFREQUEST request, uint32_t session)
+ControlIdentity Authenticate(WDFREQUEST request, uint32_t processSession)
 {
-    ControlIdentity caller{};
-    if (WdfRequestGetRequestorMode(request) != UserMode) {
-        return caller;
+    if (WdfRequestGetRequestorMode(request) != UserMode || processSession == 0) {
+        return {};
     }
-    if (session != 0 && session != BSD_NO_CONSOLE_SESSION) {
-        caller.session = session;
-        NTSTATUS status = WdfRequestImpersonate(request, SecurityIdentification, InspectCaller, &caller);
-        if (!NT_SUCCESS(status)) {
-            return {};
-        }
+    // UMDF can deliver a request without process-side session information.
+    // The impersonated token supplies the session and must agree when both are available.
+    CallerInspection inspection{processSession, {}};
+    NTSTATUS status = WdfRequestImpersonate(request, SecurityIdentification, InspectCaller, &inspection);
+    if (!NT_SUCCESS(status)) {
+        return {};
     }
-    return caller;
+    return inspection.identity;
 }
 
 bool SameLease(const BSD_LEASE& first, const BSD_LEASE& second)
