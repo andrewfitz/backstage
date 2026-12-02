@@ -47,8 +47,13 @@ pub fn forward(argv: Vec<String>, args: &Args) -> CliResult<i32> {
         Ok(client) => client,
         Err(error) if error.kind() == io::ErrorKind::NotFound => match args.command.as_str() {
             "launch" | "start" => {
-                startup::activate(&home, &exe)?;
-                wait_for_daemon(&home.path, &exe)?
+                let attempt = startup::activate(&home, &exe)?;
+                match wait_for_daemon(&home.path, &exe) {
+                    Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                        return Err(attempt.diagnostic().unwrap_or(error).into());
+                    }
+                    result => result?,
+                }
             }
             _ => return without_daemon(&args.command, &home, &session),
         },

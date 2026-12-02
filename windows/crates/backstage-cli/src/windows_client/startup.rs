@@ -1,7 +1,9 @@
 use crate::offline::Home;
+use serde::Deserialize;
 use std::{
     ffi::{OsString, c_void},
-    io,
+    fs::{self, File},
+    io::{self, Read},
     os::windows::{
         ffi::OsStringExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -10,6 +12,7 @@ use std::{
     path::{Path, PathBuf},
     process::{self, Command, Stdio},
     ptr,
+    time::SystemTime,
 };
 use windows_sys::Win32::{
     Foundation::{HANDLE, MAX_PATH},
@@ -24,7 +27,7 @@ use windows_sys::Win32::{
     },
 };
 
-pub fn activate(home: &Home, exe: &Path) -> io::Result<()> {
+pub fn activate(home: &Home, exe: &Path) -> io::Result<StartupAttempt> {
     if !exe.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -44,11 +47,13 @@ pub fn activate(home: &Home, exe: &Path) -> io::Result<()> {
     if unsafe { ProcessIdToSessionId(process::id(), &mut session) } == 0 {
         return Err(io::Error::last_os_error());
     }
+    let environment = UserEnvironment::new(token.as_raw_handle())?;
+    let attempt = StartupAttempt::new(&home.path);
     if session == 0 || backstage_ipc::process_is_elevated()? {
-        return activate_task(home);
+        activate_task(home, &environment)?;
+        return Ok(attempt);
     }
 
-    let environment = UserEnvironment::new(token.as_raw_handle())?;
     let mut command = detached(exe);
     command
         .env_clear()
@@ -58,7 +63,60 @@ pub fn activate(home: &Home, exe: &Path) -> io::Result<()> {
         command.arg("--home").arg(&home.path);
     }
     command.spawn()?;
-    Ok(())
+    Ok(attempt)
+}
+
+pub struct StartupAttempt {
+    marker: PathBuf,
+    started: Option<SystemTime>,
+}
+
+#[derive(Deserialize)]
+struct StartupFailure {
+    ok: bool,
+    code: String,
+}
+
+impl StartupAttempt {
+    fn new(home: &Path) -> Self {
+        let marker = home.join("startup-error.json");
+        let cleared = match fs::remove_file(&marker) {
+            Ok(()) => true,
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        };
+        Self {
+            marker,
+            started: cleared.then(SystemTime::now),
+        }
+    }
+
+    pub fn diagnostic(self) -> Option<io::Error> {
+        // Consult the marker only after connection timeout. Its fixed code is a hint
+        // and cannot authenticate the endpoint or supply arbitrary output.
+        let started = self.started?;
+        let file = File::open(&self.marker).ok()?;
+        let metadata = file.metadata().ok()?;
+        if !metadata.is_file() || metadata.modified().ok()? < started {
+            return None;
+        }
+        let mut data = Vec::new();
+        const MARKER_LIMIT: u64 = 4096;
+        file.take(MARKER_LIMIT + 1).read_to_end(&mut data).ok()?;
+        if data.len() as u64 > MARKER_LIMIT {
+            return None;
+        }
+        let failure: StartupFailure = serde_json::from_slice(&data).ok()?;
+        let message = match (failure.ok, failure.code.as_str()) {
+            (false, "elevated-task") => {
+                "the Backstage daemon task received an elevated token. Sign in to an unelevated Windows desktop and start Backstage there."
+            }
+            (false, "no-interactive-desktop") => {
+                "the Backstage daemon task could not reach an interactive desktop. Sign in to the same Windows account and start Backstage there."
+            }
+            _ => return None,
+        };
+        Some(io::Error::new(io::ErrorKind::PermissionDenied, message))
+    }
 }
 
 fn current_token() -> io::Result<OwnedHandle> {
@@ -78,12 +136,13 @@ fn current_token() -> io::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(token) })
 }
 
-fn activate_task(home: &Home) -> io::Result<()> {
+fn activate_task(home: &Home, environment: &UserEnvironment) -> io::Result<()> {
     let system = system_directory()?;
     let scheduler = system.join("schtasks.exe");
     let name = backstage_ipc::daemon_task_name(&home.path, home.is_default)?;
     let status = detached(&scheduler)
         .env_clear()
+        .envs(environment.entries())
         .current_dir(system)
         .args(["/Run", "/TN", &name])
         .status()?;
