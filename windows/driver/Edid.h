@@ -64,8 +64,8 @@ constexpr Edid BuildEdid(uint32_t slot, Mode mode, uint32_t scalePercent)
     }
 
     // Model a panel with approximately 96 logical pixels per inch at the requested scale.
-    const uint32_t widthMm = (mode.width * 2540 + 480 * scalePercent) / (960 * scalePercent);
-    const uint32_t heightMm = (mode.height * 2540 + 480 * scalePercent) / (960 * scalePercent);
+    const uint32_t widthMm = (mode.width * 2540 + 48 * scalePercent) / (96 * scalePercent);
+    const uint32_t heightMm = (mode.height * 2540 + 48 * scalePercent) / (96 * scalePercent);
     edid[21] = static_cast<uint8_t>((widthMm + 5) / 10);
     edid[22] = static_cast<uint8_t>((heightMm + 5) / 10);
     for (size_t byte = 38; byte < PreferredTimingOffset; ++byte) {
