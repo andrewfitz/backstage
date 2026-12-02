@@ -728,13 +728,11 @@ mod tests {
 
     #[test]
     fn binds_once_checks_identity_and_replaces_stale_state() {
+        assert!(
+            !process_is_elevated().unwrap(),
+            "run the native IPC tests with an unelevated Windows token"
+        );
         let home = TestHome::new();
-        if process_is_elevated().unwrap() {
-            assert!(
-                matches!(Server::bind(&home.0), Err(error) if error.kind() == io::ErrorKind::PermissionDenied)
-            );
-            return;
-        }
         fs::create_dir_all(&home.0).unwrap();
         fs::write(home.0.join("daemon.json"), b"stale").unwrap();
         let server = Server::bind(&home.0).unwrap();
@@ -754,9 +752,10 @@ mod tests {
 
     #[test]
     fn streams_replies_and_cancels_on_disconnect() {
-        if process_is_elevated().unwrap() {
-            return;
-        }
+        assert!(
+            !process_is_elevated().unwrap(),
+            "run the native IPC tests with an unelevated Windows token"
+        );
         let home = TestHome::new();
         let server = Server::bind(&home.0).unwrap();
         let shutdown = server.shutdown_handle();
@@ -813,5 +812,19 @@ mod tests {
         serving.join().unwrap().unwrap();
         assert!(!home.0.join("daemon.json").exists());
         assert!(Server::bind(&home.0).is_ok());
+    }
+
+    #[test]
+    #[ignore = "requires an elevated Windows token"]
+    fn refuses_elevated_server() {
+        assert!(
+            process_is_elevated().unwrap(),
+            "run the elevated IPC refusal test with an elevated Windows token"
+        );
+        let home = TestHome::new();
+        assert!(
+            matches!(Server::bind(&home.0), Err(error) if error.kind() == io::ErrorKind::PermissionDenied)
+        );
+        assert!(!home.0.exists());
     }
 }
