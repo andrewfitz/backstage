@@ -305,7 +305,7 @@ impl Config {
     }
 }
 
-pub fn scale(path: &Path) -> Result<i32> {
+fn verified_monitor(path: &Path) -> Result<HMONITOR> {
     let point = POINT {
         x: path.bounds.x,
         y: path.bounds.y,
@@ -327,9 +327,50 @@ pub fn scale(path: &Path) -> Result<i32> {
             && i64::from(bounds.bottom) - i64::from(bounds.top) == i64::from(path.bounds.height),
         "Monitor geometry does not match the pinned extended target"
     );
-    Ok(unsafe { GetScaleFactorForMonitor(monitor) }
+    Ok(monitor)
+}
+
+pub fn scale(path: &Path) -> Result<i32> {
+    Ok(unsafe { GetScaleFactorForMonitor(verified_monitor(path)?) }
         .context("GetScaleFactorForMonitor")?
         .0)
+}
+
+/// Sample the actual per-monitor-aware HWND DPI independently of the shell
+/// scale. The probe window is disabled and invisible throughout its lifetime.
+pub fn window_dpi(path: &Path) -> Result<u32> {
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_DISABLED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+    use windows::core::w;
+
+    let monitor = verified_monitor(path)?;
+    let window = unsafe {
+        CreateWindowExW(
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            w!("STATIC"),
+            w!(""),
+            WS_POPUP | WS_DISABLED,
+            path.bounds.x,
+            path.bounds.y,
+            2,
+            2,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+    .context("Create the hidden DPI probe window")?;
+    let actual_monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONULL) };
+    let dpi = unsafe { GetDpiForWindow(window) };
+    unsafe { DestroyWindow(window) }.context("Destroy the DPI probe window")?;
+    ensure!(
+        actual_monitor == monitor && dpi > 0,
+        "DPI probe window did not resolve to the verified monitor"
+    );
+    Ok(dpi)
 }
 
 pub fn save_smallest_edge(before: &Snapshot, instance: &str) -> Result<(u32, (i32, i32))> {

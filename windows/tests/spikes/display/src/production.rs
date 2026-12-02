@@ -54,7 +54,7 @@ mod native {
 
     use crate::device::{DevicePin as ProbePin, GuestPin, Plug, Session, parse_guid};
     use crate::topology::Snapshot;
-    use crate::windows_topology::{Config, scale};
+    use crate::windows_topology::{Config, scale, window_dpi};
 
     const DISPLAY_WAIT: Duration = Duration::from_secs(10);
     const CLEANUP_WAIT: Duration = Duration::from_secs(23);
@@ -135,6 +135,7 @@ mod native {
         // scale() checks the exact GDI monitor bounds against this CCD path before
         // retrieving the effective shell scale from that monitor.
         let actual_scale = scale(path)?;
+        let measured_dpi = window_dpi(path)?;
         let actual_size = (path.bounds.width, path.bounds.height);
         emit(
             "production-native-mode",
@@ -143,10 +144,14 @@ mod native {
                 "requested": expected,
                 "ccd": {"width":actual_size.0,"height":actual_size.1},
                 "gdi": {"width":actual_size.0,"height":actual_size.1},
-                "effectiveDpi": i64::from(actual_scale) * 96 / 100,
+                "effectiveDpi": measured_dpi,
                 "scalePercent": actual_scale,
             }),
         )?;
+        ensure!(
+            measured_dpi * 100 == expected.scale_percent * 96,
+            "Windows reported {measured_dpi} DPI for this slot"
+        );
         super::check_mode(
             (expected.width, expected.height),
             expected.scale_percent,
