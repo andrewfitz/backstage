@@ -1148,7 +1148,7 @@ internal static class ChildSessionProbe
 
     private static string Boolean(bool value) { return value ? "true" : "false"; }
 
-    private static void Trace(string name, string fields)
+    internal static void Trace(string name, string fields)
     {
         log.WriteLine("{\"event\":\"" + name + "\"" + (fields == null ? "" : "," + fields) + "}");
         log.Flush();
@@ -1156,13 +1156,16 @@ internal static class ChildSessionProbe
 
     private static int Fail(string stage, Exception error)
     {
+        var scheduled = error as ScheduledWorkerStageException;
+        if (scheduled != null) error = scheduled.InnerException;
         var invocation = error as TargetInvocationException;
         if (invocation != null && invocation.InnerException != null)
             error = invocation.InnerException;
         var native = error as Win32Exception;
         var limitedCall = error as LimitedViewerCallException;
-        string fields = limitedCall == null ? "\"stage\":\"" + stage + "\"" :
-            "\"stage\":\"" + limitedCall.Stage + "\",\"context\":\"" + stage + "\"";
+        string exact = limitedCall != null ? limitedCall.Stage : scheduled != null ? scheduled.Stage : null;
+        string fields = exact == null ? "\"stage\":\"" + stage + "\"" :
+            "\"stage\":\"" + exact + "\",\"context\":\"" + stage + "\"";
         if (error != null)
             fields += ",\"hresult\":\"0x" + error.HResult.ToString("X8") + "\"";
         if (native != null)

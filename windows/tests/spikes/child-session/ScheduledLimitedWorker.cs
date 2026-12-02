@@ -11,6 +11,17 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
 
+internal sealed class ScheduledWorkerStageException : Exception
+{
+    internal readonly string Stage;
+
+    internal ScheduledWorkerStageException(string stage, Exception cause) : base(stage, cause)
+    {
+        Stage = stage;
+        HResult = cause.HResult;
+    }
+}
+
 internal sealed partial class LimitedNativeViewer
 {
     private const string WorkerArgument = "--scheduled-medium-worker";
@@ -43,6 +54,14 @@ internal sealed partial class LimitedNativeViewer
 
     private void LaunchScheduledWorker()
     {
+        string stage = "scheduled_worker_console_identity";
+        try { LaunchScheduledWorker(ref stage); }
+        catch (LimitedViewerCallException) { throw; }
+        catch (Exception error) { throw new ScheduledWorkerStageException(stage, error); }
+    }
+
+    private void LaunchScheduledWorker(ref string stage)
+    {
         using (Process self = Process.GetCurrentProcess())
         {
             using (SafeAccessTokenHandle high = OpenQueryToken(self.SafeHandle))
@@ -52,16 +71,19 @@ internal sealed partial class LimitedNativeViewer
 
             string channel = Guid.NewGuid().ToString("N");
             long supervisorCreated = CreationTime(self.SafeHandle);
+            stage = "scheduled_worker_channel_setup";
             pipe = OpenPipe(consoleSid, runId);
             schedulerPipe = OpenLocalPipe(consoleSid, WorkerPipePrefix + channel);
             IAsyncResult listening = schedulerPipe.BeginWaitForConnection(null, null);
             using (listening.AsyncWaitHandle)
             {
-                StartWorkerTask(channel, self.Id, supervisorCreated);
+                StartWorkerTask(channel, self.Id, supervisorCreated, ref stage);
+                stage = "scheduled_worker_channel_wait";
                 if (!listening.AsyncWaitHandle.WaitOne(WorkerStartupMs))
                     throw new LimitedViewerCallException("scheduled_worker_channel_timeout", 258);
                 schedulerPipe.EndWaitForConnection(listening);
             }
+            stage = "scheduled_worker_process_identity";
             if (!GetNamedPipeClientProcessId(schedulerPipe.SafePipeHandle, out workerPid) || workerPid == 0)
                 throw LastCallFailure("scheduled_worker_channel_peer");
             scheduledWorker = OpenProcess(QueryLimitedAndSynchronize | ProcessDuplicateHandle, false, workerPid);
@@ -74,11 +96,13 @@ internal sealed partial class LimitedNativeViewer
             VerifyShellStillCurrent();
             Record("scheduled-worker-process.txt", ProcessEvidence(workerPid, workerCreated));
 
+            stage = "scheduled_worker_viewer_creation_request";
             scheduledViewerRequested = true;
             schedulerPipe.WriteByte(WorkerCreate);
             byte[] response = ReadWorkerBytes(schedulerPipe, WorkerReplyBytes, WorkerViewerStartMs, null);
             int win32 = BitConverter.ToInt32(response, 0);
             if (win32 != 0) throw new LimitedViewerCallException("scheduled_worker_create_or_validate_viewer", win32);
+            stage = "scheduled_worker_suspended_viewer_identity";
             viewerPid = BitConverter.ToUInt32(response, 4);
             viewerCreated = BitConverter.ToInt64(response, 8);
             workerJobHandle = BitConverter.ToInt64(response, 16);
@@ -90,6 +114,7 @@ internal sealed partial class LimitedNativeViewer
             scheduledContainmentVerified = true;
             Record("limited-process.txt", ProcessEvidence(viewerPid, viewerCreated));
 
+            stage = "scheduled_worker_viewer_resume";
             IAsyncResult waiting = pipe.BeginWaitForConnection(null, null);
             using (waiting.AsyncWaitHandle)
             {
@@ -99,6 +124,7 @@ internal sealed partial class LimitedNativeViewer
                     throw new LimitedViewerCallException("scheduled_viewer_channel_timeout", 258);
                 pipe.EndWaitForConnection(waiting);
             }
+            stage = "scheduled_worker_viewer_channel_identity";
             uint peer;
             if (!GetNamedPipeClientProcessId(pipe.SafePipeHandle, out peer))
                 throw LastCallFailure("scheduled_viewer_channel_peer");
@@ -154,18 +180,24 @@ internal sealed partial class LimitedNativeViewer
                 throw new InvalidOperationException("The process does not match the expected Medium interactive logon.");
     }
 
-    private void StartWorkerTask(string channel, int supervisorPid, long supervisorCreated)
+    private void StartWorkerTask(string channel, int supervisorPid, long supervisorCreated, ref string stage)
     {
         workerTaskName = WorkerTaskPrefix + channel;
         workerTaskPath = Path.Combine(KitPath(), SupervisorExecutable);
         workerTaskArgs = string.Format(CultureInfo.InvariantCulture, "{0} {1} {2} {3} {4} {5} {6}",
             WorkerArgument, supervisorPid, supervisorCreated, channel, runId, scheduledDigests[0], scheduledDigests[1]);
+        stage = "scheduled_worker_scheduler_activation";
         dynamic scheduler = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service", true));
+        stage = "scheduled_worker_scheduler_connect";
         scheduler.Connect();
+        stage = "scheduled_worker_scheduler_root";
         dynamic folder = scheduler.GetFolder(@"\");
         schedulerFolder = folder;
+        stage = "scheduled_worker_exact_task_lookup";
         if (FindWorkerTask() != null) throw new InvalidOperationException("The exact worker task already exists.");
+        ChildSessionProbe.Trace("scheduled_worker_exact_task_absent", null);
 
+        stage = "scheduled_worker_exact_task_definition";
         dynamic definition = scheduler.NewTask(0);
         definition.RegistrationInfo.Source = workerTaskName;
         definition.Principal.UserId = consoleSid;
@@ -180,13 +212,18 @@ internal sealed partial class LimitedNativeViewer
         action.WorkingDirectory = KitPath();
         action.Arguments = workerTaskArgs;
 
+        stage = "scheduled_worker_task_recovery_record";
         Record("scheduled-worker-task.txt", workerTaskName);
+        stage = "scheduled_worker_exact_task_registration";
         scheduledRegistrationAttempted = true;
         dynamic task = folder.RegisterTaskDefinition(workerTaskName, definition, 0x12, consoleSid, null, 3, AdminSecurity);
+        stage = "scheduled_worker_effective_task_verification";
         VerifyWorkerTask(task);
+        stage = "scheduled_worker_exact_session_dispatch";
         scheduledRunAttempted = true;
         dynamic running = task.RunEx(null, 4, (int)session, null); // TASK_RUN_USE_SESSION_ID
         ownRunningTask = running;
+        stage = "scheduled_worker_exact_instance_identity";
         if (!Guid.TryParse((string)running.InstanceGuid, out schedulerInstance) || schedulerInstance == Guid.Empty)
             throw new InvalidOperationException("The scheduled worker instance identity was unavailable.");
         Record("scheduled-worker-instance.txt", schedulerInstance.ToString("D"));
@@ -196,9 +233,10 @@ internal sealed partial class LimitedNativeViewer
     {
         dynamic folder = schedulerFolder;
         try { return folder.GetTask(workerTaskName); }
-        catch (COMException error)
+        catch (Exception error)
         {
-            if (error.ErrorCode == unchecked((int)0x80070002)) return null;
+            // The CLR can translate this Scheduler HRESULT to FileNotFoundException.
+            if (ChildSessionSafety.TaskSchedulerReportsMissingTask(error)) return null;
             throw;
         }
     }

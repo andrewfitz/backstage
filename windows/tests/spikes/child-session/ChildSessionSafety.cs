@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Reflection;
 using System.Text.RegularExpressions;
 
 internal sealed class GuestPins
@@ -107,6 +108,14 @@ internal static class ChildSessionSafety
     internal static bool AllowsUnprotectedMutation(string mode, Func<bool> verifyUnelevatedMedium)
     {
         return mode == "Connect" && verifyUnelevatedMedium();
+    }
+
+    internal static bool TaskSchedulerReportsMissingTask(Exception error)
+    {
+        const int missingTask = unchecked((int)0x80070002);
+        var invocation = error as TargetInvocationException;
+        return error.HResult == missingTask ||
+               (invocation != null && invocation.InnerException != null && invocation.InnerException.HResult == missingTask);
     }
 
     internal static ChildCleanup Evaluate(uint parent, IDictionary<uint, int> baseline, uint associated,
