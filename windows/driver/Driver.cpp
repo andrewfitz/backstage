@@ -1,10 +1,7 @@
 // Portions derived from the Microsoft Windows Driver Samples IndirectDisplay driver.
 // Copyright (c) Microsoft Corporation. See LICENSE.Microsoft.txt.
 
-#define WIN32_NO_STATUS
 #include "Driver.h"
-#undef WIN32_NO_STATUS
-#include <ntstatus.h>
 
 #include <avrt.h>
 #include <d3d11.h>

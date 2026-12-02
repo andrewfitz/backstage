@@ -9,7 +9,7 @@ ClassVer = 2.0
 Provider = %ManufacturerName%
 CatalogFile = BackstageDisplay.cat
 PnpLockDown = 1
-DriverVer = 07/01/2025,1.0.0.0
+DriverVer = 12/01/2026,1.0.0.0
 
 [Manufacturer]
 %ManufacturerName% = Backstage,NT$ARCH$.10.0...26100

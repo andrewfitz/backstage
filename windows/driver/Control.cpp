@@ -1,8 +1,3 @@
-#define WIN32_NO_STATUS
-#include <windows.h>
-#undef WIN32_NO_STATUS
-#include <ntstatus.h>
-
 #include "Driver.h"
 #include "Control.h"
 
@@ -303,6 +298,9 @@ NTSTATUS Dispatch(WDFDEVICE device, WDFREQUEST request, ULONG code, size_t input
     }
 
     if (code == IOCTL_BSD_GET_VERSION) {
+        if (!input || !output) {
+            return STATUS_INVALID_PARAMETER;
+        }
         if (Read<BSD_HELLO>(input).interfaceVersion != BSD_INTERFACE_VERSION) {
             return STATUS_REVISION_MISMATCH;
         }
@@ -317,6 +315,9 @@ NTSTATUS Dispatch(WDFDEVICE device, WDFREQUEST request, ULONG code, size_t input
     uint64_t now = GetTickCount64();
     ExpireSlots(device, control, active, now);
     if (code == IOCTL_BSD_GET_STATE) {
+        if (!output) {
+            return STATUS_INVALID_PARAMETER;
+        }
         auto snapshot = Snapshot(control, file, active, now);
         std::memcpy(output, &snapshot, sizeof(snapshot));
         return STATUS_SUCCESS;
