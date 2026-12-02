@@ -9,6 +9,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
+name = "backstage-win"
+version = "0.1.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -43,6 +50,7 @@ name = "senses-probe"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "backstage-win",
  "serde_json",
  "windows",
 ]

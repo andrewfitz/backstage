@@ -174,23 +174,25 @@ fn wgc(window: HWND) -> Result<Value> {
     stage("wgc-start-capture", json!({"qpc100ns":started}))?;
     session.StartCapture()?;
     stage("wgc-frame-wait", json!({"limitMs":WGC_FRAME_WAIT_MS}))?;
-    let mut polls = 0;
-    let mut stale_frames = 0;
-    let output = wait(Duration::from_millis(WGC_FRAME_WAIT_MS), || {
+    let (mut polls, mut empty_polls, mut stale_frames) = (0, 0, 0);
+    let frame_wait = Duration::from_millis(WGC_FRAME_WAIT_MS);
+    let frame_deadline = Instant::now() + frame_wait;
+    let output = wait(frame_wait, || {
+        if Instant::now() >= frame_deadline {
+            return Ok(None);
+        }
         polls += 1;
         if polls == 1 {
             stage("wgc-first-dequeue", Value::Null)?;
         }
-        let frame = match pool.TryGetNextFrame() {
-            Ok(frame) => frame,
-            // The projection represents a successful empty queue as a null-interface error.
-            Err(error) if error.code() == E_POINTER => {
-                if polls == 1 {
-                    stage("wgc-empty-frame-queue", Value::Null)?;
-                }
-                return Ok(None);
+        let frame = backstage_win::try_get_next_frame(&pool)
+            .with_context(|| format!("dequeue WGC frame on poll {polls}"))?;
+        let Some(frame) = frame else {
+            empty_polls += 1;
+            if empty_polls == 1 {
+                stage("wgc-empty-frame-queue", json!({"poll":polls}))?;
             }
-            Err(error) => return Err(error.into()),
+            return Ok(None);
         };
         if stale_frames == 0 {
             stage("wgc-first-frame-dequeued", Value::Null)?;
@@ -204,7 +206,10 @@ fn wgc(window: HWND) -> Result<Value> {
             }
             return Ok(None);
         }
-        stage("wgc-fresh-frame-dequeued", json!({"frame100ns":captured}))?;
+        stage(
+            "wgc-fresh-frame-dequeued",
+            json!({"frame100ns":captured,"polls":polls,"emptyPolls":empty_polls,"staleFrames":stale_frames}),
+        )?;
         let size = frame.ContentSize()?;
         let (width, height) = dimensions(size.Width, size.Height)?;
         let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
@@ -249,7 +254,7 @@ fn wgc(window: HWND) -> Result<Value> {
     if output.is_none() {
         stage(
             "wgc-frame-wait-expired",
-            json!({"polls":polls,"staleFrames":stale_frames}),
+            json!({"polls":polls,"emptyPolls":empty_polls,"staleFrames":stale_frames}),
         )?;
     }
     stage("wgc-session-close", Value::Null)?;

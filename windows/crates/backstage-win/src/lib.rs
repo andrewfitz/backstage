@@ -1,5 +1,10 @@
 //! Shared Windows platform requirements.
 
+#[cfg(any(test, all(windows, feature = "wgc")))]
+mod wgc;
+#[cfg(all(windows, feature = "wgc"))]
+pub use wgc::try_get_next_frame;
+
 /// Windows 11 24H2 is the oldest supported release.
 pub const MINIMUM_WINDOWS_BUILD: u32 = 26_100;
 

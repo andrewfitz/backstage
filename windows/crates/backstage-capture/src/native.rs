@@ -6,7 +6,7 @@ use windows::Graphics::Capture::{
 };
 use windows::Graphics::DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat};
 use windows::Win32::Foundation::{
-    CloseHandle, E_POINTER, HANDLE, HMODULE, HWND, LPARAM, RECT, RPC_E_CHANGED_MODE,
+    CloseHandle, HANDLE, HMODULE, HWND, LPARAM, RECT, RPC_E_CHANGED_MODE,
 };
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::*;
@@ -482,11 +482,8 @@ fn monitor(rect: RECT) -> Monitor {
 
 fn fresh_frame(pool: &Pool, started: i64, deadline: Instant) -> Result<Frame> {
     poll(deadline, || {
-        let frame = match pool.0.TryGetNextFrame() {
-            Ok(frame) => Frame(frame),
-            // The projection represents a successful empty queue as a null interface.
-            Err(error) if error.code() == E_POINTER => return Ok(None),
-            Err(error) => return Err(error.into()),
+        let Some(frame) = backstage_win::try_get_next_frame(&pool.0)?.map(Frame) else {
+            return Ok(None);
         };
         Ok((frame.0.SystemRelativeTime()?.Duration >= started).then_some(frame))
     })

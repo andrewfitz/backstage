@@ -64,6 +64,7 @@ name = "backstage-capture"
 version = "0.1.0"
 dependencies = [
  "backstage-launch",
+ "backstage-win",
  "image",
  "png",
  "windows",
@@ -219,6 +220,9 @@ dependencies = [
 [[package]]
 name = "backstage-win"
 version = "0.1.0"
+dependencies = [
+ "windows",
+]
 
 [[package]]
 name = "base64"
