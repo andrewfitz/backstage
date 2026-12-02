@@ -34,6 +34,24 @@ struct LeaseState {
     leases: DisplayLeases,
     placed: BTreeSet<u32>,
     cleanup: BTreeSet<u32>,
+    layout: Option<VerifiedLayout>,
+    layout_invalid: bool,
+    lease_epoch: u64,
+}
+
+impl LeaseState {
+    fn invalidate_layout(&mut self) {
+        if !self.layout_invalid {
+            self.lease_epoch = self.lease_epoch.wrapping_add(1);
+            self.layout_invalid = true;
+        }
+    }
+
+    fn publish_layout(&mut self, layout: VerifiedLayout) {
+        self.lease_epoch = self.lease_epoch.wrapping_add(1);
+        self.layout = Some(layout);
+        self.layout_invalid = false;
+    }
 }
 
 impl DriverAdapter {
@@ -53,6 +71,9 @@ impl DriverAdapter {
                 leases,
                 placed: BTreeSet::new(),
                 cleanup: BTreeSet::new(),
+                layout: None,
+                layout_invalid: false,
+                lease_epoch: 0,
             }),
         })
     }
@@ -89,11 +110,13 @@ impl DriverAdapter {
                 .retry_cleanup(&mut state)
                 .and_then(|()| self.recover_if_unplugged(&state));
         }
+        if !state.placed.is_empty() && (!adapter_ready || !real_display_on) {
+            state.invalidate_layout();
+        }
         let conflicting_layout = on_console
             && (!state.cleanup.is_empty()
                 || self.topology_journal.try_exists().map_err(error)?
-                || (!state.placed.is_empty()
-                    && self.verified_layout(&state, &state.placed).is_err()));
+                || (!state.placed.is_empty() && self.current_layout(&mut state).is_err()));
         Ok(DisplayHealth {
             on_console,
             real_display_on,
@@ -110,8 +133,11 @@ impl DriverAdapter {
         if self.topology_journal.try_exists().map_err(error)? {
             return Err(BackendError::new("hidden display layout needs recovery"));
         }
-        if state.placed.contains(&slot) {
-            return bounds(&self.verified_layout(&state, &state.placed)?, slot_id);
+        if !state.placed.is_empty() {
+            let layout = self.current_layout(&mut state)?;
+            if state.placed.contains(&slot) {
+                return bounds(&layout, slot_id);
+            }
         }
 
         let screen = self.physical_primary(&state)?;
@@ -145,14 +171,23 @@ impl DriverAdapter {
             state.leases.ensure(slot, mode).map_err(error)?;
             // A PLUG reply precedes publication of the CCD/GDI path.
             self.await_layout(&state, &expected)?;
-            self.topology
+            let placed = self
+                .topology
                 .place(state.leases.identity(), &expected_ids, baseline.as_ref())
                 .map_err(error)?;
-            bounds(&self.verified_layout(&state, &expected)?, slot_id)
+            let layout = self.verified_layout(&state, &expected)?;
+            if layout != placed {
+                return Err(BackendError::new(
+                    "hidden display layout changed after placement",
+                ));
+            }
+            let monitor = bounds(&layout, slot_id)?;
+            Ok((layout, monitor))
         })();
         match attempt {
-            Ok(monitor) => {
+            Ok((layout, monitor)) => {
                 state.placed.insert(slot);
+                state.publish_layout(layout);
                 Ok(monitor)
             }
             Err(failure) => {
@@ -174,9 +209,15 @@ impl DriverAdapter {
     pub(super) fn unplug(&self, slot: u32) -> BackendResult<()> {
         slot_id(slot)?;
         let mut state = self.state()?;
+        if state.placed.contains(&slot) {
+            // Check for an unplanned change before editing any native lease.
+            let _ = self.current_layout(&mut state);
+        }
         if state.placed.contains(&slot) || state.cleanup.contains(&slot) {
             state.leases.unplug(slot).map_err(error)?;
-            state.placed.remove(&slot);
+            if state.placed.remove(&slot) {
+                self.layout_after_unplug(&mut state);
+            }
             state.cleanup.remove(&slot);
         }
         self.retry_cleanup(&mut state)?;
@@ -185,16 +226,27 @@ impl DriverAdapter {
 
     pub(super) fn monitor(&self, slot: u32) -> BackendResult<Monitor> {
         let slot_id = slot_id(slot)?;
-        let state = self.state()?;
-        if !state.placed.contains(&slot)
-            || !state.cleanup.is_empty()
-            || self.topology_journal.try_exists().map_err(error)?
-        {
+        let mut state = self.state()?;
+        if !state.placed.contains(&slot) {
             return Err(BackendError::new(
                 "hidden display has no verified local lease",
             ));
         }
-        bounds(&self.verified_layout(&state, &state.placed)?, slot_id)
+        bounds(&self.current_layout(&mut state)?, slot_id)
+    }
+
+    /// Verify the full CCD identity last published for an owned lease.
+    /// Drift invalidates new scopes until the daemon removes and rebuilds the
+    /// affected displays.
+    pub(super) fn lease_epoch(&self, slot: u32) -> BackendResult<u64> {
+        let mut state = self.state()?;
+        if !state.placed.contains(&slot) {
+            return Err(BackendError::new(
+                "hidden display has no verified local lease",
+            ));
+        }
+        self.current_layout(&mut state)?;
+        Ok(state.lease_epoch)
     }
 
     pub(super) fn user_monitor(&self) -> BackendResult<Monitor> {
@@ -302,6 +354,40 @@ impl DriverAdapter {
             }
         }
         Ok(layout)
+    }
+
+    fn current_layout(&self, state: &mut LeaseState) -> BackendResult<VerifiedLayout> {
+        if !state.layout_invalid {
+            let observed = self.verified_layout(state, &state.placed);
+            if let Ok(layout) = observed
+                && state.layout.as_ref() == Some(&layout)
+                && state.cleanup.is_empty()
+                && !self.topology_journal.try_exists().map_err(error)?
+            {
+                return Ok(layout);
+            }
+            state.invalidate_layout();
+        }
+        Err(BackendError::new("hidden display layout changed"))
+    }
+
+    fn layout_after_unplug(&self, state: &mut LeaseState) {
+        state.lease_epoch = state.lease_epoch.wrapping_add(1);
+        if state.placed.is_empty() {
+            state.layout = None;
+            state.layout_invalid = false;
+        } else if !state.layout_invalid
+            && let Ok(layout) = self.verified_layout(state, &state.placed)
+            && let Some(previous) = state.layout.as_ref()
+            && state
+                .placed
+                .iter()
+                .all(|&slot| slot_id(slot).is_ok_and(|id| layout.bounds(id) == previous.bounds(id)))
+        {
+            state.layout = Some(layout);
+        } else {
+            state.layout_invalid = true;
+        }
     }
 
     fn await_layout(&self, state: &LeaseState, expected: &BTreeSet<u32>) -> BackendResult<()> {
