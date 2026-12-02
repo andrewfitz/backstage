@@ -189,6 +189,23 @@ fn append_argument(command: &mut Vec<u16>, argument: &OsStr) {
 }
 
 impl Fixture {
+    pub fn birth_time(&self) -> Result<u64> {
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        unsafe {
+            GetProcessTimes(
+                self.process.0,
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )?
+        };
+        Ok((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
+    }
+
     pub fn launch(
         profile: &str,
         exe: &Path,

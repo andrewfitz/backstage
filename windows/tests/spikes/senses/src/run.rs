@@ -123,12 +123,10 @@ pub fn run(arguments: Vec<OsString>) -> Result<u8> {
                 Some(watch) => watch,
                 None => desktop::ForegroundWatch::start(control.0)?,
             };
-            desktop::emit(json!({
-                "event":"ready","fixturePid":fixture.pid,"title":fixture.title,
-                "history":history,"operation":operation,"activation":activation
-            }))?;
+            let trial = input::Trial::new(&fixture, operation, activation)?;
+            trial.ready(fixture.title, history)?;
             desktop::wait_for_evidence(gate.as_deref())?;
-            let result = input::run(operation, activation, window, fixture.pid, &watch);
+            let result = input::run(&trial, window, &watch);
             desktop::wait_for_evidence(done.as_deref())?;
             result
         }

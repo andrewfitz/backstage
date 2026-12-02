@@ -1,6 +1,7 @@
 """Check E6 and E7 probe output against the existing independent recorders."""
 import argparse
 import json
+import re
 from pathlib import Path
 
 
@@ -72,6 +73,7 @@ def check_input(probe, events):
     start = single(rows, "ready")
     result = single(rows, "input-result")
     require(rows.index(start) < rows.index(result), "input result precedes setup")
+    require(not any(row.get("event") == "foreground-violation" for row in rows), "probe saw a foreground or cursor violation")
     for field in ("operation", "activation"):
         require(start[field] == result[field], f"input setup and outcome differ in {field}")
     require(result["outcome"] == "observed", "fixture did not confirm input delivery")
@@ -82,6 +84,28 @@ def check_input(probe, events):
     require(observation["cursorAtInitialPosition"] is True, "cursor moved")
     trace = records(events)
     complete_recorder(trace)
+    recorder_start, recorder_end = trace[0], trace[-1]
+    binding = ("fixturePid", "fixtureBirth100ns", "runNonce")
+    recorder_binding = ("fixture_pid", "fixture_birth_100ns", "run_nonce")
+    require(all(field in row for row in (recorder_start, recorder_end) for field in (*recorder_binding, "qpc")),
+            "recorder trace lacks bound fixture identity or QPC timestamps")
+    pid, birth, nonce = [start[field] for field in binding]
+    require(type(pid) is int and 0 < pid <= 0xffffffff, "invalid probe fixture PID")
+    require(type(birth) is int and birth > 0, "invalid probe fixture creation time")
+    require(isinstance(nonce, str) and re.fullmatch(r"[0-9a-f]{32}", nonce), "invalid probe run nonce")
+    for probe_field, recorder_field in zip(binding, recorder_binding, strict=True):
+        expected = start[probe_field]
+        observed = (result[probe_field], recorder_start[recorder_field], recorder_end[recorder_field])
+        require(all(type(value) is type(expected) and value == expected for value in observed),
+                f"probe and recorder do not agree on {probe_field}")
+
+    bounds = (start["readyQpc"], recorder_start["qpc"], result["actionStartQpc"],
+              result["actionEndQpc"], recorder_end["qpc"])
+    require(all(type(ticks) is int and ticks > 0 for ticks in bounds), "invalid QPC evidence")
+    published, recorded_from, action_start, action_end, recorded_through = bounds
+    require(published <= recorded_from <= action_start < action_end <= recorded_through,
+            "recorder did not observe the entire input action on the probe's QPC clock")
+
     require(trace[0]["fixture_foreground"] is False, "fixture was foreground when recording began")
     require(not any(row.get("event") in {"foreground", "cursor"} for row in trace), "recorder saw a foreground or cursor change")
 

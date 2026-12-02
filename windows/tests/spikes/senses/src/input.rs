@@ -3,7 +3,8 @@ use serde_json::{Value, json};
 use std::time::Duration;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::ScreenToClient;
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateGuid, CoCreateInstance};
+use windows::Win32::System::Performance::QueryPerformanceCounter;
 use windows::Win32::System::SystemServices::MK_LBUTTON;
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::*;
@@ -12,7 +13,51 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BSTR, HRESULT, Interface, w};
 
-use crate::desktop::{ForegroundWatch, emit, wait, window_pid};
+use crate::desktop::{Fixture, ForegroundWatch, emit, wait, window_pid};
+
+pub struct Trial<'a> {
+    fixture_pid: u32,
+    fixture_birth: u64,
+    run_nonce: String,
+    operation: &'a str,
+    activation: &'a str,
+}
+
+impl<'a> Trial<'a> {
+    pub fn new(fixture: &Fixture, operation: &'a str, activation: &'a str) -> Result<Self> {
+        let nonce = unsafe { CoCreateGuid()? };
+        Ok(Self {
+            fixture_pid: fixture.pid,
+            fixture_birth: fixture.birth_time()?,
+            run_nonce: format!("{:032x}", nonce.to_u128()),
+            operation,
+            activation,
+        })
+    }
+
+    pub fn ready(&self, title: &str, history: &str) -> Result<()> {
+        emit(self.annotate(
+            "ready",
+            json!({"title":title, "history":history, "readyQpc":qpc()?}),
+        ))
+    }
+
+    fn annotate(&self, event: &str, mut row: Value) -> Value {
+        row["event"] = json!(event);
+        row["operation"] = json!(self.operation);
+        row["activation"] = json!(self.activation);
+        row["fixturePid"] = json!(self.fixture_pid);
+        row["fixtureBirth100ns"] = json!(self.fixture_birth);
+        row["runNonce"] = json!(self.run_nonce);
+        row
+    }
+}
+
+fn qpc() -> Result<i64> {
+    let mut ticks = 0;
+    unsafe { QueryPerformanceCounter(&mut ticks)? };
+    Ok(ticks)
+}
 
 pub const OPERATIONS: &[&str] = &[
     "uia-invoke",
@@ -433,36 +478,32 @@ fn run_operation(
     }
 }
 
-pub fn run(
-    operation: &str,
-    activation: &str,
-    window: HWND,
-    pid: u32,
-    watch: &ForegroundWatch,
-) -> Result<u8> {
+pub fn run(trial: &Trial<'_>, window: HWND, watch: &ForegroundWatch) -> Result<u8> {
     // Keep setup, routing and actual fixture effect separate in the output.
     watch.unchanged()?;
+    let started = qpc()?;
     let outcome = (|| {
-        if activation == "pretend" {
+        if trial.activation == "pretend" {
             pretend(window).context("pretend activation messages")?;
             watch.unchanged()?;
         }
-        let uia = Automation::connect(window, pid)?;
-        run_operation(operation, window, &uia, watch)
+        let uia = Automation::connect(window, trial.fixture_pid)?;
+        run_operation(trial.operation, window, &uia, watch)
     })();
     let mut outcome = match outcome {
         Ok(reading) => reading,
         Err(error) => result("operation-error", format!("{error:#}")),
     };
-    outcome["event"] = json!("input-result");
-    outcome["operation"] = json!(operation);
-    outcome["activation"] = json!(activation);
     outcome["observation"] = watch.observation()?;
-    emit(outcome.clone())?;
-    watch.unchanged()?;
-    Ok(if outcome["outcome"] == "observed" {
+    let unchanged = watch.unchanged();
+    outcome["actionStartQpc"] = json!(started);
+    outcome["actionEndQpc"] = json!(qpc()?);
+    let exit = if outcome["outcome"] == "observed" {
         0
     } else {
         2
-    })
+    };
+    emit(trial.annotate("input-result", outcome))?;
+    unchanged?;
+    Ok(exit)
 }
