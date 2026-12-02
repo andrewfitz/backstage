@@ -147,7 +147,7 @@ impl Args {
                 ..Self::default()
             });
         };
-        if matches!(name.as_str(), "__session" | "__classify") {
+        if matches!(name.as_str(), "__session" | "__classify" | "__tray-render") {
             return if rest.is_empty() {
                 Ok(Self {
                     command: name.clone(),

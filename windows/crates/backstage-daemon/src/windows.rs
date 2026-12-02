@@ -23,11 +23,7 @@ use crate::{Daemon, Output};
 use platform::WindowsPlatform;
 
 pub fn run() -> io::Result<()> {
-    run_with(
-        None,
-        None,
-        None::<fn(Arc<dyn TrayController>) -> io::Result<()>>,
-    )
+    run_with(None, None, Some(backstage_trayui::run))
 }
 
 /// The product binary supplies the installed display and isolated services

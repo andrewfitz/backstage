@@ -19,6 +19,7 @@ tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
 backstage-launch = { path = "../backstage-launch" }
+backstage-trayui = { path = "../backstage-trayui" }
 windows-sys = { version = "0.61", features = [
   "Wdk_System_SystemServices",
   "Win32_Foundation",
