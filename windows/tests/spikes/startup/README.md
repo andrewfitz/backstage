@@ -47,10 +47,12 @@ recorded as reported and requires a reason. The probe does not exercise
 cursor or focus containment.
 
 The two elevated starts receive a synthetic caller-environment sentinel.
-The probe checks returned bytes and files in the trial directory for that
-value, including UTF-16 encodings. This covers the startup portion of the
-environment-isolation check. Propagation into a launched app requires a
-separate fixture.
+The probe checks returned bytes and the transient `daemon.json` discovery
+file while the exact tray is live. After joined cleanup it scans all
+persistent trial files, including the now-readable `daemon.lock` marker.
+All checks cover UTF-8 and both UTF-16 byte orders. This covers the startup
+portion of the environment-isolation check. Propagation into a launched
+app requires a separate fixture.
 
 Verification uses the exact-home daemon stop, waits for its processes to
 exit, deletes the verified per-home task with `SuiteTask.ps1`, and checks

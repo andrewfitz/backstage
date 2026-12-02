@@ -1,15 +1,20 @@
 """Portable assertions for the native startup evidence checks."""
 
 from copy import deepcopy
+import json
 import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier, Lock
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 from capture import drain
-from run import check_diagnostics, check_native, check_prepare_capture, check_sentinel, run_pair
+from run import (
+    SentinelLeak, check_diagnostics, check_native, check_prepare_capture, check_sentinel_files,
+    check_sentinel_replies, run, run_pair, sentinel_signatures,
+)
 from support import DisposableDaemon, daemon_task_suffix
 
 
@@ -99,12 +104,72 @@ class StartupTests(unittest.TestCase):
     def test_sentinel_in_reply_or_utf16_file_fails(self):
         with TemporaryDirectory() as folder:
             output = Path(folder)
-            check_sentinel(output, "sentinel", [b"safe"])
+            signatures = sentinel_signatures("sentinel")
+            check_sentinel_replies(signatures, [b"safe"])
+            check_sentinel_files(output, signatures)
             with self.assertRaisesRegex(AssertionError, "CLI response"):
-                check_sentinel(output, "sentinel", [b"sentinel"])
+                check_sentinel_replies(signatures, [b"sentinel"])
             (output / "leak.log").write_bytes("sentinel".encode("utf-16-le"))
             with self.assertRaisesRegex(AssertionError, "leak.log"):
-                check_sentinel(output, "sentinel", [])
+                check_sentinel_files(output, signatures)
+
+    def test_verify_checks_discovery_live_and_lock_after_joined_cleanup(self):
+        for contents in (b"", "test-sentinel".encode("utf-16-be")):
+            with self.subTest(leak=bool(contents)), TemporaryDirectory() as folder:
+                trial = Path(folder).resolve()
+                home = trial / "state"
+                home.mkdir()
+                (trial / "profile").mkdir()
+                binary = trial / "backstage.exe"
+                binary.touch()
+                binary.with_name("backstage-tray.exe").touch()
+                (trial / "prepared.json").write_text(json.dumps({
+                    "sid": observed()["caller"]["user"], "binary": str(binary), "home": str(home),
+                }), encoding="utf-8")
+                discovery = home / "daemon.json"
+                discovery.write_text('{"pid":42}', encoding="utf-8")
+                marker = home / "daemon.lock"
+                marker.write_bytes(contents)
+                daemon = Mock(verified=True)
+                joined = False
+                reads = []
+                real_read = Path.read_bytes
+
+                def read_file(path):
+                    if path == marker and not joined:
+                        raise PermissionError("the daemon has the lock open exclusively")
+                    if path in (marker, discovery):
+                        reads.append((path.name, joined))
+                    return real_read(path)
+
+                def cleanup(*_args, **_kwargs):
+                    nonlocal joined
+                    discovery.unlink()
+                    joined = True
+
+                daemon.cleanup.side_effect = cleanup
+                caller_only = observed() | {"daemons": []}
+                observations = [json.dumps(row) for row in (caller_only, caller_only, observed())]
+                started = subprocess.CompletedProcess([], 0, b'{"ok":true,"pid":42}', b"")
+                diagnostic = subprocess.CompletedProcess([], 0, json.dumps(status()).encode(), b"")
+                args = SimpleNamespace(stage="verify", binary=binary, trial=trial)
+                fake_os = SimpleNamespace(name="nt", environ={}, getpid=lambda: 8)
+                with patch("run.os", fake_os), patch("run.verify_identity"), patch("run.setup", return_value=trial), \
+                        patch("run.DisposableDaemon", return_value=daemon), \
+                        patch("run.captured_start", return_value=started), \
+                        patch("run.system_powershell", side_effect=observations), \
+                        patch("run.uuid4", return_value=SimpleNamespace(hex="test-sentinel")), \
+                        patch("run.subprocess.run", return_value=diagnostic), \
+                        patch.object(subprocess, "CREATE_NO_WINDOW", 0, create=True), \
+                        patch.object(Path, "read_bytes", read_file):
+                    if contents:
+                        with self.assertRaisesRegex(SentinelLeak, r"state[/\\]daemon.lock"):
+                            run(args)
+                    else:
+                        self.assertEqual(run(args), 0)
+                self.assertEqual(reads, [("daemon.json", False), ("daemon.lock", True)])
+                report = json.loads((trial / "verify.json").read_text(encoding="utf-8"))
+                self.assertEqual(report.get("sentinelLeaked", False), bool(contents))
 
     def test_prepare_preserves_verified_task_and_verify_cleans_the_same_task(self):
         with TemporaryDirectory() as folder:
