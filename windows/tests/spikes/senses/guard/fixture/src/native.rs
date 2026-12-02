@@ -23,7 +23,7 @@ use windows_sys::Win32::UI::HiDpi::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE,
     GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
-    MONITORINFOF_PRIMARY, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW,
+    MONITORINFOF_PRIMARY, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW, SW_HIDE,
     SW_SHOWNOACTIVATE, SetForegroundWindow, ShowWindow, TranslateMessage, WM_CHAR, WM_CLOSE,
     WM_KEYDOWN, WM_KEYUP, WM_QUIT, WNDCLASSW, WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW,
 };
@@ -192,6 +192,26 @@ impl<'a> Evidence<'a> {
                 "status": if accepted { "accepted" } else { "denied" },
                 "fixture_foreground": fixture_foreground,
             }),
+        )
+    }
+
+    fn yield_foreground(&self, out: &mut impl Write) -> io::Result<()> {
+        self.verify_window()?;
+        let start = qpc()?;
+        if unsafe { GetForegroundWindow() } != self.window {
+            return Err(io::Error::other("fixture no longer owns foreground"));
+        }
+        unsafe { ShowWindow(self.window, SW_HIDE) };
+        if unsafe { IsWindowVisible(self.window) != 0 || GetForegroundWindow() == self.window } {
+            return Err(io::Error::other(
+                "fixture did not relinquish its own foreground",
+            ));
+        }
+        self.emit(
+            out,
+            "fixture-self-yield",
+            start,
+            json!({"attempt_id":1,"qpc_end":qpc()?}),
         )
     }
 
@@ -367,6 +387,7 @@ pub fn run() -> io::Result<()> {
         }),
     )?;
     let mut attempts = 0;
+    let mut yielded = false;
     loop {
         let mut message = MSG::default();
         for _ in 0..256 {
@@ -392,10 +413,14 @@ pub fn run() -> io::Result<()> {
             ));
         }
         match commands.try_recv() {
-            Ok(line) => match command(&line?, config.mode, attempts + 1)? {
+            Ok(line) => match command(&line?, config.mode, attempts + 1, yielded)? {
                 Command::Attempt(id) => {
                     evidence.attempt(&mut out, id)?;
                     attempts += 1;
+                }
+                Command::Yield => {
+                    evidence.yield_foreground(&mut out)?;
+                    yielded = true;
                 }
                 Command::Done => {
                     evidence.verify_window()?;

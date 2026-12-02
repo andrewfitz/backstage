@@ -9,6 +9,17 @@ static const wchar_t* runNonce;
 static bool timestampFailed;
 static HANDLE watchedFixture;
 static HANDLE watchedSink;
+static unsigned long long scopedFixtureBirth;
+static unsigned long long scopedSinkBirth;
+
+static void append_scoped_foreground(HWND window) {
+    DWORD pid = 0;
+    const auto thread = GetWindowThreadProcessId(window, &pid);
+    const auto birth = pid == fixturePid ? scopedFixtureBirth : pid == sinkPid ? scopedSinkBirth : 0;
+    std::printf(",\"foreground_window\":\"%p\",\"foreground_pid\":%lu,"
+                "\"foreground_thread\":%lu,\"foreground_birth_100ns\":%llu",
+                static_cast<void*>(window), pid, thread, birth);
+}
 
 // E7 uses a bound fixture and nonce without the E8 key sink.
 static bool input_trial() {
@@ -87,6 +98,7 @@ static void CALLBACK observe(HWINEVENTHOOK, DWORD event, HWND window, LONG objec
         if (sinkPid) {
             std::printf(",\"sink\":%s,\"qpc\":%lld,\"run_nonce\":\"%ls\"",
                         state.sink ? "true" : "false", counter, runNonce);
+            append_scoped_foreground(window);
             if (state.fixture) {
                 std::printf(",\"fixture_window\":\"%p\"", static_cast<void*>(window));
             }
@@ -98,6 +110,9 @@ static void CALLBACK observe(HWINEVENTHOOK, DWORD event, HWND window, LONG objec
                         callbackQpc, callbackTick, callbackTick - age, eventThread, runNonce);
         }
         std::puts("}");
+        if (sinkPid) {
+            std::fflush(stdout);
+        }
     } else if (object == OBJID_WINDOW && child == CHILDID_SELF && window) {
         // The hook is filtered to the fixture PID by Windows, including for destroy events.
         const char* kind = "window_move";
@@ -165,6 +180,8 @@ struct ScopedRun {
             sinkWindow = search.match;
             watchedFixture = fixture.handle;
             watchedSink = sink.handle;
+            scopedFixtureBirth = birth;
+            scopedSinkBirth = sinkBirth;
         }
     }
 
@@ -244,6 +261,7 @@ int wmain(int argc, wchar_t** argv) {
         }
         if (sinkPid) {
             run.append_sink(initialForeground);
+            append_scoped_foreground(initialWindow);
         }
         std::puts("}");
         std::fflush(stdout);
@@ -312,6 +330,7 @@ int wmain(int argc, wchar_t** argv) {
                 if (sinkPid) {
                     std::printf(",\"fixture_foreground\":%s", finalForeground.fixture ? "true" : "false");
                     run.append_sink(finalForeground);
+                    append_scoped_foreground(finalWindow);
                 }
                 std::puts("}");
                 std::fflush(stdout);
