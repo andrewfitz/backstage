@@ -25,6 +25,8 @@ pub(super) struct DisplayOperation {
     targets: Vec<TargetSnapshot>,
     slot: u32,
     topology_epoch: u64,
+    console_version: u64,
+    display_version: Option<(u64, u64)>,
     bounds: Monitor,
     requires_display: bool,
     full_capture: bool,
@@ -47,6 +49,7 @@ impl DisplayOperation {
         let session = request.context.session.clone();
         let full_capture = request.command == "screenshot"
             && Args::parse(&request.argv).map_err(error)?.has("full");
+        let console_version = host.console_version();
         let scope = {
             let current = current_state(state)?;
             let slot = current
@@ -69,6 +72,12 @@ impl DisplayOperation {
                     })
                 })
                 .collect::<BackendResult<Vec<_>>>()?;
+            let display = current.slots.get(&slot).ok_or_else(stale_scope)?;
+            let display_version = if current.pixels_available() && display.plugged {
+                Some(display.version.ok_or_else(stale_scope)?)
+            } else {
+                None
+            };
             Self {
                 state: Arc::downgrade(state),
                 host,
@@ -76,6 +85,8 @@ impl DisplayOperation {
                 targets,
                 slot,
                 topology_epoch: current.topology_epoch,
+                console_version,
+                display_version,
                 bounds,
                 requires_display,
                 full_capture,
@@ -103,7 +114,22 @@ impl DisplayOperation {
         self.with_ownership(self.requires_display, |apps| {
             let mut windows = Vec::new();
             for app in apps {
-                windows.extend(app.windows().map_err(launch_error)?);
+                for window in app.windows().map_err(launch_error)? {
+                    if self.display_version.is_some() {
+                        let identity = backstage_launch::ProcessIdentity {
+                            pid: window.pid,
+                            created_at: window.birth,
+                        };
+                        let current = app
+                            .positioned_window(window.hwnd, identity)
+                            .map_err(launch_error)?;
+                        windows.extend(
+                            current.filter(|current| contained(current.bounds, self.bounds)),
+                        );
+                    } else {
+                        windows.push(window);
+                    }
+                }
             }
             order_windows(&mut windows).map_err(launch_error)?;
             Ok(windows)
@@ -152,7 +178,10 @@ impl DisplayOperation {
         if !self.host.health()?.allows_pixels() {
             return Err(suspended());
         }
-        if self.host.monitor(self.slot)? != self.bounds {
+        let version = self.display_version.ok_or_else(suspended)?;
+        if self.host.monitor(self.slot)? != self.bounds
+            || self.host.display_version(self.slot)? != version
+        {
             return Err(stale_scope());
         }
         Ok(())
@@ -165,6 +194,10 @@ impl DisplayOperation {
     ) -> BackendResult<T> {
         // These handles do not keep an app managed. Do the native queries with the
         // daemon mutex released and check the registry again before returning.
+        let requires_display = requires_display || self.display_version.is_some();
+        if self.host.console_version() != self.console_version {
+            return Err(stale_scope());
+        }
         let apps = self.check_state(requires_display, |app| app.native.ownership())?;
         if requires_display {
             self.check_host()?;
@@ -177,6 +210,9 @@ impl DisplayOperation {
         let result = inspect(&apps)?;
         if requires_display {
             self.check_host()?;
+        }
+        if self.host.console_version() != self.console_version {
+            return Err(stale_scope());
         }
         self.check_state(requires_display, |_| ())?;
         Ok(result)
@@ -206,7 +242,14 @@ impl OperationAuthority for DisplayOperation {
         self.with_ownership(self.requires_display, |apps| {
             let process = native_identity(window.process);
             for app in apps {
-                if app.owns_window(hwnd, process).map_err(launch_error)? {
+                let authorized = if self.display_version.is_some() {
+                    app.positioned_window(hwnd, process)
+                        .map_err(launch_error)?
+                        .is_some_and(|current| contained(current.bounds, self.bounds))
+                } else {
+                    app.owns_window(hwnd, process).map_err(launch_error)?
+                };
+                if authorized {
                     return Ok(());
                 }
             }
@@ -252,14 +295,26 @@ fn owner_matches(owner: &AppOwner, session: &str, user_owned: bool, full_capture
 }
 
 fn slot_bounds(state: &State, slot: u32, requires_display: bool) -> BackendResult<Monitor> {
-    if requires_display && !state.suspension.pixels_available() {
+    if state.topology_busy || state.unplugging || (requires_display && !state.pixels_available()) {
         return Err(suspended());
     }
     let display = state.slots.get(&slot).ok_or_else(stale_scope)?;
     if requires_display && !display.plugged {
         return Err(suspended());
     }
+    if !state.pixels_available() && display.plugged && !state.hidden_for_suspend {
+        return Err(suspended());
+    }
     Ok(display.bounds)
+}
+
+pub(super) fn contained(window: Monitor, lease: Monitor) -> bool {
+    window.left < window.right
+        && window.top < window.bottom
+        && window.left >= lease.left
+        && window.top >= lease.top
+        && window.right <= lease.right
+        && window.bottom <= lease.bottom
 }
 
 fn current_state(state: &Mutex<State>) -> BackendResult<MutexGuard<'_, State>> {
@@ -382,8 +437,10 @@ mod tests {
             ..Default::default()
         };
         let owner = AppOwner::Agent(context.session.clone());
-        let mut state = backend.state().unwrap();
-        let (slot, bounds) = backend.reserve(&mut state, None, &context, &owner).unwrap();
+        let (pending, bounds) = backend.reserve(None, &context, &owner).unwrap();
+        let slot = pending.slot;
+        drop(pending);
+        let state = backend.state().unwrap();
         // The fixture exercises the slot and lifecycle checks without launching an app.
         let scope = DisplayOperation {
             state: Arc::downgrade(&backend.state),
@@ -392,6 +449,8 @@ mod tests {
             targets: Vec::new(),
             slot,
             topology_epoch: state.topology_epoch,
+            console_version: 0,
+            display_version: requires_display.then_some((0, 0)),
             bounds,
             requires_display,
             full_capture: false,
@@ -436,6 +495,42 @@ mod tests {
         assert_eq!(scope.check_display().unwrap(), scope.bounds());
         host.bounds.lock().unwrap().left += 1;
         assert!(scope.check_snapshot().is_err());
+    }
+
+    #[test]
+    fn moving_the_same_window_to_a_real_output_invalidates_containment() {
+        let hwnd = 100;
+        let pid = 200;
+        let birth = 300;
+        let before = Window {
+            hwnd,
+            pid,
+            birth,
+            title: String::new(),
+            bounds: Monitor {
+                left: -300,
+                top: 10,
+                right: -100,
+                bottom: 300,
+            },
+            minimized: false,
+            visible: true,
+        };
+        let after = Window {
+            bounds: Monitor {
+                left: -1,
+                top: 10,
+                right: 199,
+                bottom: 300,
+            },
+            ..before.clone()
+        };
+        assert_eq!(
+            (before.hwnd, before.pid, before.birth),
+            (after.hwnd, after.pid, after.birth)
+        );
+        assert!(contained(before.bounds, BOUNDS));
+        assert!(!contained(after.bounds, BOUNDS));
     }
 
     #[test]

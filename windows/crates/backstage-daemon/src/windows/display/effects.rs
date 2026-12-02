@@ -19,8 +19,8 @@ use backstage_core::{
     state::{read_json, write_json},
 };
 use backstage_launch::{
-    AdoptedWindow, Monitor, Target, Window, WindowRestore, process_image, process_is_elevated,
-    resolve,
+    AdoptedWindow, AppOwnership, Monitor, ReleaseEffects, Target, Window, WindowRestore,
+    process_image, process_is_elevated, resolve,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -41,7 +41,7 @@ use windows_sys::Win32::{
     },
 };
 
-use super::{DisplayApp, DisplayBackend, NativeApp, launch_error};
+use super::{AppTransfer, DisplayApp, DisplayBackend, NativeApp, launch_error};
 use crate::{
     error,
     parity::{
@@ -132,7 +132,6 @@ impl DisplayBackend {
         policy: SendPolicy<'_>,
         context: &OperationContext,
     ) -> BackendResult<Option<AppTarget>> {
-        let mut state = self.state()?;
         let automatic = matches!(policy, SendPolicy::Automatic(_));
         let prepared = AdoptedWindow::prepare(hwnd).map_err(launch_error)?;
         let id = ProcessIdentity {
@@ -142,14 +141,31 @@ impl DisplayBackend {
         if matches!(policy, SendPolicy::Explicit { expected, .. } if expected != id) {
             return Err(BackendError::new("the selected window has changed"));
         }
-        let mut managed = state.apps.contains_key(&id);
-        for app in state.apps.values() {
+        let (mut managed, epoch, jobs) = {
+            let state = self.state()?;
+            if !state.pending_launches.is_empty() || !state.busy_apps.is_empty() {
+                if automatic {
+                    return Ok(None);
+                }
+                return Err(BackendError::new("another app placement is in progress"));
+            }
+            let jobs = state
+                .apps
+                .values()
+                .filter_map(|app| match &app.native {
+                    NativeApp::Job(process) => Some(process.ownership()),
+                    NativeApp::User(_) => None,
+                })
+                .collect::<Vec<_>>();
+            (state.apps.contains_key(&id), state.topology_epoch, jobs)
+        };
+        for job in jobs {
             if managed {
                 break;
             }
-            if let NativeApp::Job(process) = &app.native {
-                managed = process.pids().map_err(launch_error)?.contains(&id.pid);
-            }
+            managed = job
+                .owns_process(prepared.identity())
+                .map_err(launch_error)?;
         }
         if automatic && managed {
             return Ok(None);
@@ -162,6 +178,26 @@ impl DisplayBackend {
             .map_err(error)?;
         let window = prepared.window().map_err(launch_error)?;
         let user_monitor = self.host.physical_monitor_of(&window)?;
+        let host_ready = self.host.health()?.allows_pixels();
+        let audio_available = self.host.audio_available();
+        let elevated = process_is_elevated(id.pid).map_err(launch_error)?;
+        let windows = if automatic && has_open_dialog(hwnd) {
+            Windows::OwnedDialog
+        } else if user_monitor.is_some_and(|monitor| covers(window.bounds, monitor)) {
+            Windows::ExclusiveFullScreen
+        } else {
+            Windows::Open
+        };
+        let mut state = self.state()?;
+        if state.topology_epoch != epoch
+            || !state.pending_launches.is_empty()
+            || !state.busy_apps.is_empty()
+        {
+            if automatic {
+                return Ok(None);
+            }
+            return Err(BackendError::new("app placement changed before send"));
+        }
         let facts = SendFacts {
             app: AppFacts {
                 exe: &executable,
@@ -169,22 +205,15 @@ impl DisplayBackend {
                 windows_directory: &windows_directory,
                 shell_host: false,
                 backstage_process: id.pid == std::process::id(),
-                elevated: process_is_elevated(id.pid).map_err(launch_error)?,
+                elevated,
                 responsible_for_backstage: false,
             },
-            display_available: state.suspension.pixels_available()
-                && self.host.health()?.allows_pixels(),
-            audio_available: self.host.audio_available(),
+            display_available: state.pixels_available() && host_ready,
+            audio_available,
             live: true,
             managed,
             on_other_backstage_display: user_monitor.is_none(),
-            windows: if automatic && has_open_dialog(hwnd) {
-                Windows::OwnedDialog
-            } else if user_monitor.is_some_and(|monitor| covers(window.bounds, monitor)) {
-                Windows::ExclusiveFullScreen
-            } else {
-                Windows::Open
-            },
+            windows,
         };
         let decision = match policy {
             SendPolicy::Explicit { confirmed, .. } => assess_send(&facts, confirmed),
@@ -228,11 +257,24 @@ impl DisplayBackend {
             }
         }
         let owner = AppOwner::User;
-        let (slot, monitor) = self.reserve(&mut state, None, context, &owner)?;
-        let mut audio = self.host.mute(id, &[id.pid])?;
+        state.busy_apps.insert(id);
+        let _adopting = AppTransfer {
+            backend: self,
+            id,
+            app: None,
+        };
+        drop(state);
+        let (pending, monitor) = self.reserve(None, context, &owner)?;
+        let slot = pending.slot;
+        let version = self.placement_version(slot)?;
+        let mut audio = self.attach_audio(id, prepared.ownership())?;
         if automatic && has_open_dialog(hwnd) {
             audio.release().map_err(launch_error)?;
             return Ok(None);
+        }
+        if let Err(failure) = self.verify_placement(slot, monitor, version) {
+            audio.release().map_err(launch_error)?;
+            return Err(failure);
         }
         let native = match UserWindow::send(&self.home, prepared, monitor) {
             Ok(window) => window,
@@ -255,7 +297,7 @@ impl DisplayBackend {
             display: Some(slot),
             user_owned: true,
         };
-        state.apps.insert(
+        self.state()?.apps.insert(
             id,
             DisplayApp {
                 owner,
@@ -269,11 +311,13 @@ impl DisplayBackend {
     }
 
     pub(super) fn auto_send(&self) -> BackendResult<()> {
+        if !self.host.audio_available() {
+            return Ok(());
+        }
         let now = Instant::now();
         {
             let mut state = self.state()?;
-            if !state.suspension.pixels_available()
-                || !self.host.audio_available()
+            if !state.pixels_available()
                 || state.auto_send.scan_after.is_some_and(|after| now < after)
             {
                 return Ok(());
@@ -510,6 +554,10 @@ impl UserWindow {
 
     pub(super) fn window(&self) -> BackendResult<Window> {
         self.window.window().map_err(launch_error)
+    }
+
+    pub(super) fn ownership(&self) -> AppOwnership {
+        self.window.ownership()
     }
 
     pub(super) fn is_live(&self) -> BackendResult<bool> {
