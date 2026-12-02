@@ -78,6 +78,7 @@ dependencies = [
  "backstage-core",
  "backstage-ipc",
  "backstage-trayui",
+ "backstage-win",
  "serde",
  "serde_json",
  "sysinfo",
@@ -171,6 +172,7 @@ name = "backstage-launch"
 version = "0.1.0"
 dependencies = [
  "backstage-fixture-hook",
+ "backstage-win",
  "quick-xml",
  "serde",
  "serde_json",

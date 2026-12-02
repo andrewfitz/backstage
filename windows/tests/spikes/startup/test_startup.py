@@ -1,13 +1,15 @@
 """Portable assertions for the native startup evidence checks."""
 
 from copy import deepcopy
+import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier, Lock
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from run import check_diagnostics, check_native, check_sentinel, run_pair
+from capture import drain
+from run import check_diagnostics, check_native, check_prepare_capture, check_sentinel, run_pair
 from support import DisposableDaemon, daemon_task_suffix
 
 
@@ -35,6 +37,23 @@ def status():
 
 
 class StartupTests(unittest.TestCase):
+    def test_captured_start_waits_for_both_eofs_after_child_exit(self):
+        child = Mock(args=["backstage.exe", "start"])
+        child.poll.return_value = 0
+        with patch("capture.time.monotonic", side_effect=[0, 30]):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                drain(child, 30, peek=lambda stream: 0 if stream is child.stdout else None)
+        result = drain(child, 30, peek=lambda _: None)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"", b""))
+
+    def test_capture_completion_requires_same_live_tray_birth(self):
+        census = observed()
+        census["caller"].update(elevated=False, integrity=0x2000)
+        census["daemons"][0]["birth"] = 12345
+        check_prepare_capture(census, {"pid": 42, "started_at": 12345}, 42)
+        with self.assertRaisesRegex(AssertionError, "process identity"):
+            check_prepare_capture(census, {"pid": 42, "started_at": 12346}, 42)
+
     def test_concurrent_starts_agree_on_one_pid(self):
         entered = Barrier(2)
 
