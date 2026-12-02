@@ -1,5 +1,7 @@
 #[cfg(windows)]
 mod activation;
+#[cfg(windows)]
+mod activation_nic;
 #[cfg(any(windows, test))]
 mod activation_policy;
 #[cfg(windows)]

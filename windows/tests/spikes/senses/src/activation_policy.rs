@@ -1,3 +1,15 @@
+pub fn parse_mac(text: &str) -> Option<[u8; 6]> {
+    let digits = text.replace([':', '-'], "");
+    if digits.len() != 12 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut mac = [0; 6];
+    for (index, byte) in mac.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&digits[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    Some(mac)
+}
+
 pub fn scoped_case(run: &str, case: &str, operation: &str) -> bool {
     let Some(id) = run.strip_prefix("run-") else {
         return false;
@@ -40,6 +52,24 @@ mod tests {
         assert!(!scoped_case(RUN, "posted-click", "uia-invoke"));
         assert!(!scoped_case(RUN, "wgc", "wgc"));
         assert!(!scoped_case("run-not-a-run", "uia-invoke", "uia-invoke"));
+    }
+
+    #[test]
+    fn adapter_mac_comparison_matches_the_runner_normalization() {
+        let pin = parse_mac("021abC234567");
+        assert_eq!(pin, Some([2, 26, 188, 35, 69, 103]));
+        assert_eq!(parse_mac("02:1A:BC:23:45:67"), pin);
+        assert_eq!(parse_mac("02-1a-bc-23-45-67"), pin);
+        assert_ne!(parse_mac("02-1a-bc-23-45-68"), pin);
+        for invalid in [
+            "",
+            "０21abc234567",
+            "02-1a-bc-23-45",
+            "02 1a bc 23 45 67",
+            "GG1abc234567",
+        ] {
+            assert_eq!(parse_mac(invalid), None);
+        }
     }
 
     #[test]
