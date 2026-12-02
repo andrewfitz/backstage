@@ -35,6 +35,18 @@ impl Scene {
         (self.snapshot_valid)() && (self.in_scope)(window)
     }
 
+    fn contains_visible(&self, window: &Window) -> bool {
+        let b = window.bounds;
+        window.visible
+            && !window.minimized
+            && b.left < b.right
+            && b.top < b.bottom
+            && b.left >= self.monitor.left
+            && b.right <= self.monitor.right
+            && b.top >= self.monitor.top
+            && b.bottom <= self.monitor.bottom
+    }
+
     fn validate(&self) -> BackendResult<()> {
         if (self.snapshot_valid)() {
             Ok(())
@@ -62,6 +74,10 @@ pub trait QualifiedRoutes: Send + Sync {
     /// Check E3/E8 containment and E7 action support for this target. Called
     /// again by the provider immediately before dispatching a native effect.
     fn permits_action(&self, _window: &Window, _args: &Args) -> bool {
+        false
+    }
+
+    fn permits_classic_menu(&self, _window: &Window) -> bool {
         false
     }
 
@@ -135,6 +151,7 @@ impl Senses {
                 scene,
                 first.pid,
                 cancellation,
+                &|_| false,
             );
         }
         match args.command.as_str() {
@@ -143,19 +160,23 @@ impl Senses {
             _ => return Err(BackendError::new("unsupported display command")),
         }
 
-        if !scene
-            .windows
-            .iter()
-            .any(|window| scene.check(window) && self.routes.permits_action(window, &args))
-        {
+        if !scene.windows.iter().any(|window| {
+            scene.contains_visible(window)
+                && scene.check(window)
+                && self.routes.permits_action(window, &args)
+        }) {
             return Err(real_input());
         }
         let guarded = Scene {
             in_scope: {
-                let in_scope = Arc::clone(&scene.in_scope);
+                let original = scene.clone();
                 let args = Arc::clone(&args);
                 let routes = Arc::clone(&self.routes);
-                Arc::new(move |window| in_scope(window) && routes.permits_action(window, &args))
+                Arc::new(move |window| {
+                    original.contains_visible(window)
+                        && original.check(window)
+                        && routes.permits_action(window, &args)
+                })
             },
             ..scene.clone()
         };
@@ -170,6 +191,7 @@ impl Senses {
                 &guarded,
                 first.pid,
                 cancellation,
+                &|window| self.routes.permits_classic_menu(window),
             )
         } else {
             gestures::execute(&args, &guarded, cancellation, &|window, op| {
