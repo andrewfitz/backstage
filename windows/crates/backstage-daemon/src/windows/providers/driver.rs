@@ -207,7 +207,7 @@ impl DriverAdapter {
     }
 
     pub(super) fn unplug(&self, slot: u32) -> BackendResult<()> {
-        slot_id(slot)?;
+        let removed = slot_id(slot)?;
         let mut state = self.state()?;
         if state.placed.contains(&slot) {
             // Check for an unplanned change before editing any native lease.
@@ -216,7 +216,7 @@ impl DriverAdapter {
         if state.placed.contains(&slot) || state.cleanup.contains(&slot) {
             state.leases.unplug(slot).map_err(error)?;
             if state.placed.remove(&slot) {
-                self.layout_after_unplug(&mut state);
+                self.layout_after_unplug(&mut state, removed);
             }
             state.cleanup.remove(&slot);
         }
@@ -371,23 +371,34 @@ impl DriverAdapter {
         Err(BackendError::new("hidden display layout changed"))
     }
 
-    fn layout_after_unplug(&self, state: &mut LeaseState) {
+    fn layout_after_unplug(&self, state: &mut LeaseState, removed: u8) {
         state.lease_epoch = state.lease_epoch.wrapping_add(1);
         if state.placed.is_empty() {
             state.layout = None;
             state.layout_invalid = false;
-        } else if !state.layout_invalid
-            && let Ok(layout) = self.verified_layout(state, &state.placed)
-            && let Some(previous) = state.layout.as_ref()
-            && state
-                .placed
-                .iter()
-                .all(|&slot| slot_id(slot).is_ok_and(|id| layout.bounds(id) == previous.bounds(id)))
-        {
-            state.layout = Some(layout);
-        } else {
-            state.layout_invalid = true;
+            return;
         }
+        if state.layout_invalid {
+            return;
+        }
+        if let Some(previous) = &state.layout {
+            // The IOCTL can complete before the removed path disappears from CCD.
+            // Until then, publish no fresh authorization for surviving leases.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Ok(layout) = self.verified_layout(state, &state.placed)
+                    && layout.agrees_after_unplug(previous, removed)
+                {
+                    state.layout = Some(layout);
+                    return;
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+        state.layout_invalid = true;
     }
 
     fn await_layout(&self, state: &LeaseState, expected: &BTreeSet<u32>) -> BackendResult<()> {
