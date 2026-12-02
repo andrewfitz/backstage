@@ -5,7 +5,9 @@ param(
     [ValidateRange(10, 300)]
     [int]$TimeoutSeconds = 60,
     [string]$OutputPath,
-    [switch]$Observe
+    [switch]$Observe,
+    [ValidateRange(1, 300)]
+    [int]$FixtureStartupTimeoutSeconds = 30
 )
 
 $ErrorActionPreference = 'Stop'
@@ -23,8 +25,11 @@ $result = $null
 
 try {
     New-Item -Path $runDirectory -ItemType Directory | Out-Null
+    # Both processes read the same Windows performance counter.
+    $deadline = [Diagnostics.Stopwatch]::GetTimestamp() + $TimeoutSeconds * [Diagnostics.Stopwatch]::Frequency
     $actionArgs = '-NoProfile -NonInteractive -WindowStyle Hidden -MTA -ExecutionPolicy RemoteSigned ' +
-        "-File `"$script`" -Probe $Probe -ResultPath `"$resultPath`" -RunId $runId"
+        "-File `"$script`" -Probe $Probe -ResultPath `"$resultPath`" -RunId $runId " +
+        "-DeadlineTimestamp $deadline -FixtureStartupTimeoutSeconds $FixtureStartupTimeoutSeconds"
     $action = New-ScheduledTaskAction -Execute $powershell -Argument $actionArgs
     $principal = New-ScheduledTaskPrincipal -UserId $identity.User.Value -LogonType Interactive -RunLevel Limited
     $limit = New-TimeSpan -Seconds ($TimeoutSeconds + 10)
@@ -33,9 +38,8 @@ try {
     $registered = $true
     Start-ScheduledTask -TaskName $taskName
 
-    $elapsed = [Diagnostics.Stopwatch]::StartNew()
     while (-not (Test-Path -LiteralPath $resultPath -PathType Leaf)) {
-        if ($elapsed.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
+        if ([Diagnostics.Stopwatch]::GetTimestamp() -ge $deadline) {
             $info = Get-ScheduledTaskInfo -TaskName $taskName
             $exitCode = '{0:X8}' -f $info.LastTaskResult
             throw "Interactive task produced no result (Task Scheduler result 0x$exitCode). Check that the SSH account is signed in at the Windows desktop."
