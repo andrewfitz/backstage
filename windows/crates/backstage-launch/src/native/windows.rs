@@ -1,0 +1,897 @@
+use super::*;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+use std::sync::{
+    Mutex, MutexGuard,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
+use std::thread::JoinHandle;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::UI::Accessibility::*;
+use windows_sys::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+};
+use windows_sys::core::BOOL;
+
+const EX_STYLE_MASK: u32 = WS_EX_APPWINDOW | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+
+impl From<RECT> for Monitor {
+    fn from(rect: RECT) -> Self {
+        Self {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+        }
+    }
+}
+
+impl From<Monitor> for RECT {
+    fn from(bounds: Monitor) -> Self {
+        Self {
+            left: bounds.left,
+            top: bounds.top,
+            right: bounds.right,
+            bottom: bounds.bottom,
+        }
+    }
+}
+
+impl Monitor {
+    fn width(self) -> i32 {
+        self.right.saturating_sub(self.left)
+    }
+    fn height(self) -> i32 {
+        self.bottom.saturating_sub(self.top)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct MonitorIdentity {
+    handle: usize,
+    device: [u16; 32],
+}
+
+pub fn validate_monitor(bounds: Monitor, primary: bool) -> Result<MonitorIdentity, LaunchError> {
+    if bounds.width() <= 0 || bounds.height() <= 0 {
+        return Err(LaunchError::Refused("invalid monitor bounds"));
+    }
+    let handle = unsafe { MonitorFromRect(&bounds.into(), MONITOR_DEFAULTTONULL) };
+    if handle.is_null() {
+        return Err(LaunchError::Refused("the requested monitor is unavailable"));
+    }
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    checked(
+        unsafe { GetMonitorInfoW(handle, &mut info.monitorInfo) },
+        "query monitor",
+    )?;
+    if Monitor::from(info.monitorInfo.rcMonitor) != bounds
+        || (info.monitorInfo.dwFlags & 1 != 0) != primary
+    {
+        return Err(LaunchError::Refused(
+            "the requested monitor no longer matches the display topology",
+        ));
+    }
+    if !primary {
+        struct Overlap {
+            selected: HMONITOR,
+            bounds: Monitor,
+            found: bool,
+        }
+        unsafe extern "system" fn inspect(
+            monitor: HMONITOR,
+            _: HDC,
+            bounds: *mut RECT,
+            data: LPARAM,
+        ) -> BOOL {
+            let context = unsafe { &mut *(data as *mut Overlap) };
+            if monitor != context.selected && intersects(context.bounds, unsafe { *bounds }.into())
+            {
+                context.found = true;
+            }
+            1
+        }
+        let mut overlap = Overlap {
+            selected: handle,
+            bounds,
+            found: false,
+        };
+        checked(
+            unsafe {
+                EnumDisplayMonitors(
+                    null_mut(),
+                    null(),
+                    Some(inspect),
+                    (&mut overlap as *mut Overlap) as LPARAM,
+                )
+            },
+            "check for overlapping displays",
+        )?;
+        if overlap.found {
+            return Err(LaunchError::Refused(
+                "the requested hidden monitor overlaps another display",
+            ));
+        }
+    }
+    Ok(MonitorIdentity {
+        handle: handle as usize,
+        device: info.szDevice,
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WindowOwner {
+    process: ProcessIdentity,
+    thread: u32,
+}
+
+fn window_owner(hwnd: HWND, job: Option<&Handle>) -> Option<WindowOwner> {
+    let mut pid = 0;
+    let thread = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    if thread == 0 || pid == 0 {
+        return None;
+    }
+    let process = Handle::new(
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) },
+        "open window process",
+    )
+    .ok()?;
+    if let Some(job) = job {
+        let mut member = 0;
+        if unsafe { IsProcessInJob(process.raw(), job.raw(), &mut member) } == 0 || member == 0 {
+            return None;
+        }
+    }
+    let identity = process_identity(process.raw(), pid).ok()?;
+    let mut current_pid = 0;
+    if unsafe { GetWindowThreadProcessId(hwnd, &mut current_pid) } != thread || current_pid != pid {
+        return None;
+    }
+    Some(WindowOwner {
+        process: identity,
+        thread,
+    })
+}
+
+struct WindowInfo {
+    window: Window,
+    owner: WindowOwner,
+    ex_style: u32,
+}
+
+impl WindowInfo {
+    fn read(hwnd: HWND, owner: WindowOwner) -> Result<Self, LaunchError> {
+        let mut rect = RECT::default();
+        checked(
+            unsafe { GetWindowRect(hwnd, &mut rect) },
+            "read window rectangle",
+        )?;
+        let visible = unsafe { IsWindowVisible(hwnd) } != 0;
+        let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+        let len = unsafe { GetWindowTextLengthW(hwnd) }.clamp(0, 32767);
+        let mut title = vec![0; (len + 1) as usize];
+        let count = unsafe { GetWindowTextW(hwnd, title.as_mut_ptr(), len + 1) }.max(0);
+        Ok(Self {
+            window: Window {
+                hwnd: hwnd as usize,
+                pid: owner.process.pid,
+                title: String::from_utf16_lossy(&title[..count as usize]),
+                bounds: rect.into(),
+                visible,
+            },
+            owner,
+            ex_style,
+        })
+    }
+
+    fn verify(&self) -> Result<HWND, LaunchError> {
+        let hwnd = self.window.hwnd as HWND;
+        if window_owner(hwnd, None) != Some(self.owner) {
+            return Err(LaunchError::Refused(
+                "the window no longer belongs to this process",
+            ));
+        }
+        Ok(hwnd)
+    }
+}
+
+fn eligible(hwnd: HWND) -> bool {
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut rect) } == 0
+        || rect.left >= rect.right
+        || rect.top >= rect.bottom
+    {
+        return false;
+    }
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+    let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    style & WS_CHILD == 0
+        && (style & (WS_CAPTION | WS_THICKFRAME | WS_VISIBLE) != 0
+            || ex_style & WS_EX_APPWINDOW != 0)
+}
+
+fn enumerate(job: &Handle) -> Result<Vec<WindowInfo>, LaunchError> {
+    let mut handles: Vec<usize> = Vec::new();
+    unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
+        let handles = unsafe { &mut *(data as *mut Vec<usize>) };
+        handles.push(hwnd as usize);
+        1
+    }
+    checked(
+        unsafe { EnumWindows(Some(collect), (&mut handles as *mut Vec<usize>) as isize) },
+        "enumerate desktop windows",
+    )?;
+    let mut windows = Vec::new();
+    for handle in handles {
+        let hwnd = handle as HWND;
+        if let Some(owner) = window_owner(hwnd, Some(job))
+            && eligible(hwnd)
+        {
+            match WindowInfo::read(hwnd, owner) {
+                Ok(window) => windows.push(window),
+                Err(error) if window_owner(hwnd, Some(job)) == Some(owner) => return Err(error),
+                _ => {}
+            }
+        }
+    }
+    Ok(windows)
+}
+
+pub fn job_windows(job: &Handle) -> Result<Vec<Window>, LaunchError> {
+    Ok(enumerate(job)?
+        .into_iter()
+        .filter(|info| info.window.visible)
+        .map(|info| info.window)
+        .collect())
+}
+
+fn require_job_window(job: &Handle, handle: usize) -> Result<HWND, LaunchError> {
+    let hwnd = handle as HWND;
+    if window_owner(hwnd, Some(job)).is_none()
+        || !eligible(hwnd)
+        || unsafe { IsWindowVisible(hwnd) } == 0
+    {
+        return Err(LaunchError::Refused("window is not in this launch job"));
+    }
+    Ok(hwnd)
+}
+
+pub fn close_job_window(job: &Handle, handle: usize) -> Result<(), LaunchError> {
+    let hwnd = require_job_window(job, handle)?;
+    checked(
+        unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) },
+        "request window close",
+    )
+}
+
+pub fn raise_job_window(job: &Handle, handle: usize) -> Result<(), LaunchError> {
+    let hwnd = require_job_window(job, handle)?;
+    checked(
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                HWND_TOP,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER,
+            )
+        },
+        "raise window",
+    )
+}
+
+pub fn resize_job_window(
+    job: &Handle,
+    handle: usize,
+    width: i32,
+    height: i32,
+    monitor: Monitor,
+) -> Result<(), LaunchError> {
+    let hwnd = require_job_window(job, handle)?;
+    let owner = window_owner(hwnd, Some(job)).ok_or(LaunchError::Refused(
+        "window is no longer in this launch job",
+    ))?;
+    let info = WindowInfo::read(hwnd, owner)?;
+    resize_window(&info, width, height, monitor)
+}
+
+fn resize_window(
+    info: &WindowInfo,
+    width: i32,
+    height: i32,
+    monitor: Monitor,
+) -> Result<(), LaunchError> {
+    if width <= 0 || height <= 0 || width > monitor.width() || height > monitor.height() {
+        return Err(LaunchError::Invalid(
+            "invalid window dimensions for the hidden monitor".into(),
+        ));
+    }
+    let monitor_identity = validate_monitor(monitor, false)?;
+    let mut bounds = info.window.bounds;
+    bounds.right = bounds.left.saturating_add(width);
+    bounds.bottom = bounds.top.saturating_add(height);
+    if validate_monitor(monitor, false)? != monitor_identity {
+        return Err(LaunchError::Refused(
+            "the hidden monitor changed before resizing the window",
+        ));
+    }
+    change_window(info, info.ex_style, fit(bounds, monitor, false), 0)
+}
+
+fn set_style(hwnd: HWND, style: u32) -> Result<(), LaunchError> {
+    unsafe { SetLastError(0) };
+    let old = unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style as isize) };
+    if old == 0 && unsafe { GetLastError() } != 0 {
+        return Err(system("update window styles"));
+    }
+    Ok(())
+}
+
+fn move_window(hwnd: HWND, bounds: Monitor, extra: u32) -> Result<(), LaunchError> {
+    let flags = SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | extra;
+    checked(
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                bounds.left,
+                bounds.top,
+                bounds.width(),
+                bounds.height(),
+                flags,
+            )
+        },
+        "place window",
+    )
+}
+
+fn fit(bounds: Monitor, target: Monitor, reposition: bool) -> Monitor {
+    let width = bounds.width().min(target.width());
+    let height = bounds.height().min(target.height());
+    let left = if reposition {
+        target.left
+    } else {
+        bounds.left.clamp(target.left, target.right - width)
+    };
+    let top = if reposition {
+        target.top
+    } else {
+        bounds.top.clamp(target.top, target.bottom - height)
+    };
+    Monitor {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    }
+}
+
+fn intersects(a: Monitor, b: Monitor) -> bool {
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+}
+
+fn managed_style(original: u32, taskbar: bool) -> u32 {
+    if taskbar {
+        original | WS_EX_NOACTIVATE
+    } else {
+        (original & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+    }
+}
+
+fn change_window(
+    info: &WindowInfo,
+    style: u32,
+    bounds: Monitor,
+    flags: u32,
+) -> Result<(), LaunchError> {
+    let hwnd = info.verify()?;
+    if style != info.ex_style {
+        set_style(hwnd, style)?;
+    }
+    if let Err(error) = move_window(hwnd, bounds, flags) {
+        return match set_style(hwnd, info.ex_style) {
+            Ok(()) => Err(error),
+            Err(rollback) => Err(rollback_error(error, rollback)),
+        };
+    }
+    Ok(())
+}
+
+pub fn foreground_window() -> Option<usize> {
+    let hwnd = unsafe { GetForegroundWindow() };
+    (!hwnd.is_null()).then_some(hwnd as usize)
+}
+
+pub struct AdoptedWindow {
+    original: WindowInfo,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WindowRestore {
+    pub hwnd: usize,
+    pub process: ProcessIdentity,
+    pub thread: u32,
+    pub bounds: Monitor,
+    pub ex_style: u32,
+}
+
+impl WindowRestore {
+    /// Restore only the window and owner recorded before sending it backstage.
+    pub fn restore(self) -> Result<(), LaunchError> {
+        let hwnd = self.hwnd as HWND;
+        let owner = WindowOwner {
+            process: self.process,
+            thread: self.thread,
+        };
+        if window_owner(hwnd, None) != Some(owner) {
+            return Err(LaunchError::Refused(
+                "the window no longer belongs to this process",
+            ));
+        }
+        let current = WindowInfo::read(hwnd, owner)?;
+        let style = (current.ex_style & !EX_STYLE_MASK) | (self.ex_style & EX_STYLE_MASK);
+        change_window(&current, style, self.bounds, 0)
+    }
+}
+
+impl AdoptedWindow {
+    pub fn adopt(handle: usize, destination: Monitor, taskbar: bool) -> Result<Self, LaunchError> {
+        let window = Self::prepare(handle)?;
+        window.send(destination, taskbar)?;
+        Ok(window)
+    }
+
+    /// Capture restoration data before moving the window so the caller can journal it.
+    pub fn prepare(handle: usize) -> Result<Self, LaunchError> {
+        let hwnd = handle as HWND;
+        let owner =
+            window_owner(hwnd, None).ok_or(LaunchError::Refused("window owner is unavailable"))?;
+        let original = WindowInfo::read(hwnd, owner)?;
+        let process = Handle::new(
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, owner.process.pid) },
+            "open window owner",
+        )?;
+        if privileged(process.raw())? {
+            return Err(LaunchError::Refused(
+                "elevated or UIAccess windows cannot be sent backstage",
+            ));
+        }
+        if !original.window.visible
+            || !eligible(hwnd)
+            || unsafe { IsIconic(hwnd) | IsZoomed(hwnd) } != 0
+        {
+            return Err(LaunchError::Refused(
+                "send requires a visible, restored top-level window",
+            ));
+        }
+        Ok(Self { original })
+    }
+
+    pub fn journal_record(&self) -> WindowRestore {
+        WindowRestore {
+            hwnd: self.original.window.hwnd,
+            process: self.original.owner.process,
+            thread: self.original.owner.thread,
+            bounds: self.original.window.bounds,
+            ex_style: self.original.ex_style,
+        }
+    }
+
+    pub fn send(&self, destination: Monitor, taskbar: bool) -> Result<(), LaunchError> {
+        let monitor = validate_monitor(destination, false)?;
+        let current = WindowInfo::read(self.original.verify()?, self.original.owner)?;
+        if current.window.bounds != self.original.window.bounds
+            || current.ex_style != self.original.ex_style
+            || !current.window.visible
+            || unsafe {
+                IsIconic(current.window.hwnd as HWND) | IsZoomed(current.window.hwnd as HWND)
+            } != 0
+        {
+            return Err(LaunchError::Refused(
+                "the window changed after its placement was recorded",
+            ));
+        }
+        if validate_monitor(destination, false)? != monitor {
+            return Err(LaunchError::Refused(
+                "the hidden monitor changed before send",
+            ));
+        }
+        change_window(
+            &current,
+            managed_style(current.ex_style, taskbar),
+            fit(current.window.bounds, destination, true),
+            0,
+        )
+    }
+
+    pub fn identity(&self) -> ProcessIdentity {
+        self.original.owner.process
+    }
+
+    pub fn window(&self) -> Result<Window, LaunchError> {
+        Ok(WindowInfo::read(self.original.verify()?, self.original.owner)?.window)
+    }
+
+    pub fn move_to(&self, destination: Monitor) -> Result<(), LaunchError> {
+        let monitor = validate_monitor(destination, false)?;
+        let current = WindowInfo::read(self.original.verify()?, self.original.owner)?;
+        if validate_monitor(destination, false)? != monitor {
+            return Err(LaunchError::Refused(
+                "the hidden monitor changed before moving the window",
+            ));
+        }
+        change_window(
+            &current,
+            current.ex_style,
+            fit(current.window.bounds, destination, true),
+            0,
+        )
+    }
+
+    pub fn resize(&self, width: i32, height: i32, monitor: Monitor) -> Result<(), LaunchError> {
+        let current = WindowInfo::read(self.original.verify()?, self.original.owner)?;
+        resize_window(&current, width, height, monitor)
+    }
+
+    pub fn restore(&self) -> Result<(), LaunchError> {
+        self.journal_record().restore()
+    }
+}
+
+thread_local! {
+    static WINDOW_EVENT: Cell<bool> = const { Cell::new(false) };
+}
+
+unsafe extern "system" fn window_event(
+    _: HWINEVENTHOOK,
+    _: u32,
+    hwnd: HWND,
+    object: i32,
+    child: i32,
+    _: u32,
+    _: u32,
+) {
+    if !hwnd.is_null() && object == OBJID_WINDOW && child == 0 {
+        WINDOW_EVENT.set(true);
+    }
+}
+
+pub struct Tracker {
+    state: Arc<Mutex<Tracking>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Tracker {
+    pub fn start(
+        job: Arc<Handle>,
+        monitor: Monitor,
+        monitor_identity: MonitorIdentity,
+        reveal_first: bool,
+        taskbar: bool,
+    ) -> Result<Self, LaunchError> {
+        let state = Arc::new(Mutex::new(Tracking {
+            monitor,
+            monitor_identity,
+            originals: HashMap::new(),
+            hidden: None,
+            seen: HashSet::new(),
+            active: true,
+            has_window: false,
+        }));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_state = state.clone();
+        let thread_stop = stop.clone();
+        let (ready, setup) = mpsc::sync_channel(1);
+        let thread = std::thread::Builder::new()
+            .name("backstage-window-tracker".into())
+            .spawn(move || {
+                if unsafe {
+                    SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+                }
+                .is_null()
+                {
+                    let _ = ready.send(Err(system("set window tracking DPI context")));
+                    return;
+                }
+                let mut message = MSG::default();
+                unsafe { PeekMessageW(&mut message, null_mut(), 0, 0, PM_NOREMOVE) };
+                let hook = unsafe {
+                    SetWinEventHook(
+                        EVENT_OBJECT_CREATE,
+                        EVENT_OBJECT_LOCATIONCHANGE,
+                        null_mut(),
+                        Some(window_event),
+                        0,
+                        0,
+                        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                    )
+                };
+                if hook.is_null() {
+                    let _ = ready.send(Err(system("install window tracking hook")));
+                    return;
+                }
+                let _ = ready.send(Ok(()));
+                let mut next_scan = Instant::now();
+                while !thread_stop.load(Ordering::Acquire) {
+                    for _ in 0..128 {
+                        if unsafe { PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) } == 0 {
+                            break;
+                        }
+                        unsafe { DispatchMessageW(&message) };
+                    }
+                    if WINDOW_EVENT.replace(false) || Instant::now() >= next_scan {
+                        let Ok(mut tracking) = thread_state.lock() else {
+                            break;
+                        };
+                        if tracking.active
+                            && let Err(error) = tracking.scan(&job, reveal_first, taskbar)
+                        {
+                            // The process tree must not continue when even hiding it has failed.
+                            tracking.active = false;
+                            tracking.has_window = false;
+                            unsafe { TerminateJobObject(job.raw(), 1) };
+                            eprintln!("backstage window tracking: {error}");
+                        }
+                        next_scan = Instant::now() + Duration::from_millis(35);
+                    }
+                    std::thread::park_timeout(Duration::from_millis(8));
+                }
+                unsafe { UnhookWinEvent(hook) };
+            })
+            .map_err(|source| LaunchError::System {
+                operation: "start window tracking thread",
+                source,
+            })?;
+        let tracker = Self {
+            state,
+            stop,
+            thread: Some(thread),
+        };
+        setup
+            .recv()
+            .map_err(|_| LaunchError::Invalid("window tracker stopped during setup".into()))??;
+        Ok(tracker)
+    }
+
+    pub fn has_window(&self) -> Result<bool, LaunchError> {
+        Ok(self.lock()?.has_window)
+    }
+
+    pub fn lock(&self) -> Result<MutexGuard<'_, Tracking>, LaunchError> {
+        self.state
+            .lock()
+            .map_err(|_| LaunchError::Invalid("window tracker state is unavailable".into()))
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(thread) = self.thread.take() {
+            self.stop.store(true, Ordering::Release);
+            thread.thread().unpark();
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for Tracker {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+pub struct Tracking {
+    monitor: Monitor,
+    monitor_identity: MonitorIdentity,
+    originals: HashMap<usize, WindowInfo>,
+    hidden: Option<HashMap<usize, WindowOwner>>,
+    seen: HashSet<u32>,
+    active: bool,
+    has_window: bool,
+}
+
+impl Tracking {
+    fn scan(&mut self, job: &Handle, reveal_first: bool, taskbar: bool) -> Result<(), LaunchError> {
+        let monitor = self.monitor;
+        if self.hidden.is_some()
+            || validate_monitor(monitor, false).ok() != Some(self.monitor_identity)
+        {
+            return self.hide(job);
+        }
+        let windows = enumerate(job)?;
+        self.originals.retain(|handle, original| {
+            window_owner(*handle as HWND, Some(job)) == Some(original.owner)
+        });
+        self.has_window = false;
+        for mut info in windows {
+            let handle = info.window.hwnd;
+            let first = !self.seen.contains(&info.window.pid);
+            let reveal =
+                reveal_first && first && !info.window.visible && !info.window.title.is_empty();
+            if !info.window.visible && !reveal {
+                continue;
+            }
+            if unsafe { IsIconic(handle as HWND) } != 0 {
+                self.has_window = true;
+                self.seen.insert(info.window.pid);
+                continue;
+            }
+            let bounds = fit(
+                info.window.bounds,
+                monitor,
+                !intersects(info.window.bounds, monitor),
+            );
+            let style = if reveal_first {
+                managed_style(info.ex_style, taskbar)
+            } else {
+                info.ex_style
+            };
+            if bounds != info.window.bounds || style != info.ex_style || reveal {
+                if let Err(error) = change_window(
+                    &info,
+                    style,
+                    bounds,
+                    if reveal { SWP_SHOWWINDOW } else { 0 },
+                ) {
+                    if window_owner(handle as HWND, Some(job)) != Some(info.owner) {
+                        continue;
+                    }
+                    return Err(error);
+                }
+            }
+            self.has_window = true;
+            self.seen.insert(info.window.pid);
+            if reveal_first {
+                // The first hidden window becomes a regular visible window when released.
+                info.window.visible = true;
+                self.originals.entry(handle).or_insert(info);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn release(&mut self, job: &Handle, destination: Monitor) -> Result<(), LaunchError> {
+        self.place_windows(job, destination, true, true)?;
+        self.active = false;
+        Ok(())
+    }
+
+    pub fn monitor(&self) -> Monitor {
+        self.monitor
+    }
+
+    pub fn hide(&mut self, job: &Handle) -> Result<(), LaunchError> {
+        let mut hidden = self.hidden.take().unwrap_or_default();
+        let result = self.change_visibility(job, &mut hidden);
+        self.hidden = Some(hidden);
+        self.has_window = false;
+        result
+    }
+
+    fn change_visibility(
+        &self,
+        job: &Handle,
+        hidden: &mut HashMap<usize, WindowOwner>,
+    ) -> Result<(), LaunchError> {
+        let mut changed = Vec::new();
+        for info in enumerate(job)? {
+            if !info.window.visible {
+                continue;
+            }
+            if let Err(error) =
+                change_window(&info, info.ex_style, info.window.bounds, SWP_HIDEWINDOW)
+            {
+                if window_owner(info.window.hwnd as HWND, Some(job)) != Some(info.owner) {
+                    continue;
+                }
+                return Err(restore_windows(error, changed));
+            }
+            changed.push(info);
+        }
+        hidden.extend(
+            changed
+                .into_iter()
+                .map(|info| (info.window.hwnd, info.owner)),
+        );
+        hidden.retain(|handle, owner| window_owner(*handle as HWND, Some(job)) == Some(*owner));
+        Ok(())
+    }
+
+    pub fn paused(&self) -> bool {
+        self.hidden.is_some()
+    }
+
+    pub fn resume(
+        &mut self,
+        job: &Handle,
+        destination: Monitor,
+        identity: MonitorIdentity,
+    ) -> Result<(), LaunchError> {
+        self.place_windows(job, destination, false, true)?;
+        self.monitor = destination;
+        self.monitor_identity = identity;
+        self.hidden = None;
+        Ok(())
+    }
+
+    pub fn rehome(
+        &mut self,
+        job: &Handle,
+        destination: Monitor,
+        identity: MonitorIdentity,
+    ) -> Result<(), LaunchError> {
+        self.place_windows(job, destination, false, false)?;
+        self.monitor = destination;
+        self.monitor_identity = identity;
+        Ok(())
+    }
+
+    fn place_windows(
+        &self,
+        job: &Handle,
+        destination: Monitor,
+        release: bool,
+        reveal: bool,
+    ) -> Result<(), LaunchError> {
+        let mut changed = Vec::<WindowInfo>::new();
+        for info in enumerate(job)? {
+            let was_hidden = self
+                .hidden
+                .as_ref()
+                .and_then(|hidden| hidden.get(&info.window.hwnd))
+                == Some(&info.owner);
+            if !info.window.visible && !was_hidden {
+                continue;
+            }
+            let style = if release {
+                self.originals
+                    .get(&info.window.hwnd)
+                    .filter(|saved| saved.owner == info.owner)
+                    .map_or(info.ex_style, |saved| {
+                        (info.ex_style & !EX_STYLE_MASK) | (saved.ex_style & EX_STYLE_MASK)
+                    })
+            } else {
+                info.ex_style
+            };
+            let bounds = fit(
+                info.window.bounds,
+                destination,
+                !intersects(info.window.bounds, destination),
+            );
+            let flags = if was_hidden && reveal {
+                SWP_SHOWWINDOW
+            } else {
+                0
+            };
+            if let Err(error) = change_window(&info, style, bounds, flags) {
+                if window_owner(info.window.hwnd as HWND, Some(job)) != Some(info.owner) {
+                    continue;
+                }
+                return Err(restore_windows(error, changed));
+            }
+            changed.push(info);
+        }
+        Ok(())
+    }
+}
+
+fn restore_windows(mut error: LaunchError, changed: Vec<WindowInfo>) -> LaunchError {
+    for previous in changed.into_iter().rev() {
+        let restore = (|| {
+            let current = WindowInfo::read(previous.verify()?, previous.owner)?;
+            let flags = if previous.window.visible {
+                SWP_SHOWWINDOW
+            } else {
+                SWP_HIDEWINDOW
+            };
+            change_window(&current, previous.ex_style, previous.window.bounds, flags)
+        })();
+        if let Err(rollback) = restore {
+            error = rollback_error(error, rollback);
+        }
+    }
+    error
+}
