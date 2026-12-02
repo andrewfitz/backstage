@@ -691,6 +691,12 @@ pub(crate) fn run(case: Case, path: &Path, verify: impl Fn() -> Result<()>) -> R
     if matches!(case.phase, Phase::Intrusion | Phase::FocusBaseline) {
         commands.expect("focus")?;
         check(true)?;
+        ensure!(
+            actor
+                .as_ref()
+                .is_none_or(|actor| actor.status() == GuardActorStatus::Active),
+            "Guard stopped before the owned focus request"
+        );
         launcher.send("attempt 1")?;
         let attempt = launcher.receive()?;
         ensure!(

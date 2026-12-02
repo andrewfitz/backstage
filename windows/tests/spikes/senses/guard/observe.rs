@@ -192,8 +192,16 @@ fn run() -> io::Result<()> {
     const MONITORINFOF_PRIMARY: u32 = 1;
 
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let [front_pid, challenger_pid] = args.as_slice() else {
-        return Err(bail("usage: guard-observe KEY_SINK_PID WIN32_FIXTURE_PID"));
+    let (front_pid, challenger_pid, challenger_class) = match args.as_slice() {
+        [front, challenger] => (front, challenger, "BackstageWin32Fixture"),
+        [flag, front, challenger] if flag == "--e8-challenger" => {
+            (front, challenger, "BackstageE8Challenger")
+        }
+        _ => {
+            return Err(bail(
+                "usage: guard-observe [--e8-challenger] KEY_SINK_PID FIXTURE_PID",
+            ));
+        }
     };
     let front_pid = pid_arg(front_pid)?;
     let challenger_pid = pid_arg(challenger_pid)?;
@@ -210,7 +218,7 @@ fn run() -> io::Result<()> {
         ));
     }
     let front = fixture_window(front_pid, "BackstageTestKeySink")?;
-    let challenger = fixture_window(challenger_pid, "BackstageWin32Fixture")?;
+    let challenger = fixture_window(challenger_pid, challenger_class)?;
     if unsafe { GetForegroundWindow() } != front {
         return Err(bail(
             "focus the dedicated test key sink before starting the observer",
