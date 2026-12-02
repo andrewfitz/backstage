@@ -1,0 +1,171 @@
+use crate::offline::Home;
+use std::{
+    ffi::{OsString, c_void},
+    io,
+    os::windows::{
+        ffi::OsStringExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        process::CommandExt,
+    },
+    path::{Path, PathBuf},
+    process::{self, Command, Stdio},
+    ptr,
+};
+use windows_sys::Win32::{
+    Foundation::{HANDLE, MAX_PATH},
+    Security::{IsTokenRestricted, TOKEN_DUPLICATE, TOKEN_QUERY},
+    System::{
+        Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock},
+        RemoteDesktop::ProcessIdToSessionId,
+        SystemInformation::GetSystemDirectoryW,
+        Threading::{
+            CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS, GetCurrentProcess, OpenProcessToken,
+        },
+    },
+};
+
+pub fn activate(home: &Home, exe: &Path) -> io::Result<()> {
+    if !exe.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "backstage-tray.exe is missing from the installation",
+        ));
+    }
+    let token = current_token()?;
+    // SAFETY: token is a valid query handle for the current process.
+    if unsafe { IsTokenRestricted(token.as_raw_handle()) } != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "restricted callers cannot start the Backstage daemon",
+        ));
+    }
+    let mut session = 0;
+    // SAFETY: session is writable and PID refers to this process.
+    if unsafe { ProcessIdToSessionId(process::id(), &mut session) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if session == 0 || backstage_ipc::process_is_elevated()? {
+        return activate_task(home);
+    }
+
+    let environment = UserEnvironment::new(token.as_raw_handle())?;
+    let mut command = detached(exe);
+    command
+        .env_clear()
+        .envs(environment.entries())
+        .current_dir(exe.parent().expect("installed executable has a parent"));
+    if !home.is_default {
+        command.arg("--home").arg(&home.path);
+    }
+    command.spawn()?;
+    Ok(())
+}
+
+fn current_token() -> io::Result<OwnedHandle> {
+    let mut token = ptr::null_mut();
+    // SAFETY: GetCurrentProcess is a usable pseudo-handle and token is writable.
+    if unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_QUERY | TOKEN_DUPLICATE,
+            &mut token,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a successful call returned an owned token handle.
+    Ok(unsafe { OwnedHandle::from_raw_handle(token) })
+}
+
+fn activate_task(home: &Home) -> io::Result<()> {
+    let system = system_directory()?;
+    let scheduler = system.join("schtasks.exe");
+    let name = backstage_ipc::daemon_task_name(&home.path, home.is_default)?;
+    let status = detached(&scheduler)
+        .env_clear()
+        .current_dir(system)
+        .args(["/Run", "/TN", &name])
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other(
+            "could not run the Backstage daemon task. Start Backstage once from the same user's interactive, unelevated desktop.",
+        ));
+    }
+    Ok(())
+}
+
+fn detached(executable: &Path) -> Command {
+    let mut command = Command::new(executable);
+    command
+        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command
+}
+
+fn system_directory() -> io::Result<PathBuf> {
+    let mut buffer = [0; MAX_PATH as usize];
+    // SAFETY: buffer points to MAX_PATH writable UTF-16 code units.
+    let length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    if length == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if length >= buffer.len() {
+        return Err(io::Error::other(
+            "Windows system directory path is too long",
+        ));
+    }
+    Ok(PathBuf::from(OsString::from_wide(&buffer[..length])))
+}
+
+struct UserEnvironment(*mut c_void);
+
+impl UserEnvironment {
+    fn new(token: HANDLE) -> io::Result<Self> {
+        let mut environment = ptr::null_mut();
+        // SAFETY: environment is writable and token refers to the current process user.
+        // A false inherit argument builds the baseline without invoking-shell variables.
+        if unsafe { CreateEnvironmentBlock(&mut environment, token, 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(environment))
+    }
+
+    fn entries(&self) -> Vec<(OsString, OsString)> {
+        let mut values = Vec::new();
+        let mut start = self.0.cast::<u16>();
+        // SAFETY: CreateEnvironmentBlock returns a double-NUL-terminated list of NUL-terminated
+        // UTF-16 strings. This block is owned by self throughout iteration.
+        unsafe {
+            while *start != 0 {
+                let mut length = 0;
+                while *start.add(length) != 0 {
+                    length += 1;
+                }
+                let entry = std::slice::from_raw_parts(start, length);
+                if let Some(delimiter) = entry.iter().position(|&unit| unit == u16::from(b'=')) {
+                    let key = OsString::from_wide(&entry[..delimiter]);
+                    if delimiter > 0
+                        && !key
+                            .to_string_lossy()
+                            .to_ascii_uppercase()
+                            .starts_with("BACKSTAGE_")
+                    {
+                        values.push((key, OsString::from_wide(&entry[delimiter + 1..])));
+                    }
+                }
+                start = start.add(length + 1);
+            }
+        }
+        values
+    }
+}
+
+impl Drop for UserEnvironment {
+    fn drop(&mut self) {
+        // SAFETY: self owns the block returned by CreateEnvironmentBlock.
+        unsafe { DestroyEnvironmentBlock(self.0) };
+    }
+}
