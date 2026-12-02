@@ -69,6 +69,7 @@ enum Phase {
     Baseline,
     FocusBaseline,
     Cursor,
+    CursorCommission,
     Intrusion,
     Elevation,
 }
@@ -84,6 +85,7 @@ impl Case {
             (_, "baseline") => Phase::Baseline,
             (_, "focus-baseline") => Phase::FocusBaseline,
             (MEDIUM, "cursor") => Phase::Cursor,
+            (MEDIUM, "cursor-commission") => Phase::CursorCommission,
             (MEDIUM, "intrusion") => Phase::Intrusion,
             (HIGH, "elevation") => Phase::Elevation,
             _ => bail!("Unsupported combination of foreground integrity and E3 phase"),
@@ -550,9 +552,14 @@ fn wholly_inside(inner: Monitor, outer: Monitor) -> bool {
         && inner.bottom <= outer.bottom
 }
 
-fn cursor_inside(bounds: Monitor) -> Result<bool> {
+fn physical_cursor() -> Result<POINT> {
     let mut point = POINT::default();
     unsafe { GetPhysicalCursorPos(&mut point)? };
+    Ok(point)
+}
+
+fn cursor_inside(bounds: Monitor) -> Result<bool> {
+    let point = physical_cursor()?;
     Ok(contains(bounds, point.x, point.y))
 }
 
@@ -583,7 +590,10 @@ pub(crate) fn run(case: Case, path: &Path, verify: impl Fn() -> Result<()>) -> R
     let (mut launcher, ready) = Launcher::spawn(slot)?;
     let challenger = fixture_pid(&ready)?;
     let commands = Commands::start()?;
-    emit(json!({"event":"slot-ready", "bounds":path.bounds, "fixture_pid":challenger}))?;
+    emit(json!({
+        "event":"slot-ready", "bounds":path.bounds, "fixture_pid":challenger,
+        "fixture_birth_100ns":ready["fixture_birth_100ns"], "run_nonce":ready["run_nonce"],
+    }))?;
     let bind = commands.next()?;
     let tokens: Vec<_> = bind.split_ascii_whitespace().collect();
     let ["bind", front] = tokens.as_slice() else {
@@ -646,6 +656,35 @@ pub(crate) fn run(case: Case, path: &Path, verify: impl Fn() -> Result<()>) -> R
                 minimized: false,
             }],
         }],
+    };
+    let commission = case.phase == Phase::CursorCommission;
+    let starting_point = if commission {
+        commands.expect("arm-baseline")?;
+        check(true)?;
+        let start = physical_cursor()?;
+        ensure!(
+            !contains(slot, start.x, start.y),
+            "Baseline started inside the slot"
+        );
+        emit(json!({"event":"baseline-armed", "x":start.x, "y":start.y}))?;
+        commands.expect("crossing")?;
+        check(true)?;
+        let destination = physical_cursor()?;
+        ensure!(
+            contains(slot, destination.x, destination.y),
+            "The unguarded positive control did not cross"
+        );
+        emit(json!({"event":"baseline-crossing", "x":destination.x, "y":destination.y}))?;
+        commands.expect("returned")?;
+        check(true)?;
+        let restored = physical_cursor()?;
+        ensure!(
+            restored == start,
+            "Return to the exact pointer origin before the guarded attempt"
+        );
+        Some(start)
+    } else {
+        None
     };
     let actor = if matches!(case.phase, Phase::Baseline | Phase::FocusBaseline) {
         None
@@ -740,7 +779,7 @@ pub(crate) fn run(case: Case, path: &Path, verify: impl Fn() -> Result<()>) -> R
         commands.expect("done")?;
         check(true)?;
     } else {
-        let count = if case.phase == Phase::Baseline {
+        let count = if case.phase == Phase::Baseline || commission {
             1
         } else {
             LIMIT
@@ -753,6 +792,12 @@ pub(crate) fn run(case: Case, path: &Path, verify: impl Fn() -> Result<()>) -> R
                 !cursor_inside(slot)?,
                 "Pointer was not outside the slot when armed"
             );
+            if let Some(start) = starting_point {
+                ensure!(
+                    physical_cursor()? == start,
+                    "The guarded attempt started from a different point"
+                );
+            }
             if let Some(actor) = &actor {
                 ensure!(
                     actor.status() == GuardActorStatus::Active,
@@ -791,13 +836,40 @@ pub(crate) fn run(case: Case, path: &Path, verify: impl Fn() -> Result<()>) -> R
             }
             emit(json!({"event":"crossing", "trial":trial, "inside_hidden":inside}))?;
         }
-        commands.expect("done")?;
+        let mut complete = commands.next()?;
+        if commission {
+            for _ in 0..16 {
+                if complete != "verify" {
+                    break;
+                }
+                check(true)?;
+                ensure!(
+                    Some(physical_cursor()?) == starting_point,
+                    "Pointer origin changed"
+                );
+                ensure!(
+                    actor
+                        .as_ref()
+                        .is_some_and(|actor| actor.status() == GuardActorStatus::Active),
+                    "Guard stopped while the independent event recorder was observing"
+                );
+                emit(json!({"event":"verified"}))?;
+                complete = commands.next()?;
+            }
+        }
+        ensure!(complete == "done", "Expected done");
         check(true)?;
         ensure!(
             !cursor_inside(slot)?,
             "Move the pointer outside the slot before ending the trial"
         );
-        if !durations.is_empty() {
+        if let Some(start) = starting_point {
+            ensure!(
+                physical_cursor()? == start,
+                "The pointer did not finish at its original position"
+            );
+            emit(json!({"event":"cursor-commissioned", "count":1, "duration_ns":durations[0]}))?;
+        } else if !durations.is_empty() {
             durations.sort_unstable();
             let p99 = durations[(durations.len() * 99).div_ceil(100) - 1];
             ensure!(p99 < 1_000_000, "Cursor hook p99 reached one millisecond");
