@@ -13,7 +13,10 @@ from threading import Lock
 import time
 from uuid import uuid4
 
-from guest import system_powershell
+if __package__:
+    from .guest import system_powershell
+else:
+    from guest import system_powershell
 
 
 class SuiteSkip(Exception):
@@ -88,6 +91,90 @@ class ProcessWait:
             self.handle = None
 
 
+def eventually(fn, description, timeout=10):
+    deadline = time.monotonic() + timeout
+    while True:
+        value = fn()
+        if value:
+            return value
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError(f"timed out waiting for {description}")
+        time.sleep(min(0.1, remaining))
+
+
+class DisposableDaemon:
+    """Own only the daemon and scheduled task for a fresh test home."""
+
+    def __init__(self, home, cli, record_task=None):
+        self.home = home
+        self.cli = cli
+        self.verified = False
+        self._record_task = record_task
+        self._lock = Lock()
+        self._processes = {}
+        self._state = home / "daemon.json"
+
+    def _checked_status(self, status):
+        result = status()
+        actual = result.get("home")
+        require(isinstance(actual, str) and Path(actual).resolve() == self.home,
+                f"CLI is using another Backstage home: {actual!r}")
+        require(result.get("ok") is True and "daemon" in result,
+                f"Backstage could not verify the disposable home: {result}")
+        return result
+
+    def preflight(self, status):
+        result = self._checked_status(status)
+        require(result["daemon"] is None, "a daemon already owns the new Backstage test home")
+        self._task_home = result["home"]
+        self._task_executable = self.cli.with_name("backstage-tray.exe").resolve(strict=True)
+        self._task_suffix = daemon_task_suffix(self.home.resolve())
+        self._task("Preflight")
+        self.verified = True
+
+    def remember(self):
+        # Hold a handle even if the discovery file disappears before cleanup starts.
+        try:
+            state = json.loads(self._state.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        pid, started_at = state.get("pid"), state.get("started_at")
+        require(type(pid) is int and 0 < pid <= 0xFFFFFFFF and type(started_at) is int and started_at > 0,
+                "the disposable daemon discovery record has no process identity")
+        identity = (pid, started_at)
+        with self._lock:
+            if identity not in self._processes:
+                self._processes[identity] = ProcessWait(pid, started_at)
+
+    def _task(self, operation):
+        state = system_powershell(
+            Path(__file__).with_name("SuiteTask.ps1"), "-Operation", operation,
+            "-HomeSuffix", self._task_suffix,
+            "-SuiteHome", self._task_home, "-Executable", self._task_executable,
+        )
+        expected = {"absent"} if operation == "Preflight" else {"absent", "deleted"}
+        require(state in expected, f"scheduled task {operation} returned unexpected evidence: {state!r}")
+        if self._record_task is not None:
+            self._record_task(operation=operation, state=state)
+
+    def cleanup(self, status, stop):
+        require(self.verified, "disposable daemon cleanup requires successful preflight")
+        self.remember()
+        if self._state.is_file() and self._checked_status(status)["daemon"] is not None:
+            stopped = stop()
+            require(stopped.get("ok") is True, f"disposable daemon cleanup failed: {stopped}")
+        eventually(lambda: not self._state.exists(), "disposable daemon state removal", timeout=15)
+        # The daemon joins its task registration thread after serve drops daemon.json.
+        eventually(lambda: all(proc.exited() for proc in self._processes.values()),
+                   "disposable daemon processes and task registration to exit", timeout=15)
+        self._task("Cleanup")
+
+    def close(self):
+        for proc in self._processes.values():
+            proc.close()
+
+
 class Suite:
     def __init__(self, *, name, cli, fixture, mode, output, evidence=None,
                  fixture_arguments=(), iterations=8, soak_seconds=0):
@@ -124,11 +211,9 @@ class Suite:
         self._lock = Lock()
         self._calls = 0
         self._processes = []
-        self._daemons = {}
-        self._task_home = None
-        self._task_executable = None
-        self._task_suffix = None
-        self._verified_scope = False
+        self._daemon = DisposableDaemon(
+            self.home, self.cli, record_task=lambda **result: self._record("scheduled-task", **result)
+        )
         self.skipped = []
 
     def session_id(self, session):
@@ -159,8 +244,8 @@ class Suite:
         environment["BACKSTAGE_SESSION"] = self.session_id(session)
         arguments = [str(arg) for arg in argv]
         verb = arguments[0] if arguments else None
-        if self._verified_scope and verb == "stop":
-            self._remember_daemon()
+        if self._daemon.verified and verb == "stop":
+            self._daemon.remember()
         started = time.monotonic()
         try:
             result = subprocess.run(
@@ -173,8 +258,8 @@ class Suite:
                          duration=time.monotonic() - started, error=str(error))
             raise
         finally:
-            if self._verified_scope and verb in {"start", "launch"}:
-                self._remember_daemon()
+            if self._daemon.verified and verb in {"start", "launch"}:
+                self._daemon.remember()
 
         stdout = result.stdout.decode("utf-8", "replace")
         stderr = result.stderr.decode("utf-8", "replace")
@@ -209,72 +294,21 @@ class Suite:
         require(result.get("ok") is True and result.get("mode") == self.mode, f"unexpected launch result: {result}")
         return result
 
-    @staticmethod
-    def eventually(fn, description, timeout=10):
-        deadline = time.monotonic() + timeout
-        while True:
-            value = fn()
-            if value:
-                return value
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise AssertionError(f"timed out waiting for {description}")
-            time.sleep(min(0.1, remaining))
+    eventually = staticmethod(eventually)
 
-    def _checked_status(self):
-        result = self.json("status", session="runner")
-        actual = result.get("home")
-        require(isinstance(actual, str) and Path(actual).resolve() == self.home,
-                f"CLI is using another Backstage home: {actual!r}")
-        require(result.get("ok") is True and "daemon" in result,
-                f"Backstage could not verify the disposable home: {result}")
-        return result
-
-    def _remember_daemon(self):
-        try:
-            state = json.loads((self.home / "daemon.json").read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            return
-        pid, started_at = state.get("pid"), state.get("started_at")
-        require(type(pid) is int and 0 < pid <= 0xFFFFFFFF and type(started_at) is int and started_at > 0,
-                "the disposable daemon discovery record has no process identity")
-        identity = (pid, started_at)
-        with self._lock:
-            if identity not in self._daemons:
-                self._daemons[identity] = ProcessWait(pid, started_at)
-
-    def _task(self, operation):
-        state = system_powershell(
-            Path(__file__).with_name("SuiteTask.ps1"), "-Operation", operation,
-            "-HomeSuffix", self._task_suffix,
-            "-SuiteHome", self._task_home, "-Executable", self._task_executable,
-        )
-        expected = {"absent"} if operation == "Preflight" else {"absent", "deleted"}
-        require(state in expected, f"scheduled task {operation} returned unexpected evidence: {state!r}")
-        self._record("scheduled-task", operation=operation, state=state)
+    def _status(self):
+        return self.json("status", session="runner")
 
     def preflight(self):
-        result = self._checked_status()
-        require(result["daemon"] is None, "a daemon already owns the new Backstage test home")
-        self._task_home = result["home"]
-        self._task_executable = self.cli.with_name("backstage-tray.exe").resolve(strict=True)
-        self._task_suffix = daemon_task_suffix(self.home.resolve())
-        self._task("Preflight")
-        self._verified_scope = True
+        self._daemon.preflight(self._status)
 
     def cleanup(self):
         try:
-            if not self._verified_scope:
+            if not self._daemon.verified:
                 return
-            state = self.home / "daemon.json"
-            if state.is_file() and self._checked_status()["daemon"] is not None:
-                stopped = self.json("stop", "--all", session="runner", timeout=30)
-                require(stopped.get("ok") is True, f"disposable daemon cleanup failed: {stopped}")
-            self.eventually(lambda: not state.exists(), "disposable daemon state removal", timeout=15)
-            # The daemon joins its task registration thread after serve drops daemon.json.
-            self.eventually(lambda: all(proc.exited() for proc in self._daemons.values()),
-                            "disposable daemon processes and task registration to exit", timeout=15)
-            self._task("Cleanup")
+            self._daemon.cleanup(
+                self._status, lambda: self.json("stop", "--all", session="runner", timeout=30)
+            )
             self.eventually(lambda: all(proc.exited() for proc in self._processes),
                             "every tracked fixture process to exit", timeout=15)
             require(self.json("list", "--all", session="runner").get("apps") == [],
@@ -282,5 +316,4 @@ class Suite:
         finally:
             for proc in self._processes:
                 proc.close()
-            for proc in self._daemons.values():
-                proc.close()
+            self._daemon.close()

@@ -32,7 +32,12 @@ python conformance/run.py path/to/backstage.exe --suite live --mode isolated --f
 The Windows fixtures use `Increment`, a counter beginning at `Counter: 0`, an
 editable field named `Text`, and the menu item `Fixture > Open Second Window`.
 Use `--fixture-target` with an installed packaged fixture's AppUserModelID in
-isolated mode.
+isolated mode. Use the CLI and `backstage-tray.exe` from the same directory.
+Windows live runs verify that the temporary home is unoccupied before launch.
+Cleanup stops the daemon for that home, waits for task registration to finish,
+and removes its verified scheduled task before deleting the home. A preflight
+or cleanup failure leaves the work directory at the path printed by the runner.
+
 Mac display cases use the fixture from `tests/TestApp.swift`, whose menu
 increments the counter. Use `--button`, `--counter`, `--field`, or `--menu`
 to select different labels. Pass fixture arguments with repeated `--fixture-arg`.

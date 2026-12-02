@@ -8,10 +8,11 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import shutil
 import struct
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkdtemp
 
 try:
     from jsonschema import Draft202012Validator
@@ -366,7 +367,7 @@ CHECKS = {
 }
 
 
-def check_live(suite, args):
+def check_live(suite, args, daemon=None):
     target_name = args.fixture_target or str(args.fixture.resolve(strict=True))
     argv = ["launch", target_name]
     windows = suite.platform == "windows"
@@ -379,7 +380,12 @@ def check_live(suite, args):
         argv += ["--", *args.fixture_arg]
 
     try:
-        launch = json.loads(suite.response(argv, timeout=60).stdout)
+        try:
+            launch = suite.response(argv, timeout=60)
+        finally:
+            if daemon is not None:
+                daemon.remember()
+        launch = json.loads(launch.stdout)
         suite.validate("launch-" + suite.platform, launch)
         if windows:
             check(launch["mode"] == args.mode, f"launched in {launch['mode']}, requested {args.mode}")
@@ -467,9 +473,55 @@ def check_live(suite, args):
         command("quit", "--force")
         check(suite.json(["list"], "list")["apps"] == [], "fixture is still managed after quit")
     finally:
-        if (suite.state / "daemon.json").is_file():
+        if not windows and (suite.state / "daemon.json").is_file():
             with suite.test("cleanup of live test session"):
                 suite.json(["stop"], "stop")
+
+
+def check_windows_live(suite, args):
+    # The Windows mechanism runner uses the same exact-home task ownership checks.
+    sys.path.insert(0, str(ROOT))
+    try:
+        from windows.tests.suites.support import DisposableDaemon
+    finally:
+        sys.path.pop(0)
+    daemon = DisposableDaemon(suite.state, suite.binary)
+
+    def status():
+        return suite.json(["status"], "status-windows")
+
+    with suite.test("preflight of live Windows test home"):
+        daemon.preflight(status)
+    if not daemon.verified:
+        return False
+    cleaned = False
+    try:
+        with suite.test(f"live {args.mode}"):
+            check_live(suite, args, daemon)
+    finally:
+        try:
+            with suite.test("cleanup of live Windows test home"):
+                daemon.cleanup(status, lambda: suite.json(["stop", "--all"], "stop", timeout=30))
+                cleaned = True
+        finally:
+            daemon.close()
+    return cleaned
+
+
+def run_checks(suite, args):
+    if args.suite == "live":
+        with suite.test(f"live {args.mode}"):
+            check_live(suite, args)
+    else:
+        for group in args.group or OFFLINE_GROUPS:
+            CHECKS[group](suite)
+        with suite.test("offline suite did not start a daemon"):
+            check(not (suite.state / "daemon.json").exists(), "offline test started a daemon")
+
+
+def summary(suite, args):
+    print(f"{suite.passed} passed, {suite.failed} failed ({args.platform} {args.suite})")
+    return int(suite.failed != 0)
 
 
 def main():
@@ -497,18 +549,24 @@ def main():
     if args.fixture_target and (args.platform, args.mode) != ("windows", "isolated"):
         parser.error("--fixture-target requires Windows isolated mode")
 
+    if args.suite == "live" and args.platform == "windows":
+        # Keep the exact home if cleanup cannot prove that its task is absent.
+        work = Path(mkdtemp(prefix="backstage-conformance-")).resolve()
+        cleaned = False
+        try:
+            suite = Suite(args.binary.absolute(), args.platform, work, live=True)
+            cleaned = check_windows_live(suite, args)
+            return summary(suite, args)
+        finally:
+            if cleaned:
+                shutil.rmtree(work)
+            else:
+                print(f"Retained Windows live test work directory at {work}", file=sys.stderr)
+
     with TemporaryDirectory(prefix="backstage-conformance-") as work:
         suite = Suite(args.binary.absolute(), args.platform, Path(work).resolve(), args.suite == "live")
-        if args.suite == "live":
-            with suite.test(f"live {args.mode}"):
-                check_live(suite, args)
-        else:
-            for group in args.group or OFFLINE_GROUPS:
-                CHECKS[group](suite)
-            with suite.test("offline suite did not start a daemon"):
-                check(not (suite.state / "daemon.json").exists(), "offline test started a daemon")
-        print(f"{suite.passed} passed, {suite.failed} failed ({args.platform} {args.suite})")
-        return int(suite.failed != 0)
+        run_checks(suite, args)
+        return summary(suite, args)
 
 
 if __name__ == "__main__":
