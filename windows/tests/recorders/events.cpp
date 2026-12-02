@@ -1,5 +1,7 @@
 #include "common.h"
 
+#include <string_view>
+
 static DWORD fixturePid;
 
 static void CALLBACK observe(HWINEVENTHOOK, DWORD event, HWND window, LONG object,
@@ -42,13 +44,72 @@ struct EventHook {
     }
 };
 
+struct FixtureProcess {
+    HANDLE handle = nullptr;
+
+    ~FixtureProcess() {
+        if (handle) {
+            CloseHandle(handle);
+        }
+    }
+};
+
+struct ScopedRun {
+    FixtureProcess fixture;
+    const wchar_t* nonce;
+    unsigned long long birth = 0;
+
+    explicit ScopedRun(const wchar_t* runNonce) : nonce(runNonce) {
+        if (!nonce) {
+            return;
+        }
+        const std::wstring_view value(nonce);
+        if (value.size() != 32 || value.find_first_not_of(L"0123456789abcdef") != value.npos) {
+            throw std::runtime_error("RUN_NONCE must be 32 lowercase hexadecimal digits");
+        }
+        fixture.handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, fixturePid);
+        FILETIME creation{}, exit{}, kernel{}, user{};
+        if (!fixture.handle || !GetProcessTimes(fixture.handle, &creation, &exit, &kernel, &user)) {
+            throw std::runtime_error("could not identify fixture process");
+        }
+        birth = (static_cast<unsigned long long>(creation.dwHighDateTime) << 32)
+              | creation.dwLowDateTime;
+    }
+
+    void verify_alive() const {
+        if (nonce && WaitForSingleObject(fixture.handle, 0) != WAIT_TIMEOUT) {
+            throw std::runtime_error("fixture process exited during recording");
+        }
+    }
+
+    long long timestamp() const {
+        if (!nonce) {
+            return 0;
+        }
+        verify_alive();
+        LARGE_INTEGER counter{};
+        if (!QueryPerformanceCounter(&counter)) {
+            throw std::runtime_error("QueryPerformanceCounter failed");
+        }
+        return counter.QuadPart;
+    }
+
+    void append(long long counter) const {
+        if (nonce) {
+            std::printf(",\"fixture_pid\":%lu,\"fixture_birth_100ns\":%llu,\"run_nonce\":\"%ls\",\"qpc\":%lld",
+                        fixturePid, birth, nonce, counter);
+        }
+    }
+};
+
 int wmain(int argc, wchar_t** argv) {
     try {
-        if (argc != 3) {
-            throw std::runtime_error("usage: events SECONDS FIXTURE_PID");
+        if (argc != 3 && argc != 4) {
+            throw std::runtime_error("usage: events SECONDS FIXTURE_PID [RUN_NONCE]");
         }
         const auto duration = number(argv[1], 1, 600) * 1000;
         fixturePid = number(argv[2], 1, MAXDWORD);
+        ScopedRun run(argc == 4 ? argv[3] : nullptr);
         EventHook windows(EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, fixturePid);
         EventHook location(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, fixturePid);
         EventHook foreground(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, 0);
@@ -61,10 +122,16 @@ int wmain(int argc, wchar_t** argv) {
         DWORD pid = 0;
         GetWindowThreadProcessId(GetForegroundWindow(), &pid);
         const auto started = GetTickCount64();
-        std::printf("{\"event\":\"ready\",\"fixture_foreground\":%s}\n",
+        const auto ready = run.timestamp();
+        std::printf("{\"event\":\"ready\",\"fixture_foreground\":%s",
                     pid == fixturePid ? "true" : "false");
+        run.append(ready);
+        std::puts("}");
         std::fflush(stdout);
-        while (elapsed(started) < duration) {
+        for (;;) {
+            // Drain the event queue and sample the cursor after the final bound.
+            const auto finished = elapsed(started) >= duration;
+            const auto observedThrough = finished ? run.timestamp() : 0;
             MSG message{};
             while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
                 TranslateMessage(&message);
@@ -87,10 +154,15 @@ int wmain(int argc, wchar_t** argv) {
                 std::fflush(stdout);
                 previous = current;
             }
+            if (finished) {
+                run.verify_alive();
+                std::printf("{\"event\":\"done\"");
+                run.append(observedThrough);
+                std::puts("}");
+                return 0;
+            }
             MsgWaitForMultipleObjects(0, nullptr, FALSE, 8, QS_ALLINPUT);
         }
-        std::puts("{\"event\":\"done\"}");
-        return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "event recorder: %s\n", error.what());
         return 1;

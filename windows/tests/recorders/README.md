@@ -33,6 +33,13 @@ fixture or harness can wait at startup. WinEvents carry a 32-bit system tick
 timestamp. Cursor changes are sampled, so brief movement between samples can be
 missed.
 
+For a case with a run nonce, pass it as the third argument after the duration
+and PID. The recorder opens the fixture process, reads its Windows creation
+time and holds the handle for the recording. The `ready` and `done` records
+contain `fixture_pid`, `fixture_birth_100ns`, `run_nonce` and monotonic `qpc`
+bounds for comparison with the caller's action timestamps. The nonce is 32
+lowercase hexadecimal digits. An exited fixture invalidates the recording.
+
 ## Check coverage in the guest
 
 1. Confirm the display names and desktop rectangles with `pixels --list`. Record
