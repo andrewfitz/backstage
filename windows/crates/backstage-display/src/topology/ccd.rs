@@ -131,9 +131,19 @@ fn mode_indexes(
             path.targetInfo.adapterId,
             path.targetInfo.id,
         ) && indexes.desktop.is_none_or(|index| {
-            modes
-                .get(index)
-                .is_some_and(|mode| mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_DESKTOP_IMAGE)
+            // CCD associates an image with this path without specifying one
+            // endpoint for the image record's source-or-target identity.
+            endpoint(
+                index,
+                DISPLAYCONFIG_MODE_INFO_TYPE_DESKTOP_IMAGE,
+                path.sourceInfo.adapterId,
+                path.sourceInfo.id,
+            ) || endpoint(
+                index,
+                DISPLAYCONFIG_MODE_INFO_TYPE_DESKTOP_IMAGE,
+                path.targetInfo.adapterId,
+                path.targetInfo.id,
+            )
         }))
         .then_some(indexes)
     };
@@ -437,6 +447,9 @@ mod tests {
         path.flags |= PATH_SUPPORT_VIRTUAL_MODE;
         path.sourceInfo.Anonymous.modeInfoIdx = 0x0001_0029;
         path.targetInfo.Anonymous.modeInfoIdx = 0x0000_0002;
+        path.targetInfo.id = 3;
+        modes[0].id = 3;
+        modes[2].id = 3;
         assert_eq!(
             mode_indexes(&path, &modes).unwrap(),
             ModeIndexes {
@@ -447,6 +460,12 @@ mod tests {
             },
         );
 
+        modes[2].id = 0;
+        assert!(mode_indexes(&path, &modes).is_ok());
+        modes[2].id = 7;
+        assert!(mode_indexes(&path, &modes).is_err());
+
+        modes[2].id = 3;
         modes[1].adapterId.LowPart += 1;
         assert!(mode_indexes(&path, &modes).is_err());
     }

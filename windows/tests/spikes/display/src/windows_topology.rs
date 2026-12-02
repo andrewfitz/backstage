@@ -105,9 +105,19 @@ fn mode_indexes(
             path.targetInfo.adapterId,
             path.targetInfo.id,
         ) && indexes.desktop.is_none_or(|index| {
-            modes
-                .get(index)
-                .is_some_and(|mode| mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_DESKTOP_IMAGE)
+            // CCD associates an image with this path without specifying one
+            // endpoint for the image record's source-or-target identity.
+            endpoint(
+                index,
+                DISPLAYCONFIG_MODE_INFO_TYPE_DESKTOP_IMAGE,
+                path.sourceInfo.adapterId,
+                path.sourceInfo.id,
+            ) || endpoint(
+                index,
+                DISPLAYCONFIG_MODE_INFO_TYPE_DESKTOP_IMAGE,
+                path.targetInfo.adapterId,
+                path.targetInfo.id,
+            )
         }))
         .then_some(indexes)
     };
@@ -709,5 +719,33 @@ mod tests {
         assert!(mode_indexes(&packed.paths[0], &packed.modes).is_err());
         let invalid_desktop = recorded_config(0x0001_ffff, 0x0000_0001);
         assert!(mode_indexes(&invalid_desktop.paths[0], &invalid_desktop.modes).is_err());
+    }
+
+    #[test]
+    fn desktop_index_requires_an_image_for_the_same_path() {
+        let mut config = recorded_config(0x0001_ffff, 0x0000_0002);
+        config.paths[0].flags |= PATH_SUPPORT_VIRTUAL_MODE;
+        let adapter = config.paths[0].targetInfo.adapterId;
+        config.modes.push(DISPLAYCONFIG_MODE_INFO {
+            adapterId: adapter,
+            infoType: DISPLAYCONFIG_MODE_INFO_TYPE_DESKTOP_IMAGE,
+            ..Default::default()
+        });
+        assert_eq!(
+            mode_indexes(&config.paths[0], &config.modes)
+                .unwrap()
+                .desktop,
+            Some(2)
+        );
+
+        config.modes[2].adapterId.LowPart += 1;
+        assert!(mode_indexes(&config.paths[0], &config.modes).is_err());
+        config.paths[0].targetInfo.Anonymous.modeInfoIdx = 0x0000_ffff;
+        assert_eq!(
+            mode_indexes(&config.paths[0], &config.modes)
+                .unwrap()
+                .desktop,
+            None
+        );
     }
 }
