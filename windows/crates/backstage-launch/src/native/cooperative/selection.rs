@@ -102,10 +102,7 @@ pub(super) fn verify(
     let mut builds = opt_in.builds.iter().filter(|build| {
         build.project_root.is_absolute()
             && relative_executable(&build.executable)
-            && build
-                .project_root
-                .canonicalize()
-                .is_ok_and(|project| project == root)
+            && build.project_root == root
             && root.join(&build.executable) == executable
     });
     let Some(build) = builds.next() else {
@@ -174,7 +171,7 @@ fn open_artifact(path: &Path) -> Result<File, LaunchError> {
     if length == 0 {
         return Err(file_error(io::Error::last_os_error()));
     }
-    if length >= resolved.len() || PathBuf::from(OsString::from_wide(&resolved[..length])) != path {
+    if length >= resolved.len() || OsString::from_wide(&resolved[..length]) != path.as_os_str() {
         return Err(LaunchError::Refused(
             "cooperative fixture artifacts must use exact canonical names",
         ));

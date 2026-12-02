@@ -505,7 +505,7 @@ pub fn launch_display_guarded(
     };
     if eligible == Eligibility::Hooked && !hook_ready {
         return Err(LaunchError::Refused(
-            "the developer fixture did not confirm its hook before launch",
+            "the developer fixture did not confirm its startup hook",
         ));
     }
     if windows::validate_monitor(monitor, false)? != monitor_identity {
