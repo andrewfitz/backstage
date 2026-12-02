@@ -1,0 +1,3 @@
+# The skill generator checks these outputs byte for byte.
+/Sources/backstage/Skill.swift text eol=lf
+/spec/skill/windows.md text eol=lf
