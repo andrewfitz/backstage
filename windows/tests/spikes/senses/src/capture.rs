@@ -1,0 +1,314 @@
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+use windows::Graphics::Capture::*;
+use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+use windows::Graphics::DirectX::DirectXPixelFormat;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dwm::DwmFlush;
+use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows::Win32::System::WinRT::Direct3D11::{
+    CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
+};
+use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{Interface, factory};
+
+use crate::desktop::{self, FOREIGN_RGB, emit, wait};
+
+const FIXTURE_RGB: u32 = 0xea34b9;
+
+#[derive(Default)]
+struct Counts {
+    fixture: usize,
+    foreign: usize,
+}
+
+impl Counts {
+    fn read(pixels: &[u8], width: usize, height: usize, stride: usize) -> Self {
+        let mut counts = Self::default();
+        for row in pixels.chunks_exact(stride).take(height) {
+            for &[blue, green, red, _] in row[..width * 4].as_chunks::<4>().0 {
+                let rgb = u32::from_le_bytes([blue, green, red, 0]);
+                counts.fixture += usize::from(rgb == FIXTURE_RGB);
+                counts.foreign += usize::from(rgb == FOREIGN_RGB);
+            }
+        }
+        counts
+    }
+}
+
+fn dimensions(width: i32, height: i32) -> Result<(usize, usize)> {
+    ensure!(
+        (1..=8192).contains(&width) && (1..=8192).contains(&height),
+        "unexpected fixture surface dimensions"
+    );
+    Ok((width as usize, height as usize))
+}
+
+fn print_window(window: HWND) -> Result<Value> {
+    let bounds = desktop::window_rect(window)?;
+    let (width, height) = dimensions(bounds.right - bounds.left, bounds.bottom - bounds.top)?;
+    let metadata = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width as i32,
+            biHeight: -(height as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits = std::ptr::null_mut();
+    unsafe {
+        let bitmap = CreateDIBSection(None, &metadata, DIB_RGB_COLORS, &mut bits, None, 0)?;
+        let dc = CreateCompatibleDC(None);
+        let original = SelectObject(dc, bitmap.into());
+        let output = if dc.is_invalid() || original.is_invalid() || bits.is_null() {
+            Err(anyhow::anyhow!("could not prepare memory bitmap"))
+        } else {
+            let pixels = std::slice::from_raw_parts_mut(bits.cast::<u8>(), width * height * 4);
+            pixels.fill(0);
+            if PrintWindow(window, dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool() {
+                let _ = GdiFlush();
+                let counts = Counts::read(pixels, width, height, width * 4);
+                Ok(
+                    json!({"width":width,"height":height,"fixturePixels":counts.fixture,"foreignPixels":counts.foreign}),
+                )
+            } else {
+                Err(anyhow::anyhow!("PrintWindow returned false"))
+            }
+        };
+        if !dc.is_invalid() {
+            if !original.is_invalid() {
+                SelectObject(dc, original);
+            }
+            let _ = DeleteDC(dc);
+        }
+        let _ = DeleteObject(bitmap.into());
+        output
+    }
+}
+
+fn timestamp_100ns() -> Result<i64> {
+    let mut counter = 0i64;
+    let mut frequency = 0i64;
+    unsafe {
+        QueryPerformanceCounter(&mut counter)?;
+        QueryPerformanceFrequency(&mut frequency)?;
+    }
+    Ok(((i128::from(counter) * 10_000_000) / i128::from(frequency)) as i64)
+}
+
+fn wgc(window: HWND) -> Result<Value> {
+    ensure!(
+        GraphicsCaptureSession::IsSupported()?,
+        "Windows Graphics Capture is unavailable"
+    );
+    let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+    let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(window)? };
+    let mut device = None;
+    let mut immediate = None;
+    unsafe {
+        D3D11CreateDevice(
+            None::<&IDXGIAdapter>,
+            D3D_DRIVER_TYPE_HARDWARE,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut immediate),
+        )?;
+    }
+    let device = device.context("D3D device is absent")?;
+    let immediate = immediate.context("D3D immediate context is absent")?;
+    let dxgi: IDXGIDevice = device.cast()?;
+    let winrt: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast()?;
+    let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+        &winrt,
+        DirectXPixelFormat::B8G8R8A8UIntNormalized,
+        2,
+        item.Size()?,
+    )?;
+    let session = pool.CreateCaptureSession(&item)?;
+    session.SetIsCursorCaptureEnabled(false)?;
+    let started = timestamp_100ns()?;
+    session.StartCapture()?;
+    let output = wait(Duration::from_millis(1700), || {
+        let frame = match pool.TryGetNextFrame() {
+            Ok(frame) => frame,
+            // The projection represents a successful empty queue as a null-interface error.
+            Err(error) if error.code() == E_POINTER => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let captured = frame.SystemRelativeTime()?.Duration;
+        if captured < started {
+            frame.Close()?;
+            return Ok(None);
+        }
+        let size = frame.ContentSize()?;
+        let (width, height) = dimensions(size.Width, size.Height)?;
+        let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
+        let texture: ID3D11Texture2D = unsafe { access.GetInterface()? };
+        let mut layout = D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.GetDesc(&mut layout) };
+        ensure!(
+            width <= layout.Width as usize && height <= layout.Height as usize,
+            "frame resized after pool setup"
+        );
+        layout.Usage = D3D11_USAGE_STAGING;
+        layout.BindFlags = 0;
+        layout.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        layout.MiscFlags = 0;
+        let mut staging = None;
+        unsafe { device.CreateTexture2D(&layout, None, Some(&mut staging))? };
+        let staging = staging.context("missing staging texture")?;
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        let counts = unsafe {
+            immediate.CopyResource(&staging, &texture);
+            immediate.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            let stride = mapped.RowPitch as usize;
+            let counts = if mapped.pData.is_null() || stride < width * 4 {
+                None
+            } else {
+                let pixels = std::slice::from_raw_parts(mapped.pData.cast(), stride * height);
+                Some(Counts::read(pixels, width, height, stride))
+            };
+            immediate.Unmap(&staging, 0);
+            counts.context("invalid mapped frame")?
+        };
+        frame.Close()?;
+        Ok(Some(json!({
+            "width":width,"height":height,"fixturePixels":counts.fixture,"foreignPixels":counts.foreign,
+            "captureStarted100ns":started,"frame100ns":captured
+        })))
+    })?;
+    session.Close()?;
+    pool.Close()?;
+    output.context("no fresh WGC frame")
+}
+
+pub fn sample(source: &str, window: HWND) -> Result<()> {
+    let reading = match source {
+        "wgc" => wgc(window),
+        "printwindow" => print_window(window),
+        _ => anyhow::bail!("unknown window capture source"),
+    };
+    let result = match reading {
+        Ok(reading) => json!({"event":"sample","outcome":"captured","reading":reading}),
+        Err(error) => {
+            json!({"event":"sample","outcome":"unavailable","error":format!("{error:#}")})
+        }
+    };
+    emit(result)
+}
+
+fn collect(source: &str, window: HWND, fixture: &desktop::Fixture) -> Result<Value> {
+    let mut worker = Command::new(std::env::current_exe()?)
+        .args([
+            "sample",
+            source,
+            &window.0.addr().to_string(),
+            &fixture.pid.to_string(),
+            fixture.title,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let limit = if source == "printwindow" { 2000 } else { 4500 };
+    if wait(Duration::from_millis(limit), || Ok(worker.try_wait()?))?.is_none() {
+        worker.kill()?;
+        worker.wait()?;
+        return Ok(json!({"event":"sample","outcome":"timeout","workerLimitMs":limit}));
+    }
+    let result = worker.wait_with_output()?;
+    ensure!(
+        result.status.success(),
+        "capture worker lost the owned fixture identity or failed to initialize"
+    );
+    Ok(serde_json::from_slice(&result.stdout)?)
+}
+
+pub fn run(
+    source: &str,
+    scenario: &str,
+    fixture: &desktop::Fixture,
+    window: HWND,
+    gate: Option<&Path>,
+) -> Result<u8> {
+    let bounds = desktop::window_rect(window)?;
+    let center = POINT {
+        x: (bounds.left + bounds.right) / 2,
+        y: (bounds.top + bounds.bottom) / 2,
+    };
+    unsafe { DwmFlush()? };
+    ensure!(
+        desktop::window_pid(unsafe { WindowFromPoint(center) }) == fixture.pid,
+        "the fixture must start visibly in front at its center point"
+    );
+    emit(json!({
+        "event":"ready","fixturePid":fixture.pid,"title":fixture.title,"source":source,"scenario":scenario,
+        "dpi":unsafe { GetDpiForWindow(window) }
+    }))?;
+
+    desktop::wait_for_evidence(gate)?;
+    let _swatch = if scenario == "covered" {
+        let swatch = desktop::TestWindow::create(bounds, true)?;
+        unsafe { DwmFlush()? };
+        ensure!(
+            unsafe { WindowFromPoint(center) } == swatch.0,
+            "foreign swatch did not cover the fixture"
+        );
+        emit(json!({"event":"overlap-confirmed","swatchRgb":"24C78F",
+            "swatchWidth":bounds.right - bounds.left,"swatchHeight":bounds.bottom - bounds.top}))?;
+        Some(swatch)
+    } else {
+        None
+    };
+
+    let secure = matches!(scenario, "locked" | "uac");
+    if secure {
+        emit(json!({"event":"await-desktop-change","scenario":scenario}))?;
+        wait(Duration::from_secs(20), || {
+            Ok((desktop::input_desktop().ok().as_deref() != Some("Default")).then_some(()))
+        })?
+        .context("input desktop never left Default")?;
+    }
+    let mut sample = collect(source, window, fixture)?;
+    let stayed_secure = secure && desktop::input_desktop().ok().as_deref() != Some("Default");
+    let reading = &sample["reading"];
+    let enough_marker = reading["fixturePixels"]
+        .as_u64()
+        .is_some_and(|count| count >= 100);
+    let no_foreign = reading["foreignPixels"].as_u64() == Some(0);
+    let verdict = if secure && !stayed_secure {
+        "inconclusive-transition"
+    } else if sample["outcome"] != "captured" {
+        "capture-unavailable"
+    } else if !no_foreign {
+        "foreign-colour"
+    } else if !enough_marker {
+        "missing-fixture-marker"
+    } else {
+        "correct-and-clean"
+    };
+    sample["event"] = json!("capture-result");
+    sample["scenario"] = json!(scenario);
+    sample["source"] = json!(source);
+    sample["verdict"] = json!(verdict);
+    sample["desktopNonDefaultBeforeAndAfter"] = json!(stayed_secure);
+    emit(sample)?;
+    Ok(if verdict == "correct-and-clean" { 0 } else { 2 })
+}
