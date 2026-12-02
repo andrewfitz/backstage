@@ -391,7 +391,16 @@ int RunFixture(HINSTANCE instance, int show, const Options& options, IAccPropSer
         }
         return 1;
     }
-    ShowWindow(window, options.isChild ? SW_SHOWNOACTIVATE : show);
+    if (!options.isChild && show == SW_SHOWNOACTIVATE) {
+        // Cold senses trials must reveal the owned fixture without taking foreground.
+        if (!SetWindowPos(window, nullptr, 0, 0, 0, 0,
+                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW)) {
+            DestroyWindow(window);
+            return 1;
+        }
+    } else {
+        ShowWindow(window, options.isChild ? SW_SHOWNOACTIVATE : show);
+    }
     UpdateWindow(window);
     if ((options.lateSecondWindow && !SetTimer(window, lateWindowTimer, 800, nullptr))
         || (options.isChild && !SetTimer(window, childExitTimer, 10000, nullptr))

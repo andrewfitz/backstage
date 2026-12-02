@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::os::windows::ffi::OsStrExt;
@@ -12,8 +12,10 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::JobObjects::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Performance::QueryPerformanceCounter;
 use windows::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId};
 use windows::Win32::System::StationsAndDesktops::*;
+use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::*;
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 use windows::Win32::UI::Accessibility::*;
@@ -282,11 +284,6 @@ impl Fixture {
         })
     }
 
-    pub fn window(&self) -> Result<HWND> {
-        wait(Duration::from_secs(12), || self.find_window(true))?
-            .context("expected fixture window did not appear in the launched process")
-    }
-
     pub fn find_window(&self, visible_only: bool) -> Result<Option<HWND>> {
         ensure!(
             unsafe { WaitForSingleObject(self.process.0, 0) } == WAIT_TIMEOUT,
@@ -460,18 +457,38 @@ unsafe extern "system" fn test_window_proc(
 
 thread_local! {
     static FOREGROUND_EVENTS: Cell<u32> = const { Cell::new(0) };
+    static FOREGROUND_PENDING: RefCell<Vec<Value>> = const { RefCell::new(Vec::new()) };
 }
 
 unsafe extern "system" fn foreground_event(
     _: HWINEVENTHOOK,
     _: u32,
-    _: HWND,
+    window: HWND,
     _: i32,
     _: i32,
-    _: u32,
-    _: u32,
+    thread: u32,
+    event_tick: u32,
 ) {
+    let mut callback_qpc = -1;
+    let _ = unsafe { QueryPerformanceCounter(&mut callback_qpc) };
+    let callback_tick = unsafe { GetTickCount64() };
+    // WinEvent reports a 32-bit uptime timestamp. Extend it to the same
+    // 64-bit uptime epoch as the probe's phase boundaries.
+    let age = (callback_tick as u32).wrapping_sub(event_tick);
+    let event_uptime = callback_tick.checked_sub(u64::from(age));
     FOREGROUND_EVENTS.set(FOREGROUND_EVENTS.get().saturating_add(1));
+    FOREGROUND_PENDING.with_borrow_mut(|pending| {
+        pending.push(json!({
+            "event": "foreground-callback",
+            "window": window.0 as usize,
+            "windowPid": window_pid(window),
+            "eventThread": thread,
+            "eventTick32Ms": event_tick,
+            "eventTick64Ms": event_uptime,
+            "callbackTick64Ms": callback_tick,
+            "callbackQpc": callback_qpc
+        }));
+    });
 }
 
 pub struct ForegroundWatch {
@@ -497,6 +514,7 @@ impl ForegroundWatch {
         };
         ensure!(!hook.is_invalid(), "could not observe foreground changes");
         FOREGROUND_EVENTS.set(0);
+        FOREGROUND_PENDING.with_borrow_mut(Vec::clear);
         Ok(Self {
             expected,
             cursor,
@@ -506,6 +524,9 @@ impl ForegroundWatch {
 
     pub fn observation(&self) -> Result<Value> {
         pump();
+        for event in FOREGROUND_PENDING.with_borrow_mut(std::mem::take) {
+            emit(event)?;
+        }
         let count = FOREGROUND_EVENTS.get();
         let mut cursor = POINT::default();
         unsafe { GetCursorPos(&mut cursor)? };

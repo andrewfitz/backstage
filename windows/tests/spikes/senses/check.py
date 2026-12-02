@@ -68,12 +68,37 @@ def check_capture(baseline, covered, pixels, output):
     ), "no independent frame showed the foreign swatch after the uncovered fixture")
 
 
+def foreground_diagnostic(probe_rows, foreground, *, tick_field, pid_field):
+    """Attribute a WinEvent using its uptime timestamp, not its delivery time."""
+    tick = foreground.get(tick_field)
+    if type(tick) is not int:
+        return ""
+    phases = [
+        (row["tick64Ms"], row["phase"])
+        for row in probe_rows
+        if row.get("event") == "input-phase"
+        and type(row.get("tick64Ms")) is int and isinstance(row.get("phase"), str)
+    ]
+    at_boundary = [phase for when, phase in phases if when == tick]
+    if at_boundary:
+        location = "shares an uptime tick with " + ", ".join(at_boundary)
+    else:
+        before = [phase for when, phase in phases if when < tick]
+        after = [phase for when, phase in phases if when > tick]
+        location = " between " + (before[-1] if before else "trace start")
+        location += " and " + (after[0] if after else "trace end")
+    return f" (foreground PID {foreground.get(pid_field)}, uptime {tick} ms, {location.strip()})"
+
+
 def check_input(probe, events):
     rows = records(probe)
+    if any(row.get("event") == "foreground-violation" for row in rows):
+        foreground = next((row for row in rows if row.get("event") == "foreground-callback"), {})
+        detail = foreground_diagnostic(rows, foreground, tick_field="eventTick64Ms", pid_field="windowPid")
+        raise ValueError("probe saw a foreground or cursor violation" + detail)
     start = single(rows, "ready")
     result = single(rows, "input-result")
     require(rows.index(start) < rows.index(result), "input result precedes setup")
-    require(not any(row.get("event") == "foreground-violation" for row in rows), "probe saw a foreground or cursor violation")
     for field in ("operation", "activation"):
         require(start[field] == result[field], f"input setup and outcome differ in {field}")
     require(result["outcome"] == "observed", "fixture did not confirm input delivery")
@@ -107,7 +132,19 @@ def check_input(probe, events):
             "recorder did not observe the entire input action on the probe's QPC clock")
 
     require(trace[0]["fixture_foreground"] is False, "fixture was foreground when recording began")
-    require(not any(row.get("event") in {"foreground", "cursor"} for row in trace), "recorder saw a foreground or cursor change")
+    for row in trace:
+        if row.get("event") in {"foreground", "cursor"}:
+            detail = foreground_diagnostic(rows, row, tick_field="event_tick64_ms", pid_field="foreground_pid")
+            raise ValueError("recorder saw a foreground or cursor change" + detail)
+
+    if "foregroundControl" in start:
+        control = start["foregroundControl"]
+        require(type(control) is int and control > 0, "invalid probe foreground control HWND")
+        for boundary in (recorder_start, recorder_end):
+            foreground = boundary.get("foreground_window", "")
+            require(isinstance(foreground, str) and re.fullmatch(r"(?:0[xX])?[0-9a-fA-F]+", foreground)
+                    and int(foreground, 16) == control,
+                    "recorder did not see the probe's foreground control at both boundaries")
 
 
 def main():

@@ -8,6 +8,18 @@ static bool timestampFailed;
 static HANDLE watchedFixture;
 static HANDLE watchedSink;
 
+// E7 uses a bound fixture and nonce without the E8 key sink.
+static bool input_trial() {
+    return runNonce && !sinkPid;
+}
+
+static void append_input_foreground(HWND window) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(window, &pid);
+    std::printf(",\"foreground_window\":\"%p\",\"foreground_pid\":%lu",
+                static_cast<void*>(window), pid);
+}
+
 static bool processes_alive() {
     return WaitForSingleObject(watchedFixture, 0) == WAIT_TIMEOUT &&
            WaitForSingleObject(watchedSink, 0) == WAIT_TIMEOUT;
@@ -50,13 +62,20 @@ static Foreground classify(HWND window) {
 }
 
 static void CALLBACK observe(HWINEVENTHOOK, DWORD event, HWND window, LONG object,
-                             LONG child, DWORD, DWORD eventTime) {
+                             LONG child, DWORD eventThread, DWORD eventTime) {
     if (sinkPid && !processes_alive()) {
         return;
     }
     if (event == EVENT_SYSTEM_FOREGROUND) {
+        const auto callbackQpc = input_trial() ? query_qpc() : 0;
+        const auto callbackTick = input_trial() ? GetTickCount64() : 0;
+        const auto age = static_cast<DWORD>(callbackTick) - eventTime;
+        if (input_trial() && age > callbackTick) {
+            timestampFailed = true;
+            return;
+        }
         const auto counter = sinkPid ? query_qpc() : 0;
-        timestampFailed |= counter < 0;
+        timestampFailed |= counter < 0 || callbackQpc < 0;
         const auto state = classify(window);
         if (sinkPid && !processes_alive()) {
             return;
@@ -69,6 +88,12 @@ static void CALLBACK observe(HWINEVENTHOOK, DWORD event, HWND window, LONG objec
             if (state.fixture) {
                 std::printf(",\"fixture_window\":\"%p\"", static_cast<void*>(window));
             }
+        }
+        if (input_trial()) {
+            append_input_foreground(window);
+            std::printf(",\"qpc\":%lld,\"callback_tick64_ms\":%llu,\"event_tick64_ms\":%llu,"
+                        "\"event_thread_id\":%lu,\"run_nonce\":\"%ls\"",
+                        callbackQpc, callbackTick, callbackTick - age, eventThread, runNonce);
         }
         std::puts("}");
     } else if (object == OBJID_WINDOW && child == CHILDID_SELF && window) {
@@ -199,12 +224,17 @@ int wmain(int argc, wchar_t** argv) {
         if (!GetCursorInfo(&previous)) {
             throw std::runtime_error("GetCursorInfo failed");
         }
-        const auto initialForeground = classify(GetForegroundWindow());
+        const auto initialWindow = GetForegroundWindow();
+        const auto initialForeground = classify(initialWindow);
         const auto started = GetTickCount64();
         const auto ready = run.timestamp();
         std::printf("{\"event\":\"ready\",\"fixture_foreground\":%s",
                     initialForeground.fixture ? "true" : "false");
         run.append(ready);
+        if (input_trial()) {
+            std::printf(",\"tick64_ms\":%llu", started);
+            append_input_foreground(initialWindow);
+        }
         if (sinkPid) {
             run.append_sink(initialForeground);
         }
@@ -240,13 +270,18 @@ int wmain(int argc, wchar_t** argv) {
                 previous = current;
             }
             if (finished) {
-                const auto finalForeground = sinkPid ? classify(GetForegroundWindow()) : Foreground{};
+                const auto finalWindow = GetForegroundWindow();
+                const auto finalForeground = sinkPid ? classify(finalWindow) : Foreground{};
                 run.verify_alive();
                 if (timestampFailed) {
-                    throw std::runtime_error("QueryPerformanceCounter failed");
+                    throw std::runtime_error("invalid foreground callback timestamp");
                 }
                 std::printf("{\"event\":\"done\"");
                 run.append(observedThrough);
+                if (input_trial()) {
+                    std::printf(",\"tick64_ms\":%llu", GetTickCount64());
+                    append_input_foreground(finalWindow);
+                }
                 if (sinkPid) {
                     std::printf(",\"fixture_foreground\":%s", finalForeground.fixture ? "true" : "false");
                     run.append_sink(finalForeground);

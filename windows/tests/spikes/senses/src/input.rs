@@ -5,6 +5,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateGuid, CoCreateInstance};
 use windows::Win32::System::Performance::QueryPerformanceCounter;
+use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::SystemServices::MK_LBUTTON;
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::*;
@@ -35,10 +36,12 @@ impl<'a> Trial<'a> {
         })
     }
 
-    pub fn ready(&self, title: &str, history: &str) -> Result<()> {
+    pub fn ready(&self, title: &str, history: &str, window: HWND, control: HWND) -> Result<()> {
         emit(self.annotate(
             "ready",
-            json!({"title":title, "history":history, "readyQpc":qpc()?}),
+            json!({"title":title, "history":history, "readyQpc":qpc()?,
+                "readyTick64Ms":unsafe { GetTickCount64() }, "fixtureWindow":window.0 as usize,
+                "foregroundControl":control.0 as usize}),
         ))
     }
 
@@ -57,6 +60,30 @@ fn qpc() -> Result<i64> {
     let mut ticks = 0;
     unsafe { QueryPerformanceCounter(&mut ticks)? };
     Ok(ticks)
+}
+
+pub fn phase(name: &str, window: HWND) -> Result<i64> {
+    let counter = qpc()?;
+    let ticks = unsafe { GetTickCount64() };
+    let foreground = unsafe { GetForegroundWindow() };
+    emit(json!({
+        "event": "input-phase",
+        "phase": name,
+        "qpc": counter,
+        "tick64Ms": ticks,
+        "window": window.0 as usize,
+        "windowPid": window_pid(window),
+        "foregroundWindow": foreground.0 as usize,
+        "foregroundPid": window_pid(foreground)
+    }))?;
+    Ok(counter)
+}
+
+pub fn trace<T>(name: &str, window: HWND, call: impl FnOnce() -> Result<T>) -> Result<T> {
+    phase(&format!("{name}-start"), window)?;
+    let result = call();
+    phase(&format!("{name}-end"), window)?;
+    result
 }
 
 pub const OPERATIONS: &[&str] = &[
@@ -84,19 +111,29 @@ struct Automation {
 
 impl Automation {
     fn connect(window: HWND, pid: u32) -> Result<Self> {
-        unsafe {
+        let client = trace("uia-client-setup", window, || unsafe {
             let client: IUIAutomation =
                 CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
             let timeouts: IUIAutomation2 = client.cast()?;
             timeouts.SetConnectionTimeout(2000)?;
             timeouts.SetTransactionTimeout(2000)?;
+            let settings: IUIAutomation6 = client.cast()?;
+            settings.SetAutoSetFocus(false)?;
+            ensure!(
+                !settings.AutoSetFocus()?.as_bool(),
+                "UIA client still requests implicit focus"
+            );
+            Ok(client)
+        })?;
+        let root = trace("uia-root-lookup", window, || unsafe {
             let root = client.ElementFromHandle(window)?;
             ensure!(
                 root.CurrentProcessId()? as u32 == pid,
                 "UIA root is outside the launched fixture"
             );
-            Ok(Self { client, root, pid })
-        }
+            Ok(root)
+        })?;
+        Ok(Self { client, root, pid })
     }
 
     fn find(&self, name: &str) -> Result<Option<IUIAutomationElement>> {
@@ -229,11 +266,12 @@ fn mouse_target(root: HWND, screen: POINT) -> Result<HWND> {
     }
 }
 
-fn mouse(operation: &str, root: HWND, point: POINT) -> Result<()> {
+fn mouse(watch: &ForegroundWatch, operation: &str, root: HWND, point: POINT) -> Result<()> {
     let window = mouse_target(root, point)?;
     let client = client_position(window, point)?;
     let pos = point_param(client)?;
-    match operation {
+    watch.unchanged()?;
+    trace("submit", window, || match operation {
         "posted-hover" => post(window, WM_MOUSEMOVE, 0, pos),
         "posted-scroll" | "posted-hscroll" => post(
             window,
@@ -260,7 +298,7 @@ fn mouse(operation: &str, root: HWND, point: POINT) -> Result<()> {
             post(window, WM_LBUTTONDOWN, MK_LBUTTON.0 as usize, pos)?;
             post(window, WM_LBUTTONUP, 0, pos)
         }
-    }
+    })
 }
 
 fn key_target(root: HWND, field: &IUIAutomationElement) -> Result<(HWND, &'static str)> {
@@ -297,31 +335,33 @@ fn result(outcome: &str, detail: impl Into<Value>) -> Value {
     json!({"outcome":outcome,"detail":detail.into()})
 }
 
-fn observed<T>(expected: T, mut read: impl FnMut() -> Result<T>) -> Result<Value>
+fn observed<T>(window: HWND, expected: T, mut read: impl FnMut() -> Result<T>) -> Result<Value>
 where
     T: PartialEq + Into<Value>,
 {
     let mut latest = None;
-    let found = wait(Duration::from_millis(900), || {
-        let value = read()?;
-        let matches = value == expected;
-        latest = Some(value);
-        Ok(matches.then_some(()))
-    })?
-    .is_some();
+    let observation = trace("readback", window, || {
+        wait(Duration::from_millis(900), || {
+            let value = read()?;
+            let matches = value == expected;
+            latest = Some(value);
+            Ok(matches.then_some(()))
+        })
+    })?;
     Ok(json!({
-        "outcome":if found {"observed"} else {"delivery-unconfirmed"},
+        "outcome":if observation.is_some() {"observed"} else {"delivery-unconfirmed"},
         "expected":expected.into(),
         "observed":latest.context("missing observation")?.into(),
     }))
 }
 
 fn run_operation(
-    operation: &str,
+    trial: &Trial<'_>,
     window: HWND,
     uia: &Automation,
     watch: &ForegroundWatch,
 ) -> Result<Value> {
+    let operation = trial.operation;
     let name = match operation {
         "uia-invoke" | "posted-click" => "Increment",
         "uia-select" => "Beta",
@@ -330,7 +370,9 @@ fn run_operation(
         "posted-hover" | "posted-scroll" | "posted-hscroll" | "posted-drag" => "Items",
         _ => "Text",
     };
-    let element = wait(Duration::from_secs(3), || uia.find(name))?;
+    let element = trace("target-search", window, || {
+        wait(Duration::from_secs(3), || uia.find(name))
+    })?;
     let Some(element) = element else {
         return Ok(result(
             "unsupported",
@@ -338,9 +380,19 @@ fn run_operation(
         ));
     };
     watch.unchanged()?;
+    let native = if operation.starts_with("uia-") || operation == "posted-shortcut" {
+        unsafe { element.CurrentNativeWindowHandle() }.unwrap_or_default()
+    } else {
+        HWND::default()
+    };
+    let target = if native.is_invalid() { window } else { native };
+    let checked_submit = |action, call: &dyn Fn() -> Result<()>| {
+        watch.unchanged()?;
+        trace(action, target, call)
+    };
     match operation {
         "uia-invoke" | "posted-click" => {
-            if !uia.has("Counter: 0")? {
+            if !trace("initial-readback", window, || uia.has("Counter: 0"))? {
                 return Ok(result("inconclusive", "fresh counter could not be read"));
             }
             if operation == "uia-invoke" {
@@ -349,11 +401,11 @@ fn run_operation(
                 else {
                     return Ok(result("unsupported", "InvokePattern absent"));
                 };
-                unsafe { invoke.Invoke()? };
+                checked_submit("submit", &|| Ok(unsafe { invoke.Invoke()? }))?;
             } else {
-                mouse(operation, window, midpoint(&element)?)?;
+                mouse(watch, operation, window, midpoint(&element)?)?;
             }
-            observed(true, || uia.has("Counter: 1"))
+            observed(window, true, || uia.has("Counter: 1"))
         }
         "uia-select" => {
             let Some(selection) =
@@ -364,8 +416,8 @@ fn run_operation(
             if unsafe { selection.CurrentIsSelected()? }.as_bool() {
                 return Ok(result("inconclusive", "fresh Beta was already selected"));
             }
-            unsafe { selection.Select()? };
-            observed(true, || {
+            checked_submit("submit", &|| Ok(unsafe { selection.Select()? }))?;
+            observed(window, true, || {
                 Ok(unsafe { selection.CurrentIsSelected()? }.as_bool())
             })
         }
@@ -379,8 +431,8 @@ fn run_operation(
                 ));
             };
             let before = unsafe { toggle.CurrentToggleState()? };
-            unsafe { toggle.Toggle()? };
-            observed(true, || {
+            checked_submit("submit", &|| Ok(unsafe { toggle.Toggle()? }))?;
+            observed(window, true, || {
                 Ok(unsafe { toggle.CurrentToggleState()? } != before)
             })
         }
@@ -398,14 +450,14 @@ fn run_operation(
                     "menu started in a state other than collapsed",
                 ));
             }
-            unsafe { expand.Expand()? };
-            observed(true, || {
+            checked_submit("submit", &|| Ok(unsafe { expand.Expand()? }))?;
+            observed(window, true, || {
                 Ok(unsafe { expand.CurrentExpandCollapseState()? } == ExpandCollapseState_Expanded)
             })
         }
         "posted-hover" | "posted-scroll" | "posted-hscroll" | "posted-drag" => {
             let point = midpoint(&element)?;
-            mouse(operation, window, point)?;
+            mouse(watch, operation, window, point)?;
             Ok(result(
                 "queued-unobserved",
                 "fixture has no gesture acknowledgement",
@@ -425,53 +477,63 @@ fn run_operation(
                 return Ok(result("inconclusive", "fresh text field was not empty"));
             }
             if operation == "uia-value" {
-                unsafe { value.SetValue(&BSTR::from("probe"))? };
-                return observed("probe".to_string(), read);
+                checked_submit("submit", &|| {
+                    Ok(unsafe { value.SetValue(&BSTR::from("probe"))? })
+                })?;
+                return observed(window, "probe".to_string(), read);
             }
             let (receiver, target) = key_target(window, &element)?;
-            let expected = match operation {
-                "edit-insert" => {
-                    let mut name = [0; 32];
-                    let length = unsafe { GetClassNameW(receiver, &mut name) } as usize;
-                    if !String::from_utf16_lossy(&name[..length]).eq_ignore_ascii_case("Edit") {
-                        return Ok(result("unsupported", "target is not a native Edit control"));
+            if operation == "edit-insert" {
+                let mut name = [0; 32];
+                let length = unsafe { GetClassNameW(receiver, &mut name) } as usize;
+                if !String::from_utf16_lossy(&name[..length]).eq_ignore_ascii_case("Edit") {
+                    return Ok(result("unsupported", "target is not a native Edit control"));
+                }
+            } else if operation == "posted-shortcut" {
+                checked_submit("shortcut-seed", &|| {
+                    Ok(unsafe { value.SetValue(&BSTR::from("seed"))? })
+                })?;
+                if read()? != "seed" {
+                    return Ok(result(
+                        "inconclusive",
+                        "control text for the shortcut did not take",
+                    ));
+                }
+                watch.unchanged()?;
+            }
+            watch.unchanged()?;
+            let expected = trace("submit", receiver, || {
+                Ok(match operation {
+                    "edit-insert" => {
+                        send(
+                            receiver,
+                            EM_REPLACESEL,
+                            1,
+                            w!("probe").as_ptr().addr() as isize,
+                        )?;
+                        "probe"
                     }
-                    send(
-                        receiver,
-                        EM_REPLACESEL,
-                        1,
-                        w!("probe").as_ptr().addr() as isize,
-                    )?;
-                    "probe"
-                }
-                "posted-char" => {
-                    post(receiver, WM_CHAR, 'λ' as usize, 1)?;
-                    "λ"
-                }
-                "posted-key" => {
-                    key(receiver, VK_A, true)?;
-                    key(receiver, VK_A, false)?;
-                    "a"
-                }
-                "posted-shortcut" => {
-                    unsafe { value.SetValue(&BSTR::from("seed"))? };
-                    if read()? != "seed" {
-                        return Ok(result(
-                            "inconclusive",
-                            "control text for the shortcut did not take",
-                        ));
+                    "posted-char" => {
+                        post(receiver, WM_CHAR, 'λ' as usize, 1)?;
+                        "λ"
                     }
-                    watch.unchanged()?;
-                    key(receiver, VK_CONTROL, true)?;
-                    key(receiver, VK_A, true)?;
-                    key(receiver, VK_A, false)?;
-                    key(receiver, VK_CONTROL, false)?;
-                    post(receiver, WM_CHAR, 'λ' as usize, 1)?;
-                    "λ"
-                }
-                _ => anyhow::bail!("unknown operation"),
-            };
-            let mut outcome = observed(expected.to_string(), read)?;
+                    "posted-key" => {
+                        key(receiver, VK_A, true)?;
+                        key(receiver, VK_A, false)?;
+                        "a"
+                    }
+                    "posted-shortcut" => {
+                        key(receiver, VK_CONTROL, true)?;
+                        key(receiver, VK_A, true)?;
+                        key(receiver, VK_A, false)?;
+                        key(receiver, VK_CONTROL, false)?;
+                        post(receiver, WM_CHAR, 'λ' as usize, 1)?;
+                        "λ"
+                    }
+                    _ => anyhow::bail!("unknown operation"),
+                })
+            })?;
+            let mut outcome = observed(window, expected.to_string(), read)?;
             outcome["target"] = json!(target);
             Ok(outcome)
         }
@@ -481,23 +543,29 @@ fn run_operation(
 pub fn run(trial: &Trial<'_>, window: HWND, watch: &ForegroundWatch) -> Result<u8> {
     // Keep setup, routing and actual fixture effect separate in the output.
     watch.unchanged()?;
-    let started = qpc()?;
+    let started = phase("action-start", window)?;
     let outcome = (|| {
         if trial.activation == "pretend" {
-            pretend(window).context("pretend activation messages")?;
+            trace("pretend", window, || {
+                pretend(window).context("pretend activation messages")
+            })?;
             watch.unchanged()?;
         }
-        let uia = Automation::connect(window, trial.fixture_pid)?;
-        run_operation(trial.operation, window, &uia, watch)
+        let uia = trace("uia-connect", window, || {
+            Automation::connect(window, trial.fixture_pid)
+        })?;
+        watch.unchanged()?;
+        run_operation(trial, window, &uia, watch)
     })();
     let mut outcome = match outcome {
         Ok(reading) => reading,
         Err(error) => result("operation-error", format!("{error:#}")),
     };
+    let finished = phase("action-end", window)?;
     outcome["observation"] = watch.observation()?;
     let unchanged = watch.unchanged();
     outcome["actionStartQpc"] = json!(started);
-    outcome["actionEndQpc"] = json!(qpc()?);
+    outcome["actionEndQpc"] = json!(finished);
     let exit = if outcome["outcome"] == "observed" {
         0
     } else {

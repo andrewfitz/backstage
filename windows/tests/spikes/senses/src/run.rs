@@ -88,13 +88,28 @@ pub fn run(arguments: Vec<OsString>) -> Result<u8> {
             } else {
                 None
             };
-            let fixture = desktop::Fixture::launch(
-                arg(4)?,
-                Path::new(arg(5)?),
-                &arguments[6..],
-                history == "warm",
-            )?;
-            let window = fixture.window()?;
+            if let Some(watch) = &cold_watch {
+                watch.unchanged()?;
+            }
+            let fixture = input::trace("fixture-launch", control.0, || {
+                desktop::Fixture::launch(
+                    arg(4)?,
+                    Path::new(arg(5)?),
+                    &arguments[6..],
+                    history == "warm",
+                )
+            })?;
+            let window = input::trace("fixture-window-discovery", control.0, || {
+                // Check the prelaunch foreground watch while waiting, including if no window appears.
+                desktop::wait(Duration::from_secs(12), || {
+                    if let Some(watch) = &cold_watch {
+                        watch.unchanged()?;
+                    }
+                    fixture.find_window(true)
+                })?
+                .context("expected fixture window did not appear in the launched process")
+            })?;
+            input::phase("fixture-window-ready", window)?;
             if history == "warm" {
                 desktop::emit(json!({
                     "event":"await-fixture",
@@ -118,11 +133,19 @@ pub fn run(arguments: Vec<OsString>) -> Result<u8> {
                 None => desktop::ForegroundWatch::start(control.0)?,
             };
             let trial = input::Trial::new(&fixture, operation, activation)?;
-            trial.ready(fixture.title, history)?;
-            desktop::wait_for_evidence(gate.as_deref())?;
+            watch.unchanged()?;
+            trial.ready(fixture.title, history, window, control.0)?;
+            input::trace("start-gate", window, || {
+                desktop::wait_for_evidence(gate.as_deref())
+            })?;
             let result = input::run(&trial, window, &watch);
-            desktop::wait_for_evidence(done.as_deref())?;
-            result
+            input::trace("completion-gate", window, || {
+                desktop::wait_for_evidence(done.as_deref())
+            })?;
+            let unchanged = watch.unchanged();
+            let status = result?;
+            unchanged?;
+            Ok(status)
         }
         _ => bail!("{USAGE}"),
     }
