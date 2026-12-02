@@ -65,88 +65,63 @@ impl RootDeviceSetup {
         }
 
         let path = inf_path(requested)?;
-        let mut registered_here = false;
-        let applied = (|| -> Result<bool> {
-            let mut device = match existing {
-                Some(device) => device,
-                None => create(&set, &path, &mut registered_here)?,
-            };
-            bind(&set, &mut device, &path)
-        })();
-        drop(set);
-        let result = applied.and_then(|reboot| {
-            if !reboot {
-                wait_for_binding(requested)?;
+        let selected = match existing {
+            Some(device) => {
+                ensure!(
+                    current.is_some(),
+                    "existing unbound root device has unknown ownership; retain the setup journal"
+                );
+                Ok(device)
             }
-            Ok(reboot)
-        });
-        match result {
-            Ok(reboot) => Ok(InstallOutcome {
-                created,
-                previous_inf: current.cloned(),
-                changed: true,
-                reboot_required: reboot,
-            }),
-            Err(failure) => {
-                let rollback = if registered_here {
-                    self.remove(requested).map(|r| r.unwrap_or(false))
-                } else if !created && let Some(old) = previous.filter(|old| *old != requested) {
-                    self.restore_binding(old, requested)
-                } else {
-                    // A failed repair of the same package, or an unbound
-                    // instance, stays available for the journalled repair.
-                    Ok(false)
-                };
-                match rollback {
-                    Ok(false) => Err(failure),
-                    Ok(true) => {
-                        Err(failure
-                            .context("restoring the previous device state requires a reboot"))
-                    }
-                    Err(rollback) => {
-                        Err(failure.context(format!("device rollback also failed: {rollback:#}")))
-                    }
+            None => create(&set, &path),
+        };
+        let reboot_required = apply_to_registered(
+            selected,
+            |device| bind_and_verify(&set, device, &path, requested),
+            |device| {
+                check_selected_id(&set, device)?;
+                let state = node_state(&set, device)?;
+                check_binding(state.published_inf.as_ref(), Some(requested), previous)?;
+                if created {
+                    return uninstall_selected(&set, device);
                 }
-            }
-        }
+                if let Some(old) = previous.filter(|old| *old != requested)
+                    && !(state.published_inf.as_ref() == Some(old) && state.started)
+                {
+                    let mut previous_device = *device;
+                    return bind_and_verify(&set, &mut previous_device, &inf_path(old)?, old);
+                }
+                Ok(false)
+            },
+        )?;
+        Ok(InstallOutcome {
+            created,
+            previous_inf: current.cloned(),
+            changed: true,
+            reboot_required,
+        })
     }
 
-    fn restore_binding(&self, old: &PublishedInf, attempted: &PublishedInf) -> Result<bool> {
-        let (set, device) = inventory()?;
-        let mut device = device.context("device disappeared before restoring its prior binding")?;
-        let state = node_state(&set, &device)?;
-        check_binding(state.published_inf.as_ref(), Some(attempted), Some(old))?;
-        if state.published_inf.as_ref() == Some(old) && state.started {
-            return Ok(false);
-        }
-        let reboot = bind(&set, &mut device, &inf_path(old)?)?;
-        drop(set);
-        if !reboot {
-            wait_for_binding(old)?;
-        }
-        Ok(reboot)
-    }
-
-    /// Return None when the exact node is already absent. Return Some(true)
-    /// when Windows requires a reboot to finish its removal. An unbound
-    /// partial install can also be cleaned up by the journal's owner.
+    /// Return None when the exact node is absent and Some(true) for a pending reboot.
+    /// Only the original registration transaction can remove a still-unbound node.
     pub fn remove(&self, expected: &PublishedInf) -> Result<Option<bool>> {
         let (set, device) = inventory()?;
         let Some(device) = device else {
             return Ok(None);
         };
-        check_binding(bound_inf(&set, &device)?.as_ref(), None, Some(expected))?;
-        let mut reboot = BOOL::default();
-        unsafe { DiUninstallDevice(HWND::default(), set.0, &device, 0, Some(&mut reboot)) }
-            .context("remove the verified Backstage root device")?;
+        ensure!(
+            bound_inf(&set, &device)?.as_ref() == Some(expected),
+            "unbound or unexpected root binding; retain the setup journal"
+        );
+        let reboot = uninstall_selected(&set, &device)?;
         drop(set);
-        if !reboot.as_bool() {
+        if !reboot {
             ensure!(
                 inventory()?.1.is_none(),
                 "the root device remains after removal"
             );
         }
-        Ok(Some(reboot.as_bool()))
+        Ok(Some(reboot))
     }
 }
 
@@ -299,15 +274,16 @@ fn node_state(set: &DeviceSet, device: &SP_DEVINFO_DATA) -> Result<NodeState> {
     })
 }
 
-fn wait_for_binding(expected: &PublishedInf) -> Result<()> {
+fn wait_for_binding(
+    set: &DeviceSet,
+    device: &SP_DEVINFO_DATA,
+    expected: &PublishedInf,
+) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        let (set, device) = inventory()?;
-        let state = device.as_ref().map(|d| node_state(&set, d)).transpose()?;
-        if state
-            .as_ref()
-            .is_some_and(|s| s.started && s.published_inf.as_ref() == Some(expected))
-        {
+        check_selected_id(set, device)?;
+        let state = node_state(set, device)?;
+        if state.started && state.published_inf.as_ref() == Some(expected) {
             return Ok(());
         }
         ensure!(
@@ -351,7 +327,7 @@ fn select_inf(set: &DeviceSet, device: &SP_DEVINFO_DATA, path: &Path) -> Result<
     Ok(())
 }
 
-fn create(set: &DeviceSet, path: &Path, registered_here: &mut bool) -> Result<SP_DEVINFO_DATA> {
+fn create(set: &DeviceSet, path: &Path) -> Result<SP_DEVINFO_DATA> {
     let id: Vec<u16> = INSTANCE_ID.encode_utf16().chain([0]).collect();
     let mut device = info();
     unsafe {
@@ -376,12 +352,50 @@ fn create(set: &DeviceSet, path: &Path, registered_here: &mut bool) -> Result<SP
     }
     .context("assign Backstage hardware ID")?;
     select_inf(set, &device, path)?;
-    // After this point the class installer may register the new devnode even
-    // if a later step reports failure. Never roll back a collision at create.
-    *registered_here = true;
-    unsafe { SetupDiCallClassInstaller(DIF_REGISTERDEVICE, set.0, Some(&device)) }
-        .context("register Backstage root device")?;
+    unsafe { SetupDiCallClassInstaller(DIF_REGISTERDEVICE, set.0, Some(&device)) }.context(
+        "root registration was not confirmed; retain the setup journal and inspect the device",
+    )?;
+    check_selected_id(set, &device)
+        .context("unconfirmed registered identity; retain the setup journal")?;
     Ok(device)
+}
+
+fn check_selected_id(set: &DeviceSet, device: &SP_DEVINFO_DATA) -> Result<()> {
+    let mut id = [0u16; 256];
+    let mut count = 0;
+    unsafe { SetupDiGetDeviceInstanceIdW(set.0, device, Some(&mut id), Some(&mut count)) }?;
+    ensure!(
+        device.ClassGuid == GUID_DEVCLASS_DISPLAY
+            && one_string(&id[..count as usize])?.eq_ignore_ascii_case(INSTANCE_ID),
+        "selected root device changed identity"
+    );
+    Ok(())
+}
+
+fn uninstall_selected(set: &DeviceSet, device: &SP_DEVINFO_DATA) -> Result<bool> {
+    let mut reboot = BOOL::default();
+    unsafe { DiUninstallDevice(HWND::default(), set.0, device, 0, Some(&mut reboot)) }
+        .context("remove the verified Backstage root device")?;
+    Ok(reboot.as_bool())
+}
+
+fn bind_and_verify(
+    set: &DeviceSet,
+    device: &mut SP_DEVINFO_DATA,
+    path: &Path,
+    expected: &PublishedInf,
+) -> Result<bool> {
+    let result = bind(set, device, path);
+    // A later rollback may build another single-INF driver list on this same
+    // device information element. Never carry the attempted package into it.
+    unsafe {
+        let _ = SetupDiDestroyDriverInfoList(set.0, Some(device), SPDIT_COMPATDRIVER);
+    }
+    let reboot = result?;
+    if !reboot {
+        wait_for_binding(set, device, expected)?;
+    }
+    Ok(reboot)
 }
 
 fn bind(set: &DeviceSet, device: &mut SP_DEVINFO_DATA, path: &Path) -> Result<bool> {

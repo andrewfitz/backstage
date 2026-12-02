@@ -45,6 +45,30 @@ pub struct InstallOutcome {
     pub reboot_required: bool,
 }
 
+// The rollback receives only the SetupAPI element returned by a successful,
+// identity-checked registration. A failed or ambiguous registration has no
+// capability to remove a device found later at the same instance name.
+#[cfg(any(windows, test))]
+fn apply_to_registered<T>(
+    selected: Result<T>,
+    bind: impl FnOnce(&mut T) -> Result<bool>,
+    rollback: impl FnOnce(&T) -> Result<bool>,
+) -> Result<bool> {
+    let mut device = selected?;
+    match bind(&mut device) {
+        Ok(reboot) => Ok(reboot),
+        Err(failure) => match rollback(&device) {
+            Ok(false) => Err(failure),
+            Ok(true) => {
+                Err(failure.context("restoring the previous device state requires a reboot"))
+            }
+            Err(rollback) => {
+                Err(failure.context(format!("device rollback also failed: {rollback:#}")))
+            }
+        },
+    }
+}
+
 #[cfg(any(windows, test))]
 fn check_binding(
     actual: Option<&PublishedInf>,
@@ -67,6 +91,40 @@ pub use native::RootDeviceSetup;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ambiguous_registration_never_removes_an_unbound_same_name_device() {
+        let foreign_unbound = (INSTANCE_ID, None::<PublishedInf>);
+        let mut removed = Vec::new();
+        let result = apply_to_registered(
+            Err(anyhow::anyhow!(
+                "registration of {} failed",
+                foreign_unbound.0
+            )),
+            |_: &mut &str| panic!("unconfirmed registration cannot bind"),
+            |node| {
+                removed.push((*node).to_owned());
+                Ok(false)
+            },
+        );
+        assert!(result.is_err());
+        assert!(removed.is_empty());
+    }
+
+    #[test]
+    fn rollback_receives_the_original_registered_element() {
+        let mut removed = Vec::new();
+        let result = apply_to_registered(
+            Ok(42),
+            |_| anyhow::bail!("driver failed to start"),
+            |node| {
+                removed.push(*node);
+                Ok(false)
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(removed, [42]);
+    }
 
     #[test]
     fn only_accepts_windows_published_names() {
