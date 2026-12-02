@@ -1,0 +1,65 @@
+; Portions derived from the Microsoft Windows Driver Samples IndirectDisplay driver.
+; Copyright (c) Microsoft Corporation. See LICENSE.Microsoft.txt.
+
+[Version]
+Signature = "$Windows NT$"
+Class = Display
+ClassGUID = {4D36E968-E325-11CE-BFC1-08002BE10318}
+ClassVer = 2.0
+Provider = %ManufacturerName%
+CatalogFile = BackstageDisplay.cat
+PnpLockDown = 1
+DriverVer = 07/01/2025,1.0.0.0
+
+[Manufacturer]
+%ManufacturerName% = Backstage,NT$ARCH$.10.0...26100
+
+[Backstage.NT$ARCH$.10.0...26100]
+%DeviceName% = Backstage_Install,Root\BackstageDisplay
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+BackstageDisplay.dll = 1
+
+[Backstage_Install.NT]
+Include = WUDFRD.inf
+Needs = WUDFRD.NT
+CopyFiles = DriverCopy
+
+[Backstage_Install.NT.HW]
+Include = WUDFRD.inf
+Needs = WUDFRD.NT.HW
+AddReg = Backstage_Hardware
+
+[Backstage_Hardware]
+HKR,,UpperFilters,0x00010000,IndirectKmd
+HKR,WUDF,DeviceGroupId,0x00000000,BackstageDisplayGroup
+HKR,,Security,0x00000000,"D:P(A;;GA;;;SY)(A;;GA;;;UD)(A;;GRGW;;;IU)"
+
+[Backstage_Install.NT.Services]
+Include = WUDFRD.inf
+Needs = WUDFRD.NT.Services
+
+[Backstage_Install.NT.Wdf]
+UmdfService = BackstageDisplay,Backstage_UMDF
+UmdfServiceOrder = BackstageDisplay
+UmdfKernelModeClientPolicy = AllowKernelModeClients
+UmdfImpersonationLevel = Identification
+
+[Backstage_UMDF]
+UmdfLibraryVersion = $UMDFVERSION$
+ServiceBinary = %13%\BackstageDisplay.dll
+UmdfExtensions = IddCx0102
+
+[DestinationDirs]
+DriverCopy = 13
+
+[DriverCopy]
+BackstageDisplay.dll
+
+[Strings]
+ManufacturerName = "Backstage"
+DiskName = "Backstage Display driver package"
+DeviceName = "Backstage"
