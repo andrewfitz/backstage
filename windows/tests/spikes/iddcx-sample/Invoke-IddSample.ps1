@@ -15,6 +15,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'IddSample.Device.ps1')
+. (Join-Path $PSScriptRoot 'IddSample.Frames.ps1')
 if ($env:COMPUTERNAME -ne $ExpectedComputerName -or
     [guid](Get-ItemPropertyValue -Path 'HKLM:\SOFTWARE\Microsoft\Cryptography' -Name MachineGuid) -ne $ExpectedMachineGuid) {
     throw 'The active host does not match the intended disposable guest.'
@@ -58,70 +59,6 @@ function Invoke-Native {
     param([string]$Program, [string[]]$Arguments)
     & $Program @Arguments | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "$Program exited with code $LASTEXITCODE." }
-}
-
-function Assert-FrameCuePlacement($window, $target) {
-    $offset = [BackstageE0.PatternWindow]::Offset
-    $edge = [BackstageE0.PatternWindow]::Edge
-    $expected = [Drawing.Rectangle]::new($target.Bounds.X + $offset, $target.Bounds.Y + $offset, $edge, $edge)
-    $actual = $window.RectangleToScreen($window.ClientRectangle)
-    if (-not $actual.Equals($expected)) { throw "The cue's client bounds moved. Expected $expected. Found $actual." }
-}
-
-function Wait-Frame($window, $target, [int]$phase) {
-    $fingerprint = '^(?<target>S0_Ad(?<luid>[0-9a-f]{1,16})_T(?<index>[0-9a-f]+))_Frame(?<frame>\d+)_\d+_\d+\.(?<format>png|jxr)$'
-    if ($UseFrameCue) { Assert-FrameCuePlacement $window $target }
-    $window.PaintFrame($phase)
-    New-ItemProperty -LiteralPath $captureKey -Name TriggerUniqueness -PropertyType DWord -Value ($phase + 1) -Force | Out-Null
-    $deadline = [DateTime]::UtcNow.AddSeconds(15)
-    do {
-        if ($UseFrameCue) { Assert-FrameCuePlacement $window $target }
-        $window.PaintFrame($phase)
-        $matchedFrame = $null
-        foreach ($file in Get-ChildItem -LiteralPath $captureDirectory -File) {
-            if ($file.Name -notmatch $fingerprint) { continue }
-            $targetKey = $Matches.target
-            $dumpAdapterLuid = [Convert]::ToUInt64($Matches.luid, 16)
-            $dumpTargetIndex = $Matches.index
-            $format = $Matches.format
-            $frameNumber = [uint64]$Matches.frame
-            if ($targetKey -notin $report.observedDumpTargets) { $report.observedDumpTargets += $targetKey }
-            if (-not $UseFrameCue -and $dumpAdapterLuid -ne $target.AdapterLuid) { continue }
-            $otherDumpTarget = $phase -eq 1 -and $targetKey -ne $firstFrame.target
-            if ($phase -eq 1 -and -not $otherDumpTarget -and $frameNumber -le $firstFrame.frameNumber) { continue }
-            if (-not $UseFrameCue -and $otherDumpTarget) { continue }
-            try {
-                $matchesPattern = $window.MatchesCapturedFrame($file.FullName, $phase, $target.Bounds.Width, $target.Bounds.Height)
-                if (-not $matchesPattern -and $otherDumpTarget) {
-                    # An earlier phase can finish writing after the first target was selected.
-                    $matchesPattern = $window.MatchesCapturedFrame($file.FullName, 0, $target.Bounds.Width, $target.Bounds.Height)
-                }
-            } catch [System.Management.Automation.MethodInvocationException] {
-                # A newly observed dump can still be getting written.
-                $report.lastCaptureDecodeError = $_.Exception.GetBaseException().Message
-                continue
-            }
-            if (-not $matchesPattern) { continue }
-            if (($matchedFrame -and $targetKey -ne $matchedFrame.target) -or $otherDumpTarget) {
-                throw "The cue appeared under a different IddCx dump target: $targetKey."
-            }
-            if (-not $matchedFrame) {
-                $matchedFrame = [ordered]@{
-                    target = $targetKey
-                    dumpAdapterLuid = ('0x{0:X}' -f $dumpAdapterLuid)
-                    dumpTargetIndex = $dumpTargetIndex
-                    format = $format
-                    frameNumber = $frameNumber
-                    filename = $file.Name
-                    sha256 = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
-                }
-            }
-            if (-not $UseFrameCue) { return $matchedFrame }
-        }
-        if ($matchedFrame) { return $matchedFrame }
-        Start-Sleep -Milliseconds 85
-    } while ([DateTime]::UtcNow -lt $deadline)
-    throw "No matching IddCx swap-chain image for phase $phase. CCD adapter $($report.ccdAdapterLuid). Observed dump targets: $($report.observedDumpTargets -join ', ')."
 }
 
 $package = (Resolve-Path -LiteralPath $PackageDirectory).Path
@@ -178,7 +115,7 @@ $report = [ordered]@{
 $runId = [guid]::NewGuid().ToString('N')
 $runDirectory = Join-Path $env:ProgramData "Backstage-E0-IddCx-$runId"
 $reportPath = Join-Path $runDirectory 'result.json'
-$device = $rootDevice = $window = $cert = $published = $firstFrame = $ownedInstance = $null
+$device = $rootDevice = $window = $cert = $published = $ownedInstance = $null
 $captureOn = $debugCtrlOn = $false
 try {
     if (Test-Path -LiteralPath $captureKey) { throw 'Existing IddCx frame capture configuration. Start from a clean test guest.' }
@@ -318,22 +255,14 @@ try {
     }
 
     $report.phase = 'capture'
-    $report.ccdAdapterLuid = ('0x{0:X}' -f $target.AdapterLuid)
-    $report.observedDumpTargets = @()
     $frameCue = if ($UseFrameCue) { $runId }
     if ($UseFrameCue) { $report.frameCue = $frameCue }
     $window = [BackstageE0.PatternWindow]::new($target.Bounds, $frameCue)
-    $window.Show()
-    Assert-SampleTargetUnchanged -Target $target -InstanceId $ownedInstance -UseFrameCue:$UseFrameCue
-    $firstFrame = Wait-Frame $window $target 0
-    Assert-SampleTargetUnchanged -Target $target -InstanceId $ownedInstance -UseFrameCue:$UseFrameCue
-    $secondFrame = Wait-Frame $window $target 1
-    Assert-SampleTargetUnchanged -Target $target -InstanceId $ownedInstance -UseFrameCue:$UseFrameCue
-    if ($UseFrameCue) { Assert-FrameCuePlacement $window $target }
-    if ($firstFrame.sha256 -eq $secondFrame.sha256) { throw 'The two pattern frames have the same digest.' }
-    $frameFiles = (Join-Path $captureDirectory $firstFrame.filename), (Join-Path $captureDirectory $secondFrame.filename)
+    $frames = @(Measure-IddSampleFrames -Window $window -Target $target -InstanceId $ownedInstance `
+        -CaptureKey $captureKey -CaptureDirectory $captureDirectory -Report $report -UseFrameCue:$UseFrameCue)
+    $frameFiles = @($frames | ForEach-Object { Join-Path $captureDirectory $_.filename })
     Move-Item -LiteralPath $frameFiles -Destination $runDirectory
-    $report.frames = @($firstFrame, $secondFrame)
+    $report.frames = $frames
     $report.phase = 'verified'
     $report.ok = $true
 } catch {

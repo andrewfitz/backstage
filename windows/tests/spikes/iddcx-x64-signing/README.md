@@ -20,7 +20,7 @@ Use a fresh trial directory for each signer. Prepare signs the DLL, regenerates 
 
 ## Valid certificate trials
 
-Run the probe from the unlocked console or from an elevated interactive scheduled task. Extend exactly one sample monitor in the guest's Display Settings while the probe waits if needed. Keep the original console display active and disconnect the remaining sample monitors. The frame probe requires one active target on the sample adapter because the IddCx dump target index has no documented mapping to the display configuration target ID.
+Run the probe from the unlocked console or from an elevated interactive scheduled task. E1 uses the E0 frame cue to identify an extended sample output when several sample monitors are active. It verifies the two patterns from JPEG XR or PNG dumps under one dump key, even if Windows reports a different adapter identifier for that key. The probe keeps the existing display layout. If all sample monitors are inactive or mirrored, extend a sample monitor in Display Settings while the probe waits and keep the original console output active.
 
 1. Boot the disposable x64 VM with Secure Boot off and TESTSIGN active. Run the signing control.
 
@@ -65,4 +65,4 @@ A successful Secure Boot trial explicitly retained for expiry keeps the staged p
 
 Recover an interrupted Prepare from the guest checkpoint if it ended before writing trial.json. Use the checkpoint for older trial residue without recorded device or certificate ownership. Keep the trial evidence directory for the E1 write-up.
 
-Run Test-IddSampleTrust.ps1 to verify signer and rollback behavior with mocked certificate stores. It runs independently of the VM.
+Run Test-IddSampleTrust.ps1 for mocked signer and rollback checks. The sibling iddcx-sample/Test-IddSampleFrames.ps1 checks frame artifact selection, ordering, hashes and topology rechecks with a mocked decoder. These tests run independently of the VM.

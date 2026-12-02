@@ -18,7 +18,9 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-. (Join-Path $PSScriptRoot '..\iddcx-sample\IddSample.Device.ps1')
+$sampleProbeDirectory = Join-Path $PSScriptRoot '..\iddcx-sample'
+. (Join-Path $sampleProbeDirectory 'IddSample.Device.ps1')
+. (Join-Path $sampleProbeDirectory 'IddSample.Frames.ps1')
 . (Join-Path $PSScriptRoot 'IddSample.Trust.ps1')
 
 $expectedMac = $ExpectedMacAddress -replace '[:-]'
@@ -34,7 +36,7 @@ if ($env:COMPUTERNAME -ne $ExpectedComputerName -or $mac.Count -ne 1 -or
     throw 'The host does not match the intended disposable QEMU/UTM Windows 11 guest.'
 }
 
-$nativeSource = Join-Path $PSScriptRoot '..\iddcx-sample\IddSample.Native.cs'
+$nativeSource = Join-Path $sampleProbeDirectory 'IddSample.Native.cs'
 Add-Type -AssemblyName WindowsBase, PresentationCore, System.Xaml
 $nativeReferences = @('System.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll',
     [System.Windows.Int32Rect].Assembly.Location, [System.Windows.Media.Imaging.WmpBitmapDecoder].Assembly.Location,
@@ -121,54 +123,32 @@ function Test-Frames($instance, [string]$captureDirectory) {
     $deadline = [DateTime]::UtcNow.AddSeconds(60)
     do {
         $targets = @([BackstageE0.Native]::ActiveTargets())
-        $target = Get-ExtendedSampleTarget -InstanceId $instance -Targets $targets
+        $target = Get-ExtendedSampleTarget -InstanceId $instance -Targets $targets -UseFrameCue
         if ($target) { break }
         Start-Sleep -Milliseconds 500
     } while ([DateTime]::UtcNow -lt $deadline)
     $result.activeTargets = $targets
-    if (-not $target) { throw 'The sample needs exactly one active target, extended and non-primary.' }
+    if (-not $target) { throw 'The sample needs an extended non-primary target whose desktop rectangle is separate from all other targets.' }
     if ($targets | Where-Object { $_.BaseTechnology -in 15, 16, 17 -and $_.AdapterLuid -ne $target.AdapterLuid }) {
         throw 'Another indirect adapter is active.'
     }
     $result.target = $target
-    $window = [BackstageE0.PatternWindow]::new($target.Bounds)
-    $lastFrame = $null
+    $result.frameCue = [guid]::NewGuid().ToString('N')
+    $window = [BackstageE0.PatternWindow]::new($target.Bounds, $result.frameCue)
     try {
-        $window.Show()
-        foreach ($phase in 0, 1) {
-            Assert-SampleTargetUnchanged -Target $target -InstanceId $instance
-            $window.PaintFrame($phase)
-            Set-ItemProperty -LiteralPath $captureKey -Name TriggerUniqueness -Value ($phase + 1)
-            $deadline = [DateTime]::UtcNow.AddSeconds(15)
-            $matchedFrame = $null
-            do {
-                $window.PaintFrame($phase)
-                foreach ($file in Get-ChildItem -LiteralPath $captureDirectory -File) {
-                    if ($file.Name -notmatch '^(?<target>S0_Ad(?<luid>[0-9a-f]{1,16})_T[0-9a-f]+)_Frame(?<frame>\d+)_\d+_\d+\.(png|jxr)$' -or
-                        [Convert]::ToUInt64($Matches.luid, 16) -ne $target.AdapterLuid) { continue }
-                    $frameNumber = [uint64]$Matches.frame
-                    $targetKey = $Matches.target
-                    if ($lastFrame -and ($frameNumber -le $lastFrame.number -or $targetKey -ne $lastFrame.target)) { continue }
-                    try {
-                        $matchesPattern = [BackstageE0.PatternWindow]::IsPattern($file.FullName, $phase, $target.Bounds.Width, $target.Bounds.Height)
-                    } catch [System.Management.Automation.MethodInvocationException] { continue }
-                    if ($matchesPattern) {
-                        $matchedFrame = [ordered]@{
-                            number = $frameNumber
-                            target = $targetKey
-                            path = $file.FullName
-                            sha256 = (Get-FileHash -LiteralPath $file.FullName).Hash
-                        }
-                        break
-                    }
-                }
-                if (-not $matchedFrame) { Start-Sleep -Milliseconds 85 }
-            } while (-not $matchedFrame -and [DateTime]::UtcNow -lt $deadline)
-            if (-not $matchedFrame) { throw "The sample swap chain produced no verified pattern for phase $phase." }
-            $result.frames += $matchedFrame
-            $lastFrame = $matchedFrame
+        $measure = @{
+            Window = $window
+            Target = $target
+            InstanceId = $instance
+            CaptureKey = $captureKey
+            CaptureDirectory = $captureDirectory
+            Report = $result
         }
-        Assert-SampleTargetUnchanged -Target $target -InstanceId $instance
+        foreach ($frame in (Measure-IddSampleFrames @measure -UseFrameCue)) {
+            $frame.number = $frame.frameNumber
+            $frame.path = Join-Path $captureDirectory $frame.filename
+            $result.frames += $frame
+        }
     } finally { $window.Dispose() }
 }
 
