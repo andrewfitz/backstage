@@ -242,6 +242,11 @@ impl Snapshot {
             .filter(|path| !targets.contains(&path.target))
     }
 
+    fn same_protected_paths(&self, other: &Self, leased_targets: &BTreeSet<Endpoint>) -> bool {
+        self.protected(leased_targets)
+            .eq(other.protected(leased_targets))
+    }
+
     fn validate(&self, instance: &str, expected: &[u8]) -> Result<BTreeMap<u8, &Path>> {
         let owned = self.leased_slots(instance, expected)?;
         ensure!(
@@ -352,12 +357,31 @@ pub struct PhysicalMonitor {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedLayout {
     snapshot: Snapshot,
-    slots: BTreeMap<u8, Rect>,
+    slots: BTreeMap<u8, (Endpoint, Rect)>,
 }
 
 impl VerifiedLayout {
     pub fn bounds(&self, slot: u8) -> Option<Rect> {
-        self.slots.get(&slot).copied()
+        self.slots.get(&slot).map(|(_, bounds)| *bounds)
+    }
+
+    /// Compare to a layout from before a single controlled unplug. Every
+    /// remaining active path and verified slot must match the earlier layout.
+    pub fn agrees_after_unplug(&self, previous: &Self, removed_slot: u8) -> bool {
+        let Some((target, _)) = previous.slots.get(&removed_slot) else {
+            return false;
+        };
+        previous
+            .slots
+            .iter()
+            .filter(|(slot, _)| **slot != removed_slot)
+            .eq(&self.slots)
+            && previous
+                .snapshot
+                .paths
+                .iter()
+                .filter(|path| path.target != *target)
+                .eq(&self.snapshot.paths)
     }
 }
 
@@ -424,7 +448,7 @@ impl Topology {
         let slots = snapshot
             .validate(driver.instance_id(), expected_slots)?
             .into_iter()
-            .map(|(slot, path)| (slot, path.bounds))
+            .map(|(slot, path)| (slot, (path.target, path.bounds)))
             .collect();
         require_console()?;
         Ok(VerifiedLayout { snapshot, slots })
@@ -454,6 +478,8 @@ impl Topology {
             Some(baseline) => baseline.repairs(&initial, instance, &owned, &targets)?,
             None => Vec::new(),
         };
+        let saved = Config::saved()?.snapshot()?;
+        let persist = initial.same_protected_paths(&saved, &targets);
         let mut repaired = initial.clone();
         for repair in &repairs {
             config.move_source(repair.path(), repair.destination, true)?;
@@ -502,20 +528,15 @@ impl Topology {
                     config.move_source(path, origin, false)?;
                     desired.move_source(path.source, origin);
                 }
-                if desired != initial || Config::saved()?.snapshot()? != desired {
+                if desired != initial || (persist && saved != desired) {
                     let validation = config.set(SDC_VALIDATE);
                     if validation == ERROR_BAD_CONFIGURATION.0 as i32 {
                         continue;
                     }
                     status(validation).context("Validate Backstage placement")?;
                     journal.prepare(instance, expected_slots, &initial, &repairs)?;
-                    require_console()?;
-                    ensure!(
-                        Config::active()?.snapshot()? == initial,
-                        "CCD changed before placement"
-                    );
-                    status(config.set(SDC_APPLY | SDC_SAVE_TO_DATABASE))
-                        .context("Save Backstage placement")?;
+                    apply_if_unchanged(&config, &initial, &saved, persist)
+                        .context("Apply Backstage placement")?;
                 }
                 let verified = self.verify(driver, expected_slots)?;
                 ensure!(
@@ -523,8 +544,8 @@ impl Topology {
                     "Active CCD topology differs from placement"
                 );
                 ensure!(
-                    Config::saved()?.snapshot()? == desired,
-                    "Saved CCD topology differs from placement"
+                    Config::saved()?.snapshot()? == *expected_saved(&saved, &desired, persist),
+                    "Saved CCD topology differs from expected placement state"
                 );
                 require_console()?;
                 journal.finish()?;
@@ -565,24 +586,51 @@ impl Topology {
                 return journal.finish();
             }
             status(validation).context("Validate Backstage layout recovery")?;
-            require_console()?;
-            ensure!(
-                Config::active()?.snapshot()? == current,
-                "CCD changed before recovery"
-            );
-            status(config.set(SDC_APPLY | SDC_SAVE_TO_DATABASE))
-                .context("Save Backstage layout recovery")?;
+            let saved = Config::saved()?.snapshot()?;
+            // Recovery owns a position repair only while the saved and active
+            // states agree. Keep any other persisted state intact.
+            let persist = current == saved;
+            apply_if_unchanged(&config, &current, &saved, persist)
+                .context("Apply Backstage layout recovery")?;
             ensure!(
                 Config::active()?.snapshot()? == desired,
                 "CCD changed during recovery"
             );
             ensure!(
-                Config::saved()?.snapshot()? == desired,
-                "Saved CCD topology differs from layout recovery"
+                Config::saved()?.snapshot()? == *expected_saved(&saved, &desired, persist),
+                "Saved CCD topology differs from expected recovery state"
             );
         }
         journal.finish()
     }
+}
+
+fn apply_if_unchanged(
+    config: &Config,
+    active: &Snapshot,
+    saved: &Snapshot,
+    persist: bool,
+) -> Result<()> {
+    require_console()?;
+    ensure!(
+        Config::saved()?.snapshot()? == *saved,
+        "Saved CCD topology changed before apply"
+    );
+    ensure!(
+        Config::active()?.snapshot()? == *active,
+        "Active CCD topology changed before apply"
+    );
+    require_console()?;
+    let flags = if persist {
+        SDC_APPLY | SDC_SAVE_TO_DATABASE
+    } else {
+        SDC_APPLY
+    };
+    status(config.set(flags))
+}
+
+fn expected_saved<'a>(saved: &'a Snapshot, desired: &'a Snapshot, persist: bool) -> &'a Snapshot {
+    if persist { desired } else { saved }
 }
 
 fn no_new_overlaps(before: &Snapshot, after: &Snapshot) -> bool {
