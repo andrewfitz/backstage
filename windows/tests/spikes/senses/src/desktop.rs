@@ -458,14 +458,22 @@ impl TestWindow {
         Ok((rect, point, pid))
     }
 
-    pub fn acquire_control(&self, limit: Duration) -> Result<()> {
+    pub fn acquire_control(
+        &self,
+        limit: Duration,
+        native: Option<crate::activation::Permit>,
+    ) -> Result<()> {
         let (rect, point, pid) = self.control_target()?;
         emit(json!({
             "event": "foreground-control", "controlHwnd": self.0.0.addr(), "controlPid": pid,
             "controlTitle": CONTROL_TITLE, "controlRect": [rect.left, rect.top, rect.right, rect.bottom],
             "activationPoint": [point.x, point.y], "activationWaitMs": limit.as_millis(),
-            "foregroundHwnd": unsafe { GetForegroundWindow() }.0.addr()
+            "foregroundHwnd": unsafe { GetForegroundWindow() }.0.addr(),
+            "nativeActivation": native.is_some()
         }))?;
+        if let Some(native) = native {
+            native.acquire(self.0, (rect, point, pid), || self.control_target())?;
+        }
         let mut quiet = None;
         wait(limit, || {
             if unsafe { GetForegroundWindow() } != self.0
@@ -512,6 +520,7 @@ unsafe extern "system" fn test_window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    crate::activation::observe_click(window, message, lparam);
     unsafe {
         if message != WM_PAINT {
             return DefWindowProcW(window, message, wparam, lparam);

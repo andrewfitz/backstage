@@ -6,12 +6,12 @@ use std::time::Duration;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
-use crate::{capture, desktop, input};
+use crate::{activation, capture, desktop, input};
 
 const USAGE: &str = "\
 senses-probe capture <wgc|printwindow> <uncovered|covered|locked|uac> <fixture> <absolute.exe> [fixture args...]
 senses-probe input <operation> <plain|pretend> <cold|warm> <fixture> <absolute.exe> [fixture args...]
-senses-probe input-guided <uia-invoke|posted-click> plain cold win32 <absolute.exe>
+senses-probe input-guided <uia-invoke|posted-click> plain cold win32 <absolute.exe> [--activate-owned-control]
 senses-probe list";
 
 pub fn run(arguments: Vec<OsString>) -> Result<u8> {
@@ -78,6 +78,8 @@ pub fn run(arguments: Vec<OsString>) -> Result<u8> {
         }
         "input" | "input-guided" => {
             let guided = command == "input-guided";
+            let requested_native =
+                guided && arguments.len() == 7 && arg(6)? == "--activate-owned-control";
             let done = evidence_gate("BACKSTAGE_SENSES_DONE")?;
             ensure!(
                 done.is_none() || (gate.is_some() && done != gate),
@@ -97,7 +99,7 @@ pub fn run(arguments: Vec<OsString>) -> Result<u8> {
                         && activation == "plain"
                         && history == "cold"
                         && profile == "win32"
-                        && arguments.len() == 6
+                        && (arguments.len() == 6 || requested_native)
                         && gate.is_some()
                         && done.is_some(),
                     "guided input requires one plain cold Win32 click or invoke and both evidence gates"
@@ -107,6 +109,18 @@ pub fn run(arguments: Vec<OsString>) -> Result<u8> {
                     "supply the absolute fixture executable path"
                 );
             }
+            let native = if requested_native {
+                Some(activation::Permit::prove(
+                    executable,
+                    gate.as_deref()
+                        .context("owned activation needs the action gate")?,
+                    done.as_deref()
+                        .context("owned activation needs the completion gate")?,
+                    operation,
+                )?)
+            } else {
+                None
+            };
             let control = desktop::TestWindow::create(
                 RECT {
                     left: 10,
@@ -116,7 +130,7 @@ pub fn run(arguments: Vec<OsString>) -> Result<u8> {
                 },
                 false,
             )?;
-            control.acquire_control(Duration::from_secs(if guided { 90 } else { 15 }))?;
+            control.acquire_control(Duration::from_secs(if guided { 90 } else { 15 }), native)?;
             let cold_watch = if history == "cold" {
                 Some(desktop::ForegroundWatch::start(control.0)?)
             } else {
@@ -125,8 +139,9 @@ pub fn run(arguments: Vec<OsString>) -> Result<u8> {
             if let Some(watch) = &cold_watch {
                 watch.unchanged()?;
             }
+            let fixture_args = if guided { &[][..] } else { &arguments[6..] };
             let fixture = input::trace("fixture-launch", control.0, || {
-                desktop::Fixture::launch(profile, executable, &arguments[6..], history == "warm")
+                desktop::Fixture::launch(profile, executable, fixture_args, history == "warm")
             })?;
             let window = input::trace("fixture-window-discovery", control.0, || {
                 // Check the prelaunch foreground watch while waiting, including if no window appears.
