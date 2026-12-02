@@ -5,6 +5,11 @@ Use a non-elevated terminal, a working Backstage display backend, and a fresh to
 only the guest's user-facing outputs attached. Build the product and native probe binaries
 from the checkout in an EWDK environment configured for the guest architecture.
 
+Supply the Windows computer name and MachineGuid recorded during provisioning and the
+designated NIC MAC from that guest's UTM configuration. A disk clone can share its name and
+MachineGuid with the original VM. The distinct UTM NIC MAC disambiguates them. Use the
+recorded values from the intended guest's setup when invoking the live runner.
+
 ```powershell
 $target = 'aarch64-pc-windows-msvc' # Use x86_64-pc-windows-msvc on x64
 $probe = 'windows\tests\spikes\launch'
@@ -12,8 +17,10 @@ cargo build --locked --manifest-path "$probe\Cargo.toml" --target $target
 windows\tests\recorders\build.cmd
 $cli = "windows\target\$target\debug\backstage.exe"
 $native = "$probe\target\$target\debug"
-python "$probe\run.py" e9 $cli --native-dir $native --disposable-guest
-python "$probe\run.py" e10 $cli --native-dir $native --disposable-guest
+$guest = @('--expected-computer-name', 'GUEST-NAME', '--expected-machine-guid', 'GUEST-GUID',
+           '--expected-mac-address', 'GUEST-MAC')
+python "$probe\run.py" e9 $cli --native-dir $native --disposable-guest @guest
+python "$probe\run.py" e10 $cli --native-dir $native --disposable-guest @guest
 ```
 
 E9 accepts `--race-output DISPLAYn` to choose where the fixture requests placement. Run it
@@ -56,7 +63,7 @@ Run every ordered pair on each guest, including matching ABIs. Build
 names in `e13.py`. The following command selects an ARM64 parent and x64 child.
 
 ```powershell
-python "$probe\run.py" e13 $cli --parent-abi arm64 --child-abi x64 --disposable-guest
+python "$probe\run.py" e13 $cli --parent-abi arm64 --child-abi x64 --disposable-guest @guest
 ```
 
 `result.json` carries the parent and child PIDs, creation times, and QPC before

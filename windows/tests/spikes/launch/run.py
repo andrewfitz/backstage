@@ -27,6 +27,9 @@ RECORDER_DIR = Path(__file__).resolve().parents[2] / "recorders" / "build"
 
 
 def main(argv=None):
+    # probe_support places the shared Windows suite helpers on the import path.
+    from guest import add_identity_arguments, verify_identity
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("experiment", choices=("e9", "e10", "e13"))
     parser.add_argument("binary", type=Path, help="the checkout's built backstage.exe")
@@ -37,6 +40,7 @@ def main(argv=None):
     parser.add_argument("--parent-abi", choices=e13.TARGETS, help="E13 parent fixture ABI")
     parser.add_argument("--child-abi", choices=e13.TARGETS, help="E13 child fixture ABI")
     parser.add_argument("--disposable-guest", action="store_true", help="enable live operations in a test VM")
+    add_identity_arguments(parser)
     args = parser.parse_args(argv)
     if not args.disposable_guest:
         parser.error("live experiments require --disposable-guest")
@@ -51,7 +55,8 @@ def main(argv=None):
         parser.error("E9 and E10 require --native-dir and take no ABI options")
     try:
         check_desktop()
-    except (AssertionError, OSError) as error:
+        verify_identity(args)
+    except (AssertionError, OSError, ValueError) as error:
         parser.error(str(error))
 
     cli = args.binary.resolve()
