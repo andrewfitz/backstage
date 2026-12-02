@@ -223,9 +223,12 @@ try {
 
     $report.phase = 'enumerate'
     $device = [BackstageE0.SampleDevice]::new()
-    Assert-NewSamplePnpInstance -InstanceId $device.InstanceId -PreviousInstances $previousInstances
-    $ownedInstance = $device.InstanceId
+    $report.deviceCreation = Get-SampleDeviceCreation $device
+    $report | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $reportPath -Encoding UTF8
+    $device.Open()
+    $ownedInstance = Resolve-NewSamplePnpInstance -Device $device -PreviousInstances $previousInstances
     $report.device = $ownedInstance
+    $report.deviceCreation = Get-SampleDeviceCreation $device
     $report | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $reportPath -Encoding UTF8
     Write-Host "Enumerated $ownedInstance"
     $deadline = [DateTime]::UtcNow.AddSeconds($DisplayWaitSeconds)
@@ -287,6 +290,13 @@ try {
     if ($device) {
         try { $device.Dispose() }
         catch { $report.cleanupErrors += $_.Exception.Message }
+        $report.deviceCreation = Get-SampleDeviceCreation $device
+        if (-not $ownedInstance) {
+            try {
+                $ownedInstance = Resolve-NewSamplePnpInstance -Device $device -PreviousInstances $previousInstances
+                $report.device = $ownedInstance
+            } catch { $report.cleanupErrors += $_.Exception.Message }
+        }
     }
     if ($ownedInstance) {
         try { Remove-SamplePnpInstance -InstanceId $ownedInstance }
