@@ -1,6 +1,6 @@
 # E1 x64 local IddCx signing
 
-Use the disposable x64 Windows VM for this trial. Build the stock x64 package with the [E0 build script](../iddcx-sample/README.md). Copy the E1 directory and its sibling iddcx-sample directory to the x64 guest, keeping them side by side. The x64 guest needs the 26H2 EWDK media for local signing. The trial uses a self-signed code-signing certificate made inside that guest.
+Use the disposable x64 Windows VM for this trial. Build the Microsoft x64 sample package with the [E0 build script](../iddcx-sample/README.md). Copy the E1 directory and its sibling iddcx-sample directory to the x64 guest, keeping them side by side. The x64 guest needs the 26H2 EWDK media for local signing. The trial uses a self-signed code-signing certificate made inside that guest.
 
 Use elevated, native Windows PowerShell. Set the name and MachineGuid from the disposable guest and the unique MAC from its UTM configuration.
 

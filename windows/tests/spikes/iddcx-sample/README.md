@@ -1,6 +1,6 @@
 # Microsoft IddCx sample in the ARM64 guest
 
-E0 checks whether Windows in a disposable ARM64 VM can deliver changing desktop frames to Microsoft's stock Indirect Display Driver sample. The probe uses the sample's original driver and INF. It creates one software devnode and lets the driver expose its built-in monitors. The same build can produce an x64 package for E1.
+E0 checks whether Windows in a disposable ARM64 VM can deliver changing desktop frames to Microsoft's Indirect Display Driver sample. It creates one software devnode and lets the driver expose its built-in monitors. The same build can produce an x64 package for E1.
 
 ## Build
 
@@ -24,7 +24,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\BackstageE0\Build-Idd
 
 For unattended builds, call BuildEnv\SetupBuildEnv.cmd x86_arm64 and BuildEnv\SetupVSEnv.cmd from your batch file. LaunchBuildEnv.cmd opens a new interactive shell.
 
-The build checks the source hashes, preserves MSBuild binary logs, and puts driver packages under build\ARM64 and build\x64.
+The build checks the upstream source hashes before applying one change to the extracted copy. It guards the call to AvRevertMmThreadCharacteristics so it only runs after successful Multimedia Class Scheduler Service registration. The native EWDK reported the unguarded call as C28183. Code analysis stays enabled. The build records the patch in package.json, preserves MSBuild binary logs, and puts driver packages under build\ARM64 and build\x64.
 
 ## Check frames
 
