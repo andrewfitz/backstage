@@ -140,6 +140,12 @@ public:
                 }
             }
         }
+        if (GetCurrentThreadId() == threadId_ &&
+            WaitForSingleObject(thread_, 0) != WAIT_OBJECT_0) {
+            // Reentry from a frame DDI occurs before that call has unwound.
+            // Returning would invalidate the swap chain underneath the call.
+            FailQuiesce(7);
+        }
         WaitForQuiesce(thread_, 3);
         if (releaseSwapChain) {
             callbackDeleteThreadId_.store(GetCurrentThreadId());
