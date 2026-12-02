@@ -134,6 +134,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "backstage-fixture-hook"
+version = "0.1.0"
+dependencies = [
+ "windows-sys",
+]
+
+[[package]]
 name = "backstage-guard"
 version = "0.1.0"
 dependencies = [
@@ -163,8 +170,12 @@ dependencies = [
 name = "backstage-launch"
 version = "0.1.0"
 dependencies = [
+ "backstage-fixture-hook",
  "quick-xml",
  "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
  "windows-sys",
 ]
 

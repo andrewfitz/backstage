@@ -28,7 +28,7 @@ use backstage_core::{
 };
 use backstage_launch::{
     AppOwnership, Eligibility, Hook, LaunchError, LaunchOptions, ManagedProcess, Monitor,
-    ReleaseEffects, Target, Window, classify, launch_display, resolve,
+    ReleaseEffects, Target, Window, classify, launch_display_guarded, resolve,
 };
 use serde_json::{Value, json};
 
@@ -555,9 +555,7 @@ impl Backend for DisplayBackend {
     fn assess_launch(&self, request: &LaunchRequest) -> BackendResult<LaunchProfile> {
         let (target, eligibility) = self.resolve(request)?;
         let hooked = eligibility == Eligibility::Hooked;
-        let audio = if hooked {
-            Audio::Silent
-        } else if self.host.audio_available() {
+        let audio = if self.host.audio_available() {
             Audio::MutedAfterStart
         } else {
             Audio::Unsupported
@@ -611,6 +609,7 @@ impl Backend for DisplayBackend {
         let (pending, monitor) = self.reserve(request.display, &request.context, &owner)?;
         let slot = pending.slot;
         let version = self.placement_version(slot)?;
+        let console = self.host.console_version();
         cancellation.check()?;
         let log = self.launch_log()?;
         let options = LaunchOptions {
@@ -623,9 +622,27 @@ impl Backend for DisplayBackend {
             taskbar: request.taskbar,
             project_root: request.project_root.clone(),
         };
-        self.verify_placement(slot, monitor, version)?;
-        let process = launch_display(&target, &options, monitor, self.hook.as_deref())
-            .map_err(launch_error)?;
+        let verify = || {
+            let guard_error = |failure: BackendError| LaunchError::Invalid(failure.error);
+            cancellation.check().map_err(guard_error)?;
+            if self.host.console_version() != console {
+                return Err(LaunchError::Refused("the console changed during launch"));
+            }
+            self.verify_placement(slot, monitor, version)
+                .map_err(guard_error)?;
+            if self.host.console_version() != console {
+                return Err(LaunchError::Refused("the console changed during launch"));
+            }
+            cancellation.check().map_err(guard_error)
+        };
+        let process =
+            launch_display_guarded(&target, &options, monitor, self.hook.as_deref(), &verify)
+                .map_err(launch_error)?;
+        if eligibility == Eligibility::Hooked && !process.hook_ready() {
+            return Err(BackendError::new(
+                "the developer fixture did not confirm its hook before launch",
+            ));
+        }
         cancellation.check()?;
         let pid = process.pid();
         let birth = process.birth();

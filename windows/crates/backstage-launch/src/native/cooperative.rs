@@ -30,7 +30,14 @@ use transport::{ChildEnds, Controller, capability};
 
 pub struct CooperativeHook {
     home: PathBuf,
-    qualified: bool,
+    qualified: Vec<QualifiedBuild>,
+}
+
+#[derive(Eq, PartialEq)]
+struct QualifiedBuild {
+    machine: Machine,
+    executable_sha256: String,
+    hook_sha256: String,
 }
 
 impl CooperativeHook {
@@ -38,17 +45,26 @@ impl CooperativeHook {
     pub fn pending(home: &Path) -> Self {
         Self {
             home: home.to_path_buf(),
-            qualified: false,
+            qualified: Vec::new(),
         }
+    }
+
+    fn verified_build(
+        &self,
+        executable: &Path,
+        project_root: &Path,
+    ) -> Result<Option<VerifiedFixture>, LaunchError> {
+        if self.qualified.is_empty() {
+            return Ok(None);
+        }
+        let fixture = selection::verify(&self.home, executable, project_root)?;
+        Ok(fixture.filter(|fixture| self.qualified.contains(&fixture.qualified_build())))
     }
 }
 
 impl Hook for CooperativeHook {
     fn eligible(&self, executable: &Path, project_root: &Path) -> Result<bool, LaunchError> {
-        if !self.qualified {
-            return Ok(false);
-        }
-        Ok(selection::verify(&self.home, executable, project_root)?.is_some())
+        Ok(self.verified_build(executable, project_root)?.is_some())
     }
 
     fn prepare(
@@ -58,12 +74,11 @@ impl Hook for CooperativeHook {
         monitor: Monitor,
         taskbar: bool,
     ) -> Result<Box<dyn PreparedHook>, LaunchError> {
-        if !self.qualified {
-            return Err(LaunchError::Refused("the fixture hook is not qualified"));
-        }
-        let fixture = selection::verify(&self.home, executable, project_root)?.ok_or(
-            LaunchError::Refused("the fixture hook artifacts are not verified"),
-        )?;
+        let fixture =
+            self.verified_build(executable, project_root)?
+                .ok_or(LaunchError::Refused(
+                    "the fixture hook artifacts are not qualified",
+                ))?;
         let capability = capability()?;
         let (controller, child) = Controller::new()?;
         Ok(Box::new(Prepared {
@@ -311,5 +326,156 @@ fn wire_error(error: backstage_fixture_hook::wire::Error) -> LaunchError {
     LaunchError::System {
         operation: "check fixture protocol record",
         source: io::Error::new(io::ErrorKind::InvalidData, error),
+    }
+}
+
+#[cfg(test)]
+mod integration {
+    use super::*;
+    use crate::{Eligibility, LaunchOptions, Target, launch_display_guarded};
+    use sha2::{Digest, Sha256};
+    use std::{ffi::OsStr, fs::File, io, mem::size_of, ptr::null};
+    use windows_sys::Win32::{
+        Foundation::{LPARAM, RECT},
+        Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO},
+        System::Threading::TerminateProcess,
+    };
+
+    fn exact_monitors() -> (Monitor, Monitor) {
+        #[derive(Default)]
+        struct Monitors {
+            primary: Option<Monitor>,
+            secondary: Option<Monitor>,
+        }
+        unsafe extern "system" fn gather(
+            handle: HMONITOR,
+            _: HDC,
+            _: *mut RECT,
+            context: LPARAM,
+        ) -> i32 {
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if unsafe { GetMonitorInfoW(handle, &mut info) } == 0 {
+                return 1;
+            }
+            let monitors = unsafe { &mut *(context as *mut Monitors) };
+            if info.dwFlags & 1 != 0 {
+                monitors.primary = Some(info.rcMonitor.into());
+            } else if info.rcMonitor.right - info.rcMonitor.left >= 320
+                && info.rcMonitor.bottom - info.rcMonitor.top >= 220
+            {
+                monitors.secondary = Some(info.rcMonitor.into());
+            }
+            1
+        }
+        let mut monitors = Monitors::default();
+        assert_ne!(
+            unsafe {
+                EnumDisplayMonitors(
+                    null_mut(),
+                    null(),
+                    Some(gather),
+                    (&raw mut monitors) as LPARAM,
+                )
+            },
+            0
+        );
+        (monitors.primary.unwrap(), monitors.secondary.unwrap())
+    }
+
+    fn digest(path: &Path) -> String {
+        let mut sha = Sha256::new();
+        io::copy(&mut File::open(path).unwrap(), &mut sha).unwrap();
+        format!("{:x}", sha.finalize())
+    }
+
+    #[test]
+    #[ignore = "requires a private medium-integrity Windows desktop, secondary display and native WS5 fixture"]
+    fn native_fixture_runs_through_launcher_ready_and_release() {
+        let source = PathBuf::from(std::env::var_os("BACKSTAGE_E13_FIXTURE_EXE").unwrap());
+        assert_eq!(source.file_name(), Some(OsStr::new("fixture.exe")));
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        let home = root.path().join("backstage");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(project.join(".git")).unwrap();
+        let project = project.canonicalize().unwrap();
+        let executable = project.join("fixture.exe");
+        let dll = project.join("backstage_fixture_hook.dll");
+        std::fs::copy(source.with_file_name("backstage_fixture_hook.dll"), &dll).unwrap();
+        std::fs::copy(source, &executable).unwrap();
+        let approved = QualifiedBuild {
+            machine: if cfg!(target_arch = "x86_64") {
+                Machine::X64
+            } else {
+                Machine::Arm64
+            },
+            executable_sha256: digest(&executable),
+            hook_sha256: digest(&dll),
+        };
+        let opt_in = serde_json::json!({
+            "version": 1,
+            "builds": [{
+                "projectRoot": project,
+                "executable": "fixture.exe",
+                "executableSha256": approved.executable_sha256,
+                "hookSha256": approved.hook_sha256
+            }]
+        });
+        std::fs::write(home.join("developer-hooks-v1.json"), opt_in.to_string()).unwrap();
+        let hook = CooperativeHook {
+            home: home.clone(),
+            qualified: vec![approved],
+        };
+        assert!(
+            !CooperativeHook::pending(&home)
+                .eligible(&executable, &project)
+                .unwrap()
+        );
+        let target = Target::Executable(executable);
+        assert_eq!(
+            crate::classify(&target, Some(&project), true, Some(&hook)).unwrap(),
+            Eligibility::Hooked
+        );
+        assert_eq!(
+            crate::classify(&target, Some(&project), false, Some(&hook)).unwrap(),
+            Eligibility::BestEffort
+        );
+        let (primary, secondary) = exact_monitors();
+        let mut process = launch_display_guarded(
+            &target,
+            &LaunchOptions {
+                args: Vec::new(),
+                open: Vec::new(),
+                cwd: project.clone(),
+                eligibility: Eligibility::Hooked,
+                env: Default::default(),
+                log: Some(home.join("fixture.log")),
+                taskbar: false,
+                project_root: Some(project),
+            },
+            secondary,
+            Some(&hook),
+            &|| Ok(()),
+        )
+        .unwrap();
+        assert!(process.hook_ready());
+        assert!(process.windows().unwrap().iter().any(|window| {
+            window.pid == process.pid()
+                && window.birth == process.birth()
+                && window.visible
+                && window.bounds.left >= secondary.left
+                && window.bounds.top >= secondary.top
+                && window.bounds.right <= secondary.right
+                && window.bounds.bottom <= secondary.bottom
+        }));
+        let released = process.show(primary, None);
+        // The private test owns this exact child after successful job handover.
+        let stopped = unsafe { TerminateProcess(process._process.raw(), 0) };
+        assert_ne!(stopped, 0);
+        released.unwrap();
     }
 }

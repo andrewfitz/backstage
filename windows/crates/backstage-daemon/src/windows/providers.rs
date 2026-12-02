@@ -14,7 +14,7 @@ use backstage_backend::{
     WindowIdentity,
 };
 use backstage_core::placement::DisplayHealth;
-use backstage_launch::{Monitor, Window};
+use backstage_launch::{CooperativeHook, Monitor, Window};
 use backstage_senses::{Scene, Senses};
 use serde_json::{Value, json};
 
@@ -39,8 +39,9 @@ pub(super) fn open(home: &Path, default_home: bool) -> io::Result<ConfiguredBack
         audio: AudioAdapter::open(&home.join("journal").join("audio.json")),
         senses: Senses::new(home.to_path_buf()),
     };
-    let display =
-        DisplayBackend::new(home.to_path_buf(), Arc::new(host), None).map_err(io::Error::other)?;
+    let hook = Arc::new(CooperativeHook::pending(home));
+    let display = DisplayBackend::new(home.to_path_buf(), Arc::new(host), Some(hook))
+        .map_err(io::Error::other)?;
     Ok((Some(Arc::new(display)), None))
 }
 
@@ -161,6 +162,7 @@ impl DisplayHost for NativeDisplayHost {
         let mut result = driver.as_object().cloned().unwrap_or_default();
         result.insert("console".into(), console);
         result.insert("audioProvider".into(), audio);
+        result.insert("cooperativeHook".into(), json!({"qualified": false}));
         result.insert(
             "guard".into(),
             json!({"qualified": false, "reason": GUARD_REASON}),

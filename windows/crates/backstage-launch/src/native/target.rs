@@ -174,9 +174,9 @@ pub fn classify(
 ) -> Result<Eligibility, LaunchError> {
     preflight(executable)?;
     if hook_allowed
-        && project_root.is_some_and(|root| is_dev_path(executable, root))
+        && let Some(root) = project_root.filter(|root| is_dev_path(executable, root))
         && let Some(hook) = hook
-        && hook.eligible(executable)?
+        && hook.eligible(executable, root)?
     {
         return Ok(Eligibility::Hooked);
     }

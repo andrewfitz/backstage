@@ -1,5 +1,6 @@
 [workspace]
 members = ["crates/backstage-*", "driver/setup"]
+exclude = ["hook"]
 resolver = "3"
 
 [workspace.package]

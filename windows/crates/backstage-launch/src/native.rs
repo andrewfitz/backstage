@@ -253,6 +253,21 @@ impl Drop for StartupAttributes {
     }
 }
 
+struct UnpublishedJob<'a> {
+    job: &'a Handle,
+    committed: bool,
+}
+
+impl Drop for UnpublishedJob<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            // The tracker can still have a borrowed job handle during teardown.
+            // Abort this exact startup without waiting for its last handle to close.
+            unsafe { TerminateJobObject(self.job.raw(), 1) };
+        }
+    }
+}
+
 pub fn launch_display(
     target: &Target,
     options: &LaunchOptions,
@@ -349,6 +364,10 @@ pub fn launch_display_guarded(
         "create launch job",
     )?);
     kill_on_close(&job, true)?;
+    let mut unpublished = UnpublishedJob {
+        job: &job,
+        committed: false,
+    };
 
     let redirected = options.log.as_deref().map(RedirectedIo::open).transpose()?;
     let standard_handles = redirected.as_ref().map(|io| [io.stdin.raw(), io.log.raw()]);
@@ -463,7 +482,6 @@ pub fn launch_display_guarded(
         job.clone(),
         monitor,
         monitor_identity,
-        true,
         options.taskbar,
         Arc::clone(&permit_reveal),
     )?;
@@ -472,12 +490,16 @@ pub fn launch_display_guarded(
             "the hidden monitor changed before launch",
         ));
     }
-    verify()?;
-    if unsafe { ResumeThread(thread.raw()) } != 1 {
-        return Err(system("resume launch process"));
-    }
+    resume_after_verification(verify, || {
+        if unsafe { ResumeThread(thread.raw()) } != 1 {
+            return Err(system("resume launch process"));
+        }
+        Ok(())
+    })?;
     let hook_ready = if let Some(hook) = hooked.as_mut() {
-        wait_for_hook(hook.as_mut(), verify)?
+        wait_for_hook(hook.as_mut(), &|| {
+            tracker.place_startup(&job, options.taskbar, false, verify)
+        })?
     } else {
         false
     };
@@ -505,7 +527,7 @@ pub fn launch_display_guarded(
                 "launch process exited before creating a window (exit code {code})"
             )));
         }
-        tracker.reveal_startup(&job, options.taskbar, verify)?;
+        tracker.place_startup(&job, options.taskbar, true, verify)?;
         if tracker.has_window()? {
             break;
         }
@@ -517,6 +539,8 @@ pub fn launch_display_guarded(
         ));
     }
     verify()?;
+    unpublished.committed = true;
+    drop(unpublished);
     permit_reveal.store(true, Ordering::Release);
     Ok(ManagedProcess {
         identity,
@@ -561,6 +585,14 @@ fn prepare_hook(
     let prepared = hook.prepare(executable, project_root, monitor, taskbar)?;
     verify()?;
     Ok(prepared)
+}
+
+fn resume_after_verification(
+    verify: &dyn Fn() -> Result<(), LaunchError>,
+    resume: impl FnOnce() -> Result<(), LaunchError>,
+) -> Result<(), LaunchError> {
+    verify()?;
+    resume()
 }
 
 fn privileged(process: HANDLE) -> Result<bool, LaunchError> {
@@ -1087,5 +1119,29 @@ mod tests {
             Err(LaunchError::Refused("stale placement"))
         ));
         assert_eq!(state.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn a_stale_original_placement_cannot_resume_the_suspended_job() {
+        let epoch = AtomicUsize::new(17);
+        let resumed = AtomicBool::new(false);
+        let verify = || {
+            if epoch.load(Ordering::Acquire) == 17 {
+                Ok(())
+            } else {
+                Err(LaunchError::Refused("stale placement"))
+            }
+        };
+        verify().unwrap();
+        epoch.store(18, Ordering::Release);
+        let outcome = resume_after_verification(&verify, || {
+            resumed.store(true, Ordering::Release);
+            Ok(())
+        });
+        assert!(matches!(
+            outcome,
+            Err(LaunchError::Refused("stale placement"))
+        ));
+        assert!(!resumed.load(Ordering::Acquire));
     }
 }
