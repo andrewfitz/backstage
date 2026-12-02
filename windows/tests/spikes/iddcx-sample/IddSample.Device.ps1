@@ -109,14 +109,26 @@ function Remove-RootSamplePnpInstance {
     }
 }
 
-function Get-OnlyExtendedSampleTarget {
-    param([string]$InstanceId, [object[]]$Targets)
+function Get-ExtendedSampleTarget {
+    param([string]$InstanceId, [object[]]$Targets, [switch]$UseFrameCue)
 
-    $target = $Targets | Where-Object {
+    $eligible = $Targets | Where-Object {
         -not $_.IsCloned -and ($_.Bounds.X -ne 0 -or $_.Bounds.Y -ne 0) -and
         $_.Bounds.Width -ge 384 -and $_.Bounds.Height -ge 384 -and
         [BackstageE0.Native]::GetDeviceInstanceId($_.AdapterPath) -eq $InstanceId
-    } | Select-Object -First 1
+    }
+    if ($UseFrameCue) {
+        foreach ($candidate in ($eligible | Sort-Object AdapterLuid, TargetId)) {
+            $overlapping = $Targets | Where-Object {
+                ($_.AdapterLuid -ne $candidate.AdapterLuid -or $_.TargetId -ne $candidate.TargetId) -and
+                $_.Bounds.IntersectsWith($candidate.Bounds)
+            }
+            if (-not $overlapping) { return $candidate }
+        }
+        return
+    }
+
+    $target = $eligible | Select-Object -First 1
     # IddCx's PNG target index has no documented mapping to the CCD target ID.
     if ($target -and @($Targets | Where-Object AdapterLuid -eq $target.AdapterLuid).Count -eq 1) { $target }
 }
@@ -129,10 +141,10 @@ function Get-DisplayTopologySnapshot {
 }
 
 function Assert-SampleTargetUnchanged {
-    param([object]$Target, [string]$InstanceId)
+    param([object]$Target, [string]$InstanceId, [switch]$UseFrameCue)
 
     $currentTargets = @([BackstageE0.Native]::ActiveTargets())
-    $current = Get-OnlyExtendedSampleTarget -InstanceId $InstanceId -Targets $currentTargets
+    $current = Get-ExtendedSampleTarget -InstanceId $InstanceId -Targets $currentTargets -UseFrameCue:$UseFrameCue
     if (-not $current -or (Get-DisplayTopologySnapshot @($Target)) -ne (Get-DisplayTopologySnapshot @($current))) {
         throw 'The selected sample target or its mode changed during frame verification.'
     }

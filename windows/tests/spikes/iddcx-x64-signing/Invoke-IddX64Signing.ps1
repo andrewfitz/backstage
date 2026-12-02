@@ -117,7 +117,7 @@ function Test-Frames($instance, [string]$captureDirectory) {
     $deadline = [DateTime]::UtcNow.AddSeconds(60)
     do {
         $targets = @([BackstageE0.Native]::ActiveTargets())
-        $target = Get-OnlyExtendedSampleTarget -InstanceId $instance -Targets $targets
+        $target = Get-ExtendedSampleTarget -InstanceId $instance -Targets $targets
         if ($target) { break }
         Start-Sleep -Milliseconds 500
     } while ([DateTime]::UtcNow -lt $deadline)

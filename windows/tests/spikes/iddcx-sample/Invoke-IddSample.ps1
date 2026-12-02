@@ -8,6 +8,7 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}$')][string]$ExpectedMacAddress,
     [string]$KitRoot,
     [ValidateSet('Software', 'Root')][string]$Enumeration = 'Software',
+    [switch]$UseFrameCue,
     [ValidateRange(10, 120)][int]$DisplayWaitSeconds = 30
 )
 
@@ -55,33 +56,54 @@ function Invoke-Native {
     if ($LASTEXITCODE -ne 0) { throw "$Program exited with code $LASTEXITCODE." }
 }
 
+function Assert-FrameCuePlacement($window, $target) {
+    $offset = [BackstageE0.PatternWindow]::Offset
+    $edge = [BackstageE0.PatternWindow]::Edge
+    $expected = [Drawing.Rectangle]::new($target.Bounds.X + $offset, $target.Bounds.Y + $offset, $edge, $edge)
+    $actual = $window.RectangleToScreen($window.ClientRectangle)
+    if (-not $actual.Equals($expected)) { throw "The cue's client bounds moved. Expected $expected. Found $actual." }
+}
+
 function Wait-Frame($window, $target, [int]$phase) {
     $fingerprint = '^(?<target>S0_Ad(?<luid>[0-9a-f]+)_T[0-9a-f]+)_Frame(?<frame>\d+)_\d+_\d+\.png$'
+    if ($UseFrameCue) { Assert-FrameCuePlacement $window $target }
     $window.PaintFrame($phase)
     New-ItemProperty -LiteralPath $captureKey -Name TriggerUniqueness -PropertyType DWord -Value ($phase + 1) -Force | Out-Null
     $deadline = [DateTime]::UtcNow.AddSeconds(15)
     do {
+        if ($UseFrameCue) { Assert-FrameCuePlacement $window $target }
         $window.PaintFrame($phase)
+        $matchedFrame = $null
         foreach ($file in Get-ChildItem -LiteralPath $captureDirectory -Filter '*.png' -File) {
             if ($file.Name -notmatch $fingerprint -or [Convert]::ToUInt64($Matches.luid, 16) -ne $target.AdapterLuid) {
                 continue
             }
             $targetKey = $Matches.target
             $frameNumber = [uint64]$Matches.frame
-            if ($phase -eq 1 -and ($targetKey -ne $firstFrame.target -or $frameNumber -le $firstFrame.frameNumber)) { continue }
+            if ($phase -eq 1 -and $targetKey -eq $firstFrame.target -and $frameNumber -le $firstFrame.frameNumber) { continue }
+            if (-not $UseFrameCue -and $phase -eq 1 -and $targetKey -ne $firstFrame.target) { continue }
             try {
-                if ([BackstageE0.PatternWindow]::IsPattern($file.FullName, $phase, $target.Bounds.Width, $target.Bounds.Height)) {
-                    return [ordered]@{
-                        target = $targetKey
-                        frameNumber = $frameNumber
-                        filename = $file.Name
-                        sha256 = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
-                    }
-                }
+                $matchesPattern = $window.MatchesCapturedFrame($file.FullName, $phase, $target.Bounds.Width, $target.Bounds.Height)
             } catch [System.Management.Automation.MethodInvocationException] {
                 # The frame may still be getting written. Retry it on the next paint.
+                continue
             }
+            if (-not $matchesPattern) { continue }
+            if (($matchedFrame -and $targetKey -ne $matchedFrame.target) -or
+                ($phase -eq 1 -and $targetKey -ne $firstFrame.target)) {
+                throw 'The cue appeared under a different IddCx dump target.'
+            }
+            if (-not $matchedFrame) {
+                $matchedFrame = [ordered]@{
+                    target = $targetKey
+                    frameNumber = $frameNumber
+                    filename = $file.Name
+                    sha256 = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
+                }
+            }
+            if (-not $UseFrameCue) { return $matchedFrame }
         }
+        if ($matchedFrame) { return $matchedFrame }
         Start-Sleep -Milliseconds 85
     } while ([DateTime]::UtcNow -lt $deadline)
     throw "No IddCx swap-chain PNG for pattern phase $phase on adapter $($target.AdapterLuid.ToString('X'))."
@@ -257,7 +279,7 @@ try {
     $deadline = [DateTime]::UtcNow.AddSeconds($DisplayWaitSeconds)
     do {
         $report.activeTargets = @([BackstageE0.Native]::ActiveTargets())
-        $target = Get-OnlyExtendedSampleTarget -InstanceId $ownedInstance -Targets $report.activeTargets
+        $target = Get-ExtendedSampleTarget -InstanceId $ownedInstance -Targets $report.activeTargets -UseFrameCue:$UseFrameCue
         if ($target) { break }
         Start-Sleep -Milliseconds 500
     } while ([DateTime]::UtcNow -lt $deadline)
@@ -270,6 +292,7 @@ try {
         throw "Sample devnode did not start with $published. Active INF $($driverInf.Data), problem $($problem.Data)."
     }
     if (-not $target) {
+        if ($UseFrameCue) { throw 'The sample needs an extended non-primary target whose desktop rectangle is separate from all other targets.' }
         throw 'The sample needs exactly one active target, extended and non-primary. Check Display Settings topology.'
     }
     $report.target = $target
@@ -280,13 +303,16 @@ try {
     }
 
     $report.phase = 'capture'
-    $window = [BackstageE0.PatternWindow]::new($target.Bounds)
+    $frameCue = if ($UseFrameCue) { $runId }
+    if ($UseFrameCue) { $report.frameCue = $frameCue }
+    $window = [BackstageE0.PatternWindow]::new($target.Bounds, $frameCue)
     $window.Show()
-    Assert-SampleTargetUnchanged -Target $target -InstanceId $ownedInstance
+    Assert-SampleTargetUnchanged -Target $target -InstanceId $ownedInstance -UseFrameCue:$UseFrameCue
     $firstFrame = Wait-Frame $window $target 0
-    Assert-SampleTargetUnchanged -Target $target -InstanceId $ownedInstance
+    Assert-SampleTargetUnchanged -Target $target -InstanceId $ownedInstance -UseFrameCue:$UseFrameCue
     $secondFrame = Wait-Frame $window $target 1
-    Assert-SampleTargetUnchanged -Target $target -InstanceId $ownedInstance
+    Assert-SampleTargetUnchanged -Target $target -InstanceId $ownedInstance -UseFrameCue:$UseFrameCue
+    if ($UseFrameCue) { Assert-FrameCuePlacement $window $target }
     if ($firstFrame.sha256 -eq $secondFrame.sha256) { throw 'The two pattern frames have the same digest.' }
     $frameFiles = (Join-Path $captureDirectory $firstFrame.filename), (Join-Path $captureDirectory $secondFrame.filename)
     Move-Item -LiteralPath $frameFiles -Destination $runDirectory
