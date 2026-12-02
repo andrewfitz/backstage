@@ -5,14 +5,21 @@ param(
     [Parameter(Mandatory)]
     [string]$ResultPath,
     [Parameter(Mandatory)]
-    [string]$RunId
+    [string]$RunId,
+    [Parameter(Mandatory)]
+    [long]$DeadlineTimestamp,
+    [Parameter(Mandatory)]
+    [int]$FixtureStartupTimeoutSeconds
 )
 
 $ErrorActionPreference = 'Stop'
 
-function Wait-Evidence([scriptblock]$Read, [string]$Description) {
-    $elapsed = [Diagnostics.Stopwatch]::StartNew()
-    while ($elapsed.Elapsed.TotalSeconds -lt 5) {
+function Wait-Evidence(
+    [scriptblock]$Read,
+    [string]$Description,
+    [long]$Deadline = ([Diagnostics.Stopwatch]::GetTimestamp() + 5 * [Diagnostics.Stopwatch]::Frequency)
+) {
+    while ([Diagnostics.Stopwatch]::GetTimestamp() -lt $Deadline) {
         $value = & $Read
         if ($value) { return $value }
         Start-Sleep -Milliseconds 50
@@ -65,21 +72,37 @@ function Invoke-FixtureWalk {
     $launcher = Join-Path $PSScriptRoot '..\fixtures\winforms\Run-Fixture.ps1'
     $arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -STA -ExecutionPolicy RemoteSigned ' +
         "-File `"$launcher`" -RunId $RunId -OwnerProcessId $PID"
-    $fixture = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList $arguments -WindowStyle Hidden -PassThru
+    $fixture = $null
     $mainWindow = $null
     $title = "Backstage fixture $RunId"
     $invoke = [Windows.Automation.InvokePattern]::Pattern
     $toggle = [Windows.Automation.TogglePattern]::Pattern
 
+    $frequency = [Diagnostics.Stopwatch]::Frequency
+    $startupStarted = [Diagnostics.Stopwatch]::GetTimestamp()
+    # Leave time to clean up the child and write a result before the caller stops the task.
+    $startupDeadline = [Math]::Min($startupStarted + $FixtureStartupTimeoutSeconds * $frequency, $DeadlineTimestamp - $frequency)
+    $startup = [ordered]@{
+        timeoutMilliseconds = [long][Math]::Max(0.0, ($startupDeadline - $startupStarted) * 1000.0 / $frequency)
+    }
+    $result.fixtureStartup = $startup
     try {
         try {
+            if ([Diagnostics.Stopwatch]::GetTimestamp() -ge $startupDeadline) { throw 'The task deadline left no time to launch the fixture.' }
+            $fixture = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList $arguments -WindowStyle Hidden -PassThru
+            $startup.processId = $fixture.Id
             $mainWindow = Wait-Evidence {
-                if ($fixture.HasExited) { throw "Fixture exited with code $($fixture.ExitCode)." }
+                if ($fixture.HasExited) {
+                    $startup.exitCode = $fixture.ExitCode
+                    throw "Fixture exited with code $($startup.exitCode) before creating its window."
+                }
                 Find-Window $title $fixture.Id
-            } 'the fixture window'
+            } 'the fixture window' -Deadline $startupDeadline
         } catch {
             $steps.Add([ordered]@{ name = 'find-window'; passed = $false; error = $_.Exception.Message })
             throw
+        } finally {
+            $startup.elapsedMilliseconds = [long](([Diagnostics.Stopwatch]::GetTimestamp() - $startupStarted) * 1000.0 / $frequency)
         }
         $windowHandle = [IntPtr]$mainWindow.Current.NativeWindowHandle
         $steps.Add([ordered]@{ name = 'find-window'; passed = $true; observed = $windowHandle.ToInt64() })
@@ -137,8 +160,10 @@ function Invoke-FixtureWalk {
             }
         }
     } finally {
-        if (-not $fixture.HasExited) { $fixture.Kill() }
-        $fixture.Dispose()
+        if ($fixture) {
+            if (-not $fixture.HasExited) { $fixture.Kill() }
+            $fixture.Dispose()
+        }
     }
 }
 
