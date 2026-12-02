@@ -8,7 +8,8 @@ param(
     [Parameter(Mandatory)][string]$ExpectedSupervisorSha256,
     [Parameter(Mandatory)][string]$ExpectedViewerSha256,
     [switch]$ExplicitDesktopSize,
-    [switch]$UseInteractiveShellToken
+    [switch]$UseInteractiveShellToken,
+    [switch]$UseScheduledMediumWorker
 )
 
 $ErrorActionPreference = 'Stop'
@@ -39,6 +40,9 @@ $stage = 'protected_kit_preflight'
 $code = 1
 try {
     if ($PSCommandPath -ine (Join-Path $kit 'Invoke-LinkedChildSessionProbe.ps1')) { throw 'Install the launcher in the protected kit.' }
+    if ($UseScheduledMediumWorker -and ($UseInteractiveShellToken -or -not $ExplicitDesktopSize -or $Mode -ne 'EnableTemporarily')) {
+        throw 'The scheduled diagnostic requires its explicit enable and 1024 x 768 options.'
+    }
     $account = [Security.Principal.WindowsIdentity]::GetCurrent()
     try {
         $principal = [Security.Principal.WindowsPrincipal]::new($account)
@@ -75,7 +79,9 @@ try {
     }
 
     $stage = 'protected_supervisor_launch'
-    $tokenOption = if ($UseInteractiveShellToken) { '--native-host-shell' } else { '--native-host-limited' }
+    $tokenOption = if ($UseScheduledMediumWorker) { '--native-host-scheduled' }
+                   elseif ($UseInteractiveShellToken) { '--native-host-shell' }
+                   else { '--native-host-limited' }
     $options = @("$tokenOption=$ExpectedSupervisorSha256,$ExpectedViewerSha256")
     if ($ExplicitDesktopSize) { $options += '--desktop-1024x768' }
     Push-Location -LiteralPath $kit
