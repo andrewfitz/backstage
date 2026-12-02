@@ -1,0 +1,681 @@
+use std::{
+    path::Path,
+    sync::{
+        TryLockError,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use backstage_backend::{
+    AppTarget, BackendError, BackendMode, BackendResult, Cancellation, DisplayRequest,
+    LaunchRequest, OperationContext, Strictness, select_backend,
+    tray::{TrayAction, TrayWindow},
+};
+use backstage_core::{
+    args::Args,
+    registry::{AppOwner, ManagedApp},
+    session::ProcessIdentity,
+};
+use backstage_ipc::Request;
+use serde_json::{Value, json};
+
+use crate::{Daemon, Output, error, lock_error, ok, result_ok, target};
+
+impl Daemon {
+    pub(crate) fn dispatch_running(
+        &self,
+        args: &Args,
+        request: &Request,
+        cancellation: &dyn Cancellation,
+    ) -> BackendResult<Output> {
+        let context = OperationContext {
+            session: request.session.clone(),
+            cwd: request.cwd.clone(),
+            settings: request.settings.clone(),
+        };
+        let session = &request.session;
+        self.prune()?;
+        let result = match args.command.as_str() {
+            "start" => json!({"ok": true, "pid": std::process::id()}),
+            "status" | "doctor" => self.status(request, args.command == "doctor")?,
+            "settings" => self.settings_command(args, &request.cwd)?,
+            "list" => self.list(args, context, cancellation)?,
+            "launch" => self.launch(args, request, context, cancellation)?,
+            "show" if args.pos(0).is_some() => {
+                let shown = args.pos(0).expect("show target was checked");
+                self.platform.open_visible(shown, &request.cwd)?;
+                json!({"ok": true, "shown": shown})
+            }
+            "close-display" | "recover" => {
+                let mode = BackendMode::Display;
+                let display = (args.command == "close-display")
+                    .then(|| args.pos(0).and_then(|slot| slot.parse().ok()))
+                    .flatten();
+                let targets = self
+                    .registry()?
+                    .list(session, true)
+                    .filter(|app| {
+                        app.mode == mode && display.is_none_or(|slot| app.display == Some(slot))
+                    })
+                    .map(target)
+                    .collect();
+                self.execute(
+                    mode,
+                    context,
+                    &args.command,
+                    request.argv.clone(),
+                    targets,
+                    display,
+                    cancellation,
+                )?
+            }
+            "screenshot" if args.has("full") => {
+                self.full_screenshot(args, request, context, cancellation)?
+            }
+            "logs" => {
+                let app = self.select(session, args)?;
+                return app
+                    .log
+                    .map(|path| Output::Log {
+                        path,
+                        lines: args.int("lines").unwrap_or(100).max(0) as u64,
+                    })
+                    .ok_or_else(|| {
+                        BackendError::new(format!("no log for pid {}", app.identity.pid))
+                    });
+            }
+            "quit" | "show" | "windows" | "window" | "move" | "screenshot" | "tree" | "find"
+            | "wait" | "press" | "set" | "focus" | "action" | "menu" | "click" | "type" | "key"
+            | "scroll" | "drag" | "hover" | "audio" => {
+                let app = self.select(session, args)?;
+                self.app_command(&app, args, request.argv.clone(), context, cancellation)?
+            }
+            _ => return Err(BackendError::new("command cannot run in the daemon")),
+        };
+        Ok(Output::Json(result))
+    }
+
+    fn status(&self, request: &Request, doctor: bool) -> BackendResult<Value> {
+        let settings = self.load_settings()?;
+        let managed = self
+            .registry()?
+            .list("", true)
+            .map(summary)
+            .collect::<Vec<_>>();
+        let display = self.support(BackendMode::Display);
+        let isolated = self.support(BackendMode::Isolated);
+        let mut daemon = json!({"pid": std::process::id()});
+        if let Some(backend) = self.backend(BackendMode::Display) {
+            let context = OperationContext {
+                session: request.session.clone(),
+                ..Default::default()
+            };
+            if let Ok(Value::Object(fields)) = backend.execute(
+                &backstage_backend::CommandRequest {
+                    context,
+                    command: "status".into(),
+                    argv: vec!["status".into()],
+                    targets: vec![],
+                    display: None,
+                },
+                &|| false,
+            ) {
+                daemon
+                    .as_object_mut()
+                    .expect("daemon status is an object")
+                    .extend(fields);
+            }
+        }
+        let build = self.platform.build();
+        let mut result = json!({
+            "ok": true,
+            "home": self.home,
+            "version": env!("CARGO_PKG_VERSION"),
+            "daemon": daemon,
+            "session": {"id": request.session, "from": request.session_source},
+            "managedApps": managed,
+            "settings": self.settings_values(&settings),
+            "mode": settings.mode,
+            "driver": display,
+            "isolated": isolated,
+            "elevated": false,
+            "windowsBuild": build,
+        });
+        if doctor {
+            let mut problems = Vec::new();
+            if !build.is_some_and(|build| build >= backstage_win::MINIMUM_WINDOWS_BUILD) {
+                problems.push("Windows 11 24H2 or later is required".into());
+            }
+            if !display.available && !isolated.available {
+                problems.extend(display.reason);
+                problems.extend(isolated.reason);
+            }
+            if !problems.is_empty() {
+                result["ok"] = json!(false);
+                result["problems"] = json!(problems);
+            }
+        }
+        Ok(result)
+    }
+
+    fn list(
+        &self,
+        args: &Args,
+        context: OperationContext,
+        cancellation: &dyn Cancellation,
+    ) -> BackendResult<Value> {
+        let registry = self.registry()?.clone();
+        let all = args.has("all");
+        let mut apps = Vec::new();
+        for app in registry.list(&context.session, all) {
+            cancellation.check()?;
+            let windows = self
+                .execute(
+                    app.mode,
+                    context.clone(),
+                    "windows",
+                    vec!["windows".into()],
+                    vec![target(app)],
+                    app.display,
+                    cancellation,
+                )
+                .ok()
+                .and_then(|mut result| result.get_mut("windows").map(Value::take))
+                .unwrap_or_else(|| json!([]));
+            let mut item = summary(app);
+            item["path"] = json!(app.exe);
+            item["windows"] = windows;
+            item["audio"] = json!(app.audio.as_deref().unwrap_or("unsupported"));
+            item["mode"] = json!(app.mode);
+            if let Some(display) = app.display {
+                item["display"] = json!(display);
+            }
+            if let Some(log) = &app.log {
+                item["log"] = json!(log);
+            }
+            if let Some(app_id) = &app.app_id {
+                item["appId"] = json!(app_id);
+            }
+            apps.push(item);
+        }
+        let mut result = json!({"session": context.session, "apps": apps});
+        if !all {
+            let user = registry
+                .list("", true)
+                .filter(|app| app.owner == AppOwner::User)
+                .map(|app| json!({"pid": app.identity.pid, "name": app.name}))
+                .collect::<Vec<_>>();
+            if !user.is_empty() {
+                result["sentByUser"] = json!(user);
+                result["note"] = json!(
+                    "use an app the user sent backstage only if they asked you to, with an explicit --pid"
+                );
+            }
+        }
+        Ok(result)
+    }
+
+    fn launch(
+        &self,
+        args: &Args,
+        wire: &Request,
+        context: OperationContext,
+        cancellation: &dyn Cancellation,
+    ) -> BackendResult<Value> {
+        let settings = self.load_settings()?;
+        let mode = settings
+            .mode
+            .resolve(
+                args.opt("mode"),
+                wire.settings.get("BACKSTAGE_MODE").map(String::as_str),
+            )
+            .map_err(error)?;
+        let strictness = if args.opt("strict") == Some("windows") {
+            Strictness::Windows
+        } else if args.has("strict") || args.opt("strict").is_some() {
+            Strictness::Full
+        } else {
+            Strictness::BestEffort
+        };
+        let display = args
+            .opt("display")
+            .map(|display| {
+                if display == "new" {
+                    Ok(DisplayRequest::New)
+                } else {
+                    display.parse().map(DisplayRequest::Existing).map_err(error)
+                }
+            })
+            .transpose()?;
+        let request = LaunchRequest {
+            target: args
+                .pos(0)
+                .ok_or_else(|| BackendError::new("launch needs a target"))?
+                .into(),
+            args: args.passthrough.clone(),
+            open: args.multi("open").to_vec(),
+            environment: wire.launch_env.clone(),
+            explicit_environment: args
+                .multi("env")
+                .iter()
+                .filter_map(|entry| entry.split_once('='))
+                .map(|(key, value)| (key.into(), value.into()))
+                .collect(),
+            project_root: project_root(&wire.cwd),
+            context,
+            mode,
+            display,
+            strictness,
+            measure_audio: args.has("audio"),
+            inaudible: args.has("inaudible"),
+            hook_dll: settings.hook_dll && !args.has("no-hook"),
+            taskbar: args.has("taskbar"),
+            deadline_millis: args
+                .double("timeout")
+                .map(|seconds| (seconds * 1000.0) as u64),
+        };
+        let selected = select_backend(
+            &request,
+            self.backend(BackendMode::Display),
+            self.backend(BackendMode::Isolated),
+        )?;
+        cancellation.check()?;
+        let backend = self.backend_required(selected.mode)?;
+        let outcome = backend.launch(&request, &selected.profile, cancellation)?;
+        let mut fields = outcome.result.as_object().cloned().unwrap_or_default();
+        let app = outcome.app;
+        let audio = str_enum(&selected.profile.audio);
+        let tier = str_enum(&selected.profile.tier);
+        let containment = str_enum(&selected.profile.containment);
+        let record = ManagedApp {
+            identity: ProcessIdentity {
+                pid: app.pid,
+                birth: app.birth,
+            },
+            owner: AppOwner::Agent(wire.session.clone()),
+            name: app.name.clone(),
+            app_id: app.app_id.clone(),
+            exe: app.executable.clone(),
+            display: app.display,
+            mode: selected.mode,
+            tier: Some(tier.clone()),
+            containment: Some(containment.clone()),
+            audio: Some(audio.clone()),
+            log: fields
+                .get("log")
+                .and_then(Value::as_str)
+                .filter(|path| !path.is_empty())
+                .map(Into::into),
+        };
+        if let Err(failure) = cancellation.check().and_then(|()| self.insert(record)) {
+            let cleanup = self.execute(
+                selected.mode,
+                request.context,
+                "quit",
+                vec!["quit".into(), "--force".into()],
+                vec![app],
+                None,
+                &|| false,
+            );
+            return match cleanup {
+                Ok(result) if result_ok(&result) => Err(failure),
+                _ => Err(BackendError::new(format!(
+                    "{failure}. The backend could not clean up its launch"
+                ))),
+            };
+        }
+        fields.extend([
+            ("pid".into(), json!(app.pid)),
+            ("name".into(), json!(app.name)),
+            ("path".into(), json!(app.executable)),
+            ("audio".into(), json!(audio)),
+            ("mode".into(), json!(selected.mode)),
+            ("modeReason".into(), json!(selected.reason)),
+            ("launchTier".into(), json!(tier)),
+            ("containment".into(), json!(containment)),
+        ]);
+        fields.entry("windows").or_insert_with(|| json!([]));
+        fields.entry("log").or_insert_with(|| json!(""));
+        fields
+            .entry("dpiAwareness")
+            .or_insert_with(|| json!("unknown"));
+        fields
+            .entry("capabilities")
+            .or_insert_with(|| json!({"audioMeasurement": selected.profile.audio_measurement}));
+        if let Some(display) = app.display {
+            fields.insert("display".into(), json!(display));
+        }
+        if let Some(app_id) = app.app_id {
+            fields.insert("appId".into(), json!(app_id));
+        }
+        Ok(Value::Object(fields))
+    }
+
+    fn insert(&self, record: ManagedApp) -> BackendResult<()> {
+        let mut registry = self.registry()?;
+        let mut next = registry.clone();
+        next.insert(record).map_err(error)?;
+        self.store_registry(&next)?;
+        *registry = next;
+        Ok(())
+    }
+
+    fn app_command(
+        &self,
+        app: &ManagedApp,
+        args: &Args,
+        argv: Vec<String>,
+        context: OperationContext,
+        cancellation: &dyn Cancellation,
+    ) -> BackendResult<Value> {
+        let name = &args.command;
+        if app.owner == AppOwner::User && args.has("force") {
+            return Err(BackendError::new(
+                "cannot force-quit an app the user sent backstage",
+            ));
+        }
+        let result = self.execute(
+            app.mode,
+            context,
+            name,
+            argv,
+            vec![target(app)],
+            app.display,
+            cancellation,
+        )?;
+        if result_ok(&result) {
+            match name.as_str() {
+                "quit" => self.remove(app.identity)?,
+                "show" if app.mode == BackendMode::Display || args.has("relaunch") => {
+                    self.remove(app.identity)?
+                }
+                "move" => {
+                    let display = result["display"]
+                        .as_u64()
+                        .and_then(|slot| u32::try_from(slot).ok())
+                        .ok_or_else(|| {
+                            BackendError::new("backend did not report the destination display")
+                        })?;
+                    let mut registry = self.registry()?;
+                    registry
+                        .set_display(app.identity, Some(display))
+                        .map_err(error)?;
+                    self.store_registry(&registry)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(result)
+    }
+
+    fn full_screenshot(
+        &self,
+        args: &Args,
+        request: &Request,
+        context: OperationContext,
+        cancellation: &dyn Cancellation,
+    ) -> BackendResult<Value> {
+        let registry = self.registry()?.clone();
+        let mut apps = registry.list(&request.session, false).collect::<Vec<_>>();
+        let display = args
+            .opt("display")
+            .and_then(|value| value.parse::<u32>().ok());
+        let mode = match (args.opt("mode"), display) {
+            (Some("isolated"), _) => BackendMode::Isolated,
+            (Some("display"), _) | (None, Some(_)) => BackendMode::Display,
+            _ => {
+                let first = apps
+                    .first()
+                    .ok_or_else(|| BackendError::new("no managed apps in this session"))?;
+                if apps.iter().any(|app| app.mode != first.mode) {
+                    return Err(BackendError::new(
+                        "this session uses both modes. Specify --display N or --mode isolated",
+                    ));
+                }
+                first.mode
+            }
+        };
+        apps.retain(|app| app.mode == mode && display.is_none_or(|slot| app.display == Some(slot)));
+        let display = display.or_else(|| apps.last().and_then(|app| app.display));
+        let targets: Vec<AppTarget> = apps
+            .into_iter()
+            .filter(|app| display.is_none_or(|slot| app.display == Some(slot)))
+            .map(target)
+            .collect();
+        if targets.is_empty() {
+            return Err(BackendError::new(
+                "no managed apps in this session on the requested display",
+            ));
+        }
+        self.execute(
+            mode,
+            context,
+            &args.command,
+            request.argv.clone(),
+            targets,
+            display,
+            cancellation,
+        )
+    }
+
+    pub(crate) fn stop(
+        &self,
+        session: &str,
+        all: bool,
+        cancellation: &dyn Cancellation,
+    ) -> BackendResult<Output> {
+        let _draining = if all {
+            if self.draining.swap(true, Ordering::AcqRel) {
+                return Err(BackendError::new("Backstage is already stopping"));
+            }
+            Some(Drain(&self.draining))
+        } else {
+            None
+        };
+        let _lease = if all {
+            self.lifecycle.write().map_err(lock_error)?
+        } else {
+            self.lifecycle
+                .try_write()
+                .map_err(|failure| match failure {
+                    TryLockError::WouldBlock => {
+                        BackendError::new("another Backstage command is still running")
+                    }
+                    TryLockError::Poisoned(failure) => lock_error(failure),
+                })?
+        };
+        if self.stopping() {
+            return Ok(Output::Json(ok()));
+        }
+        self.prune()?;
+        let apps = self
+            .registry()?
+            .list(session, all)
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut quit = Vec::new();
+        let mut failures = Vec::new();
+        for app in apps {
+            cancellation.check()?;
+            let context = OperationContext {
+                session: app.owner.as_str().into(),
+                ..Default::default()
+            };
+            let attempt = |force: bool| {
+                let mut argv = vec!["quit".into()];
+                if force {
+                    argv.push("--force".into());
+                }
+                self.execute(
+                    app.mode,
+                    context.clone(),
+                    "quit",
+                    argv,
+                    vec![target(&app)],
+                    app.display,
+                    cancellation,
+                )
+                .is_ok_and(|result| result_ok(&result))
+            };
+            if attempt(false) || (app.owner != AppOwner::User && attempt(true)) {
+                self.remove(app.identity)?;
+                quit.push(app.identity.pid);
+            } else if !all || app.owner != AppOwner::User {
+                failures.push(app.identity.pid);
+            }
+        }
+        let keep = self.load_settings()?.keep_in_tray(self.default_home);
+        let idle = self.registry()?.list("", true).next().is_none();
+        let mut stopped = false;
+        if failures.is_empty() && (all || (idle && !keep)) {
+            for backend in self.backends.iter().flatten() {
+                backend.shutdown()?;
+            }
+            self.prune()?;
+            self.stopping.store(true, Ordering::Release);
+            (self.shutdown)();
+            stopped = true;
+        }
+        let mut result = json!({
+            "ok": failures.is_empty(), "quit": quit,
+            "daemon": if stopped { "stopped" } else { "running" },
+        });
+        if !all {
+            result["session"] = json!(session);
+        }
+        if !failures.is_empty() {
+            result["failed"] = json!(failures);
+            result["error"] = json!("some managed apps did not quit");
+        }
+        Ok(Output::Json(result))
+    }
+
+    pub(crate) fn tray_action(&self, action: TrayAction) -> BackendResult<Value> {
+        if matches!(action, TrayAction::QuitBackstage) {
+            return match self.stop("user", true, &|| false)? {
+                Output::Json(result) => Ok(result),
+                Output::Log { .. } => unreachable!(),
+            };
+        }
+        let _lease = self.lifecycle.read().map_err(lock_error)?;
+        self.check_running()?;
+        let context = OperationContext {
+            session: "user".into(),
+            ..Default::default()
+        };
+        self.prune()?;
+        match action {
+            TrayAction::Show { pid, birth } | TrayAction::Quit { pid, birth, .. } => {
+                let app = self
+                    .registry()?
+                    .list("", true)
+                    .find(|app| app.identity == (ProcessIdentity { pid, birth }))
+                    .cloned()
+                    .ok_or_else(|| BackendError::new("the selected app is no longer managed"))?;
+                let argv = match action {
+                    TrayAction::Quit { force: true, .. } => vec!["quit".into(), "--force".into()],
+                    TrayAction::Quit { .. } => vec!["quit".into()],
+                    _ => vec!["show".into()],
+                };
+                let args = Args::parse(&argv).map_err(error)?;
+                self.app_command(&app, &args, argv, context, &|| false)
+            }
+            TrayAction::SendFront {
+                window: TrayWindow { hwnd, pid, birth },
+                confirmed,
+            } => {
+                let argv = vec![
+                    hwnd.to_string(),
+                    pid.to_string(),
+                    birth.to_string(),
+                    confirmed.to_string(),
+                ];
+                let result = self.execute(
+                    BackendMode::Display,
+                    context.clone(),
+                    "__tray-send",
+                    argv,
+                    vec![],
+                    None,
+                    &|| false,
+                )?;
+                if !result_ok(&result) {
+                    return Ok(result);
+                }
+                let app =
+                    serde_json::from_value::<AppTarget>(result["app"].clone()).map_err(error)?;
+                let record = ManagedApp {
+                    identity: ProcessIdentity {
+                        pid: app.pid,
+                        birth: app.birth,
+                    },
+                    owner: AppOwner::User,
+                    name: app.name.clone(),
+                    app_id: app.app_id.clone(),
+                    exe: app.executable.clone(),
+                    display: app.display,
+                    mode: BackendMode::Display,
+                    tier: None,
+                    containment: None,
+                    audio: result["audio"].as_str().map(str::to_owned),
+                    log: None,
+                };
+                if let Err(failure) = self.insert(record) {
+                    let _ = self.execute(
+                        BackendMode::Display,
+                        context,
+                        "show",
+                        vec!["show".into()],
+                        vec![app],
+                        None,
+                        &|| false,
+                    );
+                    return Err(failure);
+                }
+                Ok(result)
+            }
+            TrayAction::OpenIsolatedDesktop => self.execute(
+                BackendMode::Isolated,
+                context,
+                "__tray-viewer",
+                vec![],
+                vec![],
+                None,
+                &|| false,
+            ),
+            TrayAction::SelectMode(mode) => self.update_settings(|settings| settings.mode = mode),
+            TrayAction::KeepInTray(keep) => {
+                self.update_settings(|settings| settings.keep_in_menu_bar = Some(keep))
+            }
+            TrayAction::StartAtLogin(enabled) => self.start_at_login(enabled),
+            TrayAction::InstallDisplayDriver => self.platform.install_driver().map(|()| ok()),
+            TrayAction::QuitBackstage => unreachable!(),
+        }
+    }
+}
+
+struct Drain<'a>(&'a AtomicBool);
+
+impl Drop for Drain<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn summary(app: &ManagedApp) -> Value {
+    json!({"pid": app.identity.pid, "name": app.name, "session": app.owner.as_str()})
+}
+
+fn project_root(cwd: &Path) -> Option<std::path::PathBuf> {
+    cwd.ancestors()
+        .find(|ancestor| ancestor.join(".git").exists())
+        .map(Path::to_path_buf)
+}
+
+fn str_enum(value: &impl serde::Serialize) -> String {
+    serde_json::to_value(value)
+        .expect("enum serializes")
+        .as_str()
+        .expect("enum serializes as a string")
+        .into()
+}

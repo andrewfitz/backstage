@@ -1,0 +1,233 @@
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
+
+#[cfg(windows)]
+mod native;
+#[cfg(windows)]
+pub use native::{
+    AdoptedWindow, ManagedProcess, WindowRestore, foreground_window, launch_display, process_image,
+    process_is_elevated,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    Executable(PathBuf),
+    Association(OsString),
+    Packaged(OsString),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Eligibility {
+    Hooked,
+    BestEffort,
+    IsolatedOnly(&'static str),
+}
+
+#[derive(Debug)]
+pub enum LaunchError {
+    Refused(&'static str),
+    Forwarded,
+    Invalid(String),
+    System {
+        operation: &'static str,
+        source: io::Error,
+    },
+    Rollback {
+        original: Box<Self>,
+        rollback: Box<Self>,
+    },
+    Unsupported,
+}
+
+impl fmt::Display for LaunchError {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Refused(reason) => output.write_str(reason),
+            Self::Forwarded => {
+                output.write_str("the launcher exited and forwarded to another instance")
+            }
+            Self::Invalid(detail) => output.write_str(detail),
+            Self::System { operation, source } => write!(output, "{operation}: {source}"),
+            Self::Rollback { original, rollback } => write!(
+                output,
+                "{original}. Restoring containment failed: {rollback}"
+            ),
+            Self::Unsupported => output.write_str("native launching requires Windows"),
+        }
+    }
+}
+
+impl std::error::Error for LaunchError {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Monitor {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ProcessIdentity {
+    pub pid: u32,
+    /// Process creation FILETIME, in 100-nanosecond intervals since 1601.
+    pub created_at: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Window {
+    pub hwnd: usize,
+    pub pid: u32,
+    pub title: String,
+    pub bounds: Monitor,
+    pub visible: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct LaunchOptions {
+    pub args: Vec<OsString>,
+    pub open: Vec<OsString>,
+    pub cwd: PathBuf,
+    pub eligibility: Eligibility,
+    pub env: BTreeMap<OsString, OsString>,
+    pub log: Option<PathBuf>,
+    pub taskbar: bool,
+    pub project_root: Option<PathBuf>,
+}
+
+/// The hook transport owns architecture checks, signature verification and acknowledgement.
+pub trait Hook: Send + Sync {
+    /// Recognize a supported unsigned or test-signed executable. Unknown signatures return false.
+    fn eligible(&self, executable: &Path) -> Result<bool, LaunchError>;
+    fn attach(
+        &self,
+        process: ProcessIdentity,
+        process_handle: usize,
+        thread_handle: usize,
+        monitor: Monitor,
+        options: &LaunchOptions,
+    ) -> Result<Box<dyn HookSession>, LaunchError>;
+}
+
+pub trait HookSession: Send {
+    fn release(&mut self) -> Result<(), LaunchError>;
+    fn restore(&mut self) -> Result<(), LaunchError>;
+    /// An implementation that supports several monitors updates the hook's placement target here.
+    fn move_to(&mut self, _: Monitor) -> Result<(), LaunchError> {
+        Err(LaunchError::Refused(
+            "this hook cannot change its target display",
+        ))
+    }
+}
+
+/// Backend effects such as audio are reverted in the same show transaction as window placement.
+pub trait ReleaseEffects {
+    fn release(&mut self) -> Result<(), LaunchError>;
+    fn restore(&mut self) -> Result<(), LaunchError>;
+}
+
+pub fn resolve(
+    target: &OsStr,
+    cwd: &Path,
+    caller_path: Option<&OsStr>,
+) -> Result<Target, LaunchError> {
+    #[cfg(windows)]
+    return native::resolve(target, cwd, caller_path);
+    #[cfg(not(windows))]
+    {
+        let _ = (target, cwd, caller_path);
+        Err(LaunchError::Unsupported)
+    }
+}
+
+pub fn classify(
+    target: &Target,
+    project_root: Option<&Path>,
+    hook_allowed: bool,
+    hook: Option<&dyn Hook>,
+) -> Result<Eligibility, LaunchError> {
+    match target {
+        Target::Association(_) => Ok(Eligibility::IsolatedOnly(
+            "associations require isolated mode",
+        )),
+        Target::Packaged(_) => Ok(Eligibility::IsolatedOnly(
+            "packaged apps require isolated mode",
+        )),
+        Target::Executable(path) => {
+            #[cfg(windows)]
+            return match native::classify(path, project_root, hook_allowed, hook) {
+                Err(LaunchError::Refused(reason)) => Ok(Eligibility::IsolatedOnly(reason)),
+                result => result,
+            };
+            #[cfg(not(windows))]
+            {
+                let _ = (path, project_root, hook_allowed, hook);
+                Err(LaunchError::Unsupported)
+            }
+        }
+    }
+}
+
+pub fn project_root(cwd: &Path) -> Option<PathBuf> {
+    cwd.canonicalize()
+        .ok()?
+        .ancestors()
+        .find(|dir| dir.join(".git").exists())
+        .map(Path::to_path_buf)
+}
+
+#[cfg(any(windows, test))]
+fn quote_argument(arg: &[u16], output: &mut Vec<u16>) {
+    const QUOTE: u16 = b'"' as u16;
+    const SLASH: u16 = b'\\' as u16;
+    output.push(QUOTE);
+    let mut slashes = 0;
+    for &unit in arg {
+        if unit == SLASH {
+            slashes += 1;
+            continue;
+        }
+        output.extend(std::iter::repeat_n(SLASH, slashes));
+        if unit == QUOTE {
+            output.extend(std::iter::repeat_n(SLASH, slashes + 1));
+        }
+        slashes = 0;
+        output.push(unit);
+    }
+    output.extend(std::iter::repeat_n(SLASH, slashes * 2));
+    output.push(QUOTE);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn association_and_package_routes_do_not_need_platform_apis() {
+        for target in [
+            Target::Association("https://example.com".into()),
+            Target::Packaged("app".into()),
+        ] {
+            assert!(matches!(
+                classify(&target, None, false, None),
+                Ok(Eligibility::IsolatedOnly(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn preserves_backslashes_next_to_quotes_and_the_argument_end() {
+        for (input, expected) in [
+            ("", "\"\""),
+            (r"C:\has spaces\", r#""C:\has spaces\\""#),
+            (r#"a\"b"#, r#""a\\\"b""#),
+        ] {
+            let mut output = Vec::new();
+            quote_argument(&input.encode_utf16().collect::<Vec<_>>(), &mut output);
+            assert_eq!(String::from_utf16(&output).unwrap(), expected);
+        }
+    }
+}

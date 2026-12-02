@@ -1,0 +1,290 @@
+//! The per-user Backstage daemon and its command dispatcher.
+
+mod commands;
+pub mod parity;
+mod settings;
+
+#[cfg(windows)]
+pub mod windows;
+
+use std::{
+    io,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, MutexGuard, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use backstage_backend::{
+    AppTarget, Availability, Backend, BackendError, BackendMode, BackendResult, Cancellation,
+    CommandRequest, OperationContext,
+    tray::{TrayAction, TrayApp, TrayController, TraySnapshot},
+};
+use backstage_core::{
+    args::Args,
+    registry::{AppOwner, AppTarget as RegistryTarget, ManagedApp, Registry},
+    session::ProcessIdentity,
+    settings::{AutoSendTarget, Settings},
+};
+use backstage_ipc::Request;
+use serde_json::{Value, json};
+
+pub trait Platform: Send + Sync {
+    fn build(&self) -> Option<u32>;
+    fn open_visible(&self, target: &str, cwd: &Path) -> BackendResult<()>;
+    fn set_start_at_login(&self, enabled: bool) -> BackendResult<()>;
+    fn install_driver(&self) -> BackendResult<()>;
+    fn can_install_driver(&self) -> bool;
+    fn auto_send_target(
+        &self,
+        input: &str,
+        cwd: &Path,
+        confirmed: bool,
+    ) -> BackendResult<AutoSendTarget>;
+}
+
+pub struct Daemon {
+    home: PathBuf,
+    default_home: bool,
+    registry: Mutex<Registry>,
+    backends: [Option<Arc<dyn Backend>>; 2],
+    platform: Arc<dyn Platform>,
+    lifecycle: RwLock<()>,
+    draining: AtomicBool,
+    stopping: AtomicBool,
+    shutdown: Box<dyn Fn() + Send + Sync>,
+}
+
+pub enum Output {
+    Json(Value),
+    Log { path: PathBuf, lines: u64 },
+}
+
+impl Daemon {
+    pub fn new(
+        home: PathBuf,
+        default_home: bool,
+        display: Option<Arc<dyn Backend>>,
+        isolated: Option<Arc<dyn Backend>>,
+        platform: Arc<dyn Platform>,
+        shutdown: impl Fn() + Send + Sync + 'static,
+    ) -> io::Result<Self> {
+        let registry = Registry::load(&home.join("apps.json"))?;
+        Ok(Self {
+            home,
+            default_home,
+            registry: Mutex::new(registry),
+            backends: [display, isolated],
+            platform,
+            lifecycle: RwLock::new(()),
+            draining: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
+            shutdown: Box::new(shutdown),
+        })
+    }
+
+    pub fn dispatch(
+        &self,
+        request: &Request,
+        cancellation: &dyn Cancellation,
+    ) -> BackendResult<Output> {
+        request.validate().map_err(error)?;
+        if matches!(request.session.as_str(), "user" | "legacy") {
+            return Err(BackendError::new("the Backstage session name is reserved"));
+        }
+        let args = Args::parse(&request.argv).map_err(error)?;
+        cancellation.check()?;
+        if args.command == "stop" {
+            return self.stop(&request.session, args.has("all"), cancellation);
+        }
+        let cancellation = || cancellation.is_cancelled() || self.draining.load(Ordering::Acquire);
+        cancellation.check()?;
+        let _lease = self.lifecycle.read().map_err(lock_error)?;
+        self.check_running()?;
+        self.dispatch_running(&args, request, &cancellation)
+    }
+
+    pub fn maintain(&self) -> BackendResult<()> {
+        let _lease = self.lifecycle.read().map_err(lock_error)?;
+        self.check_running()?;
+        let mut first_error = None;
+        for backend in self.backends.iter().flatten() {
+            if let Err(failure) = backend.maintain() {
+                first_error.get_or_insert(failure);
+            }
+        }
+        self.prune()?;
+        first_error.map_or(Ok(()), Err)
+    }
+
+    pub fn stopping(&self) -> bool {
+        self.stopping.load(Ordering::Acquire)
+    }
+
+    fn check_running(&self) -> BackendResult<()> {
+        if self.stopping() || self.draining.load(Ordering::Acquire) {
+            Err(BackendError::new("Backstage is shutting down"))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn backend(&self, mode: BackendMode) -> Option<&dyn Backend> {
+        self.backends[match mode {
+            BackendMode::Display => 0,
+            BackendMode::Isolated => 1,
+        }]
+        .as_deref()
+        .filter(|backend| backend.mode() == mode)
+    }
+
+    fn backend_required(&self, mode: BackendMode) -> BackendResult<&dyn Backend> {
+        self.backend(mode).ok_or_else(|| {
+            BackendError::new(format!("{mode} mode is unavailable")).needs(mode.as_str())
+        })
+    }
+
+    fn support(&self, mode: BackendMode) -> Availability {
+        self.backend(mode).map_or_else(
+            || Availability::unavailable(format!("{mode} backend is unavailable")),
+            Backend::health,
+        )
+    }
+
+    fn registry(&self) -> BackendResult<MutexGuard<'_, Registry>> {
+        self.registry.lock().map_err(lock_error)
+    }
+
+    fn store_registry(&self, registry: &Registry) -> BackendResult<()> {
+        registry.save(&self.home.join("apps.json")).map_err(error)
+    }
+
+    fn prune(&self) -> BackendResult<()> {
+        let mut registry = self.registry()?;
+        let mut current = registry.clone();
+        current.retain(|app| {
+            self.backend(app.mode)
+                .is_some_and(|backend| backend.is_live(&target(app)))
+        });
+        if current != *registry {
+            self.store_registry(&current)?;
+            *registry = current;
+        }
+        Ok(())
+    }
+
+    fn select(&self, session: &str, args: &Args) -> BackendResult<ManagedApp> {
+        let selector = if let Some(pid) = args.int("pid") {
+            RegistryTarget::Pid(u32::try_from(pid).map_err(error)?)
+        } else if let Some(app) = args.opt("app") {
+            RegistryTarget::App(app)
+        } else {
+            RegistryTarget::Default
+        };
+        self.registry()?
+            .select(session, selector)
+            .cloned()
+            .map_err(error)
+    }
+
+    fn remove(&self, identity: ProcessIdentity) -> BackendResult<()> {
+        let mut registry = self.registry()?;
+        if registry.remove(identity).is_some() {
+            self.store_registry(&registry)?;
+        }
+        Ok(())
+    }
+
+    fn settings_path(&self) -> PathBuf {
+        self.home.join("settings.json")
+    }
+
+    fn load_settings(&self) -> BackendResult<Settings> {
+        Settings::load(&self.settings_path()).map_err(error)
+    }
+
+    fn execute(
+        &self,
+        mode: BackendMode,
+        context: OperationContext,
+        command: &str,
+        argv: Vec<String>,
+        targets: Vec<AppTarget>,
+        display: Option<u32>,
+        cancellation: &dyn Cancellation,
+    ) -> BackendResult<Value> {
+        self.backend_required(mode)?.execute(
+            &CommandRequest {
+                context,
+                command: command.into(),
+                argv,
+                targets,
+                display,
+            },
+            cancellation,
+        )
+    }
+}
+
+impl TrayController for Daemon {
+    fn snapshot(&self) -> BackendResult<TraySnapshot> {
+        self.prune()?;
+        let apps = self
+            .registry()?
+            .list("", true)
+            .map(|app| TrayApp {
+                target: target(app),
+                mode: app.mode,
+                session: app.owner.as_str().into(),
+            })
+            .collect();
+        let settings = self.load_settings()?;
+        let keep_in_tray = settings.keep_in_tray(self.default_home);
+        Ok(TraySnapshot {
+            apps,
+            settings,
+            display: self.support(BackendMode::Display),
+            isolated: self.support(BackendMode::Isolated),
+            keep_in_tray,
+            can_install_display_driver: self.platform.can_install_driver(),
+            default_home: self.default_home,
+        })
+    }
+
+    fn perform(&self, action: TrayAction) -> BackendResult<Value> {
+        self.tray_action(action)
+    }
+
+    fn should_exit(&self) -> bool {
+        self.stopping()
+    }
+}
+
+fn target(app: &ManagedApp) -> AppTarget {
+    AppTarget {
+        pid: app.identity.pid,
+        birth: app.identity.birth,
+        name: app.name.clone(),
+        app_id: app.app_id.clone(),
+        executable: app.exe.clone(),
+        display: app.display,
+        user_owned: app.owner == AppOwner::User,
+    }
+}
+
+fn error(error: impl std::fmt::Display) -> BackendError {
+    BackendError::new(error.to_string())
+}
+
+fn lock_error<T>(_: std::sync::PoisonError<T>) -> BackendError {
+    BackendError::new("Backstage state lock was poisoned")
+}
+
+fn result_ok(result: &Value) -> bool {
+    result.get("ok").and_then(Value::as_bool) != Some(false)
+}
+
+fn ok() -> Value {
+    json!({"ok": true})
+}
