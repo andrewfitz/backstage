@@ -9,7 +9,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $config = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
 $out = Join-Path $config.output $Phase
-$result = [ordered]@{ ok = $false; phase = $Phase; error = $null; topology = $null }
+$result = [ordered]@{ ok = $false; phase = $Phase; error = $null; topology = $null; childrenJoined = $true }
 
 function Invoke-LoggedProbe([string]$Name, [string]$Program, [string[]]$ProbeArguments) {
     if ($ProbeArguments -match '["\r\n]') { throw 'Unexpected character in a probe argument.' }
@@ -24,7 +24,11 @@ function Invoke-LoggedProbe([string]$Name, [string]$Program, [string[]]$ProbeArg
         RedirectStandardOutput = Join-Path $out "$Name.stdout.txt"
         RedirectStandardError = Join-Path $out "$Name.stderr.txt"
     }
+    # Windows PowerShell -Wait joins the process and all its descendants.
+    $result.childrenJoined = $false
     $process = Start-Process @launch
+    if (-not $process) { throw "No process completion evidence for $Name." }
+    $result.childrenJoined = $true
     try {
         if ($process.ExitCode -ne 0) { throw "$Name exited with $($process.ExitCode)." }
     } finally { $process.Dispose() }
@@ -92,7 +96,8 @@ function Invoke-Exercise {
         $records = @(Get-Content -LiteralPath (Join-Path $out "$name.stdout.txt") | ConvertFrom-Json)
         $restored = @($records | Where-Object { $_.event -eq 'production-cleanup' })
         if ($restored.Count -ne 1 -or -not $restored[0].data.allSlotsFree -or
-            -not $restored[0].data.originalTopologyRestored -or $restored[0].data.releaseErrors.Count) {
+            -not $restored[0].data.originalTopologyRestored -or
+            -not $restored[0].data.originalSavedTopologyRestored -or $restored[0].data.releaseErrors.Count) {
             throw 'Production E2 did not verify slot and topology cleanup.'
         }
         Assert-Baseline $name
@@ -128,6 +133,7 @@ try {
         }
     }
     $nativeSource = Join-Path $PSScriptRoot 'IddSample.Native.cs'
+    $result.childrenJoined = $false
     Add-Type -Path $nativeSource -ReferencedAssemblies 'System.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll'
     Add-Type -TypeDefinition @'
 using System;
@@ -155,6 +161,7 @@ public static class ArmE2Token {
     }
 }
 '@
+    $result.childrenJoined = $true
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     try {
         $session = [Diagnostics.Process]::GetCurrentProcess().SessionId

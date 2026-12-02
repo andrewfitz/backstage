@@ -202,24 +202,38 @@ function Invoke-ConsolePhase([string]$Phase) {
     $report.plannedTasks = @($plannedTasks.ToArray())
     Save-Report
     Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings | Out-Null
+    $lastRunBeforeStart = (Get-ScheduledTaskInfo -TaskName $taskName).LastRunTime
+    if ($Phase -eq 'Exercise') {
+        # The scheduler can report Ready between accepting Start and running the worker.
+        # Record ambiguity before the launch request, including if the request itself fails.
+        $report.exerciseProcessExit = 'unverified'
+        Save-Report
+    }
+    $elapsed = [Diagnostics.Stopwatch]::StartNew()
     Start-ScheduledTask -TaskName $taskName
     $resultPath = Join-Path $consoleOutput "$Phase.json"
-    $elapsed = [Diagnostics.Stopwatch]::StartNew()
     while ($elapsed.Elapsed.TotalSeconds -lt $TaskWaitSeconds) {
         if ((Test-Path -LiteralPath $resultPath -PathType Leaf) -and
-            (Get-ScheduledTask -TaskName $taskName).State -ne 'Running') {
+            (Get-ScheduledTask -TaskName $taskName).State -eq 'Ready') {
+            $taskInfo = Get-ScheduledTaskInfo -TaskName $taskName
+            if ($taskInfo.LastRunTime -eq $lastRunBeforeStart) {
+                Start-Sleep -Milliseconds 250
+                continue
+            }
             $resultFile = Get-Item -LiteralPath $resultPath
             if (($resultFile.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $resultFile.Length -gt 2MB) {
                 throw "Console phase $Phase wrote unexpected evidence."
             }
             $result = Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-Json
             $report.console[$Phase] = $result
+            if ($result.phase -ne $Phase -or $result.inputEvidence.archiveSha256 -ine $ArchiveSha256 -or
+                $result.childrenJoined -isnot [bool] -or -not $result.childrenJoined) {
+                throw "Console phase $Phase did not confirm its authenticated inputs and process-tree exit."
+            }
+            if ($Phase -eq 'Exercise') { $report.exerciseProcessExit = 'verified' }
             Save-Report
             if (-not $result.ok) { throw "Console phase $Phase failed. $($result.error)" }
-            if ($result.phase -ne $Phase -or $result.inputEvidence.archiveSha256 -ine $ArchiveSha256) {
-                throw "Console phase $Phase did not confirm its authenticated inputs."
-            }
-            if ((Get-ScheduledTaskInfo -TaskName $taskName).LastTaskResult -ne 0) {
+            if ($taskInfo.LastTaskResult -ne 0) {
                 throw "Console phase $Phase returned a nonzero task result."
             }
             return $result
@@ -238,7 +252,16 @@ function Remove-OwnedTask([string]$Name) {
         -not $task.Actions[0].Arguments.Contains('"' + $config + '"')) {
         throw "Refusing to remove an unrelated scheduled task named $Name."
     }
-    if ($task.State -eq 'Running' -or $task.State -eq 'Queued') { Stop-ScheduledTask -InputObject $task }
+    $couldBeActive = $task.State -ne 'Ready'
+    if ($Name -eq "$taskPrefix-Exercise" -and
+        ($couldBeActive -or $report.exerciseProcessExit -eq 'unverified')) {
+        $report.exerciseProcessExit = 'unverified'
+        Save-Report
+        Stop-ScheduledTask -InputObject $task
+        # A stop request is not an accounting of descendants. Retain the task record.
+        return
+    }
+    if ($couldBeActive) { Stop-ScheduledTask -InputObject $task }
     Unregister-ScheduledTask -InputObject $task -Confirm:$false
     if (Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue) { throw "Task $Name remains registered." }
 }
@@ -246,6 +269,14 @@ function Remove-OwnedTask([string]$Name) {
 function Invoke-Cleanup([string]$Name, [scriptblock]$Action) {
     try { & $Action }
     catch { $report.cleanupErrors += "$Name failed. $($_.ToString())" }
+}
+
+function Invoke-ProtectedTeardown([scriptblock]$Action) {
+    if ($report.exerciseProcessExit -eq 'unverified') {
+        $report.cleanupErrors += 'Console exercise processes may still be active. The task, devnode, package and test certificate were retained. Verify process-tree exit before recovery.'
+        return
+    }
+    & $Action
 }
 
 $sourceInf = Join-Path $TrustedBundle 'BackstageDisplay.inf'
@@ -300,7 +331,7 @@ $report = [ordered]@{
     infSha256 = $expectedInfSha256; unsignedDllSha256 = $expectedDllSha256; catalogSha256 = $null
     signedDllSha256 = $null; certificate = $null; publishedInf = $null; instance = $instance
     plannedTasks = @(); console = [ordered]@{}; baselinePnp = @(); restoredPnp = @()
-    error = $null; cleanupErrors = @()
+    error = $null; cleanupErrors = @(); exerciseProcessExit = 'not-started'
 }
 $stageAttempted = $false
 $success = $false
@@ -397,75 +428,77 @@ try {
         foreach ($name in $plannedTasks.ToArray()) {
             Invoke-Cleanup "Remove scheduled task $name" { Remove-OwnedTask $name }
         }
-        $registrationRecords = @($nodeMarker, $nodePending)
-        if (Test-Path -LiteralPath $registrationRecords -PathType Leaf | Where-Object { $_ }) {
-            Invoke-Cleanup 'Remove owned devnode' {
-                if ($report.publishedInf -notmatch '^oem\d+\.inf$') { throw 'No pinned published INF for removal.' }
-                $pins = @($ExpectedComputerName, $machineGuid, $mac, $protected, $report.publishedInf)
-                Invoke-LoggedNative 'node-remove' $nodeProbe (@('node-remove') + $pins)
-                if (Test-Path -LiteralPath $registrationRecords | Where-Object { $_ }) {
-                    throw 'A native registration record remains.'
-                }
-            }
-        }
-        if ($stageAttempted) {
-            Invoke-Cleanup 'Remove owned driver package' {
-                if ((Test-Path -LiteralPath $registrationRecords | Where-Object { $_ }) -or
-                    @(Get-BackstageNodes @(Get-PnpDevice)).Count) {
-                    throw 'A Backstage devnode or registration record remains. Inspect the protected evidence before removal.'
-                }
-                $entries = @(Get-BackstagePackages)
-                if ($entries.Count -gt 1) { throw 'More than one Backstage package is present.' }
-                if ($entries.Count -eq 1) {
-                    Assert-StagedOwnership $entries[0]
-                    if ($report.publishedInf -and $entries[0].Driver -ine $report.publishedInf) {
-                        throw 'Staged package number changed.'
+        Invoke-ProtectedTeardown {
+            $registrationRecords = @($nodeMarker, $nodePending)
+            if (Test-Path -LiteralPath $registrationRecords -PathType Leaf | Where-Object { $_ }) {
+                Invoke-Cleanup 'Remove owned devnode' {
+                    if ($report.publishedInf -notmatch '^oem\d+\.inf$') { throw 'No pinned published INF for removal.' }
+                    $pins = @($ExpectedComputerName, $machineGuid, $mac, $protected, $report.publishedInf)
+                    Invoke-LoggedNative 'node-remove' $nodeProbe (@('node-remove') + $pins)
+                    if (Test-Path -LiteralPath $registrationRecords | Where-Object { $_ }) {
+                        throw 'A native registration record remains.'
                     }
-                    $report.publishedInf = $entries[0].Driver
-                    Save-Report
-                    Invoke-LoggedNative 'delete-package' $pnputil @('/delete-driver', $report.publishedInf)
                 }
-                if (@(Get-BackstagePackages).Count) { throw 'A Backstage package remains staged.' }
             }
-        }
-        if ($report.certificate) {
-            foreach ($store in $storePaths) {
-                Invoke-Cleanup "Remove trial certificate from $store" {
-                    $entry = "Cert:\$store\$($report.certificate)"
-                    if (Test-Path -LiteralPath $entry) {
-                        if ($store -eq 'LocalMachine\My') { Remove-Item -LiteralPath $entry -DeleteKey }
-                        else { Remove-Item -LiteralPath $entry }
+            if ($stageAttempted) {
+                Invoke-Cleanup 'Remove owned driver package' {
+                    if ((Test-Path -LiteralPath $registrationRecords | Where-Object { $_ }) -or
+                        @(Get-BackstageNodes @(Get-PnpDevice)).Count) {
+                        throw 'A Backstage devnode or registration record remains. Inspect the protected evidence before removal.'
                     }
-                    if (Test-Path -LiteralPath $entry) { throw 'The trial certificate remains.' }
-                }
-            }
-        }
-        if ($stageAttempted) {
-            Invoke-Cleanup 'Verify PnP baseline' {
-                $deadline = [DateTime]::UtcNow.AddSeconds(20)
-                do {
-                    $remaining = @(Get-BackstageNodes @(Get-PnpDevice))
-                    $report.restoredPnp = @(Get-PnpDevice -PresentOnly | Sort-Object InstanceId |
-                        Select-Object InstanceId, Status)
-                    if (-not $remaining.Count -and
-                        ($report.baselinePnp | ConvertTo-Json -Compress) -ceq ($report.restoredPnp | ConvertTo-Json -Compress)) {
-                        break
+                    $entries = @(Get-BackstagePackages)
+                    if ($entries.Count -gt 1) { throw 'More than one Backstage package is present.' }
+                    if ($entries.Count -eq 1) {
+                        Assert-StagedOwnership $entries[0]
+                        if ($report.publishedInf -and $entries[0].Driver -ine $report.publishedInf) {
+                            throw 'Staged package number changed.'
+                        }
+                        $report.publishedInf = $entries[0].Driver
+                        Save-Report
+                        Invoke-LoggedNative 'delete-package' $pnputil @('/delete-driver', $report.publishedInf)
                     }
-                    if ([DateTime]::UtcNow -ge $deadline) { throw 'The original present PnP inventory was not restored.' }
-                    Start-Sleep -Milliseconds 500
-                } while ($true)
-            }
-            Invoke-Cleanup 'Verify console topology baseline' {
-                $restored = Invoke-ConsolePhase 'Restored'
-                if (($baseline.topology | ConvertTo-Json -Depth 20 -Compress) -cne
-                    ($restored.topology | ConvertTo-Json -Depth 20 -Compress)) {
-                    throw 'The original active and saved console topologies were not restored.'
+                    if (@(Get-BackstagePackages).Count) { throw 'A Backstage package remains staged.' }
                 }
             }
-            Invoke-Cleanup 'Remove the restored-state task' { Remove-OwnedTask "$taskPrefix-Restored" }
+            if ($report.certificate) {
+                foreach ($store in $storePaths) {
+                    Invoke-Cleanup "Remove trial certificate from $store" {
+                        $entry = "Cert:\$store\$($report.certificate)"
+                        if (Test-Path -LiteralPath $entry) {
+                            if ($store -eq 'LocalMachine\My') { Remove-Item -LiteralPath $entry -DeleteKey }
+                            else { Remove-Item -LiteralPath $entry }
+                        }
+                        if (Test-Path -LiteralPath $entry) { throw 'The trial certificate remains.' }
+                    }
+                }
+            }
+            if ($stageAttempted) {
+                Invoke-Cleanup 'Verify PnP baseline' {
+                    $deadline = [DateTime]::UtcNow.AddSeconds(20)
+                    do {
+                        $remaining = @(Get-BackstageNodes @(Get-PnpDevice))
+                        $report.restoredPnp = @(Get-PnpDevice -PresentOnly | Sort-Object InstanceId |
+                            Select-Object InstanceId, Status)
+                        if (-not $remaining.Count -and
+                            ($report.baselinePnp | ConvertTo-Json -Compress) -ceq ($report.restoredPnp | ConvertTo-Json -Compress)) {
+                            break
+                        }
+                        if ([DateTime]::UtcNow -ge $deadline) { throw 'The original present PnP inventory was not restored.' }
+                        Start-Sleep -Milliseconds 500
+                    } while ($true)
+                }
+                Invoke-Cleanup 'Verify console topology baseline' {
+                    $restored = Invoke-ConsolePhase 'Restored'
+                    if (($baseline.topology | ConvertTo-Json -Depth 20 -Compress) -cne
+                        ($restored.topology | ConvertTo-Json -Depth 20 -Compress)) {
+                        throw 'The original active and saved console topologies were not restored.'
+                    }
+                }
+                Invoke-Cleanup 'Remove the restored-state task' { Remove-OwnedTask "$taskPrefix-Restored" }
+            }
         }
         $report.ok = $success -and -not $report.cleanupErrors.Count
-        $report.phase = 'complete'
+        $report.phase = if ($report.exerciseProcessExit -eq 'unverified') { 'recovery-required' } else { 'complete' }
         try { Save-Report }
         finally { Write-Host "ARM64 E2 evidence: $reportPath" }
     }

@@ -59,3 +59,76 @@ foreach ($failure in 'probe', 'completion', 'baseline') {
     }
 }
 Write-Output 'ARM E2 stops after a probe, completion or topology failure.'
+
+# Exercise the elevated runner's actual task lifecycle and cleanup gate
+# without registering tasks or changing PnP state.
+$runner = Join-Path $PSScriptRoot 'Invoke-ArmE2.ps1'
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($runner, [ref]$tokens, [ref]$errors)
+if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
+foreach ($functionName in 'Invoke-ConsolePhase', 'Remove-OwnedTask', 'Invoke-ProtectedTeardown') {
+    $definition = $ast.Find({
+        param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $functionName
+    }, $false)
+    if (-not $definition) { throw "Missing lifecycle function $functionName." }
+    . ([scriptblock]::Create($definition.Extent.Text))
+}
+
+function New-ScheduledTaskAction { }
+function New-ScheduledTaskPrincipal { }
+function New-ScheduledTaskSettingsSet { }
+function Register-ScheduledTask { }
+function Save-Report { }
+function Get-ScheduledTaskInfo { [pscustomobject]@{ LastRunTime = 0; LastTaskResult = 0 } }
+function Get-ScheduledTask { $task }
+function Start-ScheduledTask {
+    if ($report.exerciseProcessExit -ne 'unverified') {
+        throw 'Exercise launch was observable before journaling ambiguity.'
+    }
+}
+function Stop-ScheduledTask {
+    $calls.Add('stop')
+    if ($stopFails) { throw 'injected stop failure' }
+}
+function Unregister-ScheduledTask { $calls.Add('unregister') }
+function Test-Path { $true }
+function Start-Sleep { throw 'injected timeout while scheduler reports Ready with stale LastRunTime' }
+
+$powerShell = 'powershell.exe'
+$worker = 'worker.ps1'
+$config = 'config.json'
+$consoleOutput = '.'
+$taskPrefix = 'trial'
+$consoleSid = [pscustomobject]@{ Value = 'sid' }
+$TaskWaitSeconds = 1
+$plannedTasks = [Collections.Generic.List[string]]::new()
+$report = @{ exerciseProcessExit = 'not-started'; plannedTasks = @(); cleanupErrors = @() }
+$task = [pscustomobject]@{
+    State = 'Ready'; TaskPath = '\'
+    Actions = @([pscustomobject]@{ Execute = $powerShell; Arguments = '"config.json"' })
+}
+$message = $null
+try { Invoke-ConsolePhase 'Exercise' }
+catch { $message = $_.Exception.Message }
+if ($message -notlike 'injected timeout*' -or $report.exerciseProcessExit -ne 'unverified') {
+    throw "Transient Ready was treated as process exit: $message."
+}
+
+foreach ($stopFails in $false, $true) {
+    $calls = [Collections.Generic.List[string]]::new()
+    $report.cleanupErrors = @()
+    try { Remove-OwnedTask 'trial-Exercise' }
+    catch { if (-not $stopFails -or $_.Exception.Message -ne 'injected stop failure') { throw } }
+    Invoke-ProtectedTeardown { $calls.Add('remove driver, package or certificate') }
+    if (($calls -join ',') -ne 'stop' -or $report.cleanupErrors.Count -ne 1) {
+        throw "Ambiguous stop advanced to teardown: $($calls -join ',')."
+    }
+}
+$report.exerciseProcessExit = 'verified'
+$report.cleanupErrors = @()
+$calls = [Collections.Generic.List[string]]::new()
+Invoke-ProtectedTeardown { $calls.Add('remove') }
+if (($calls -join ',') -ne 'remove' -or $report.cleanupErrors.Count) {
+    throw 'Verified process exit did not permit teardown.'
+}
+Write-Output 'ARM E2 retains privileged resources after an ambiguous timeout or stop.'

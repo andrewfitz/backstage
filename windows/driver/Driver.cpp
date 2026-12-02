@@ -41,6 +41,19 @@ struct AdapterContext {
 };
 WDF_DECLARE_CONTEXT_TYPE(AdapterContext);
 
+[[noreturn]] void FailDriver(IDDCX_ADAPTER adapter, ULONG reason)
+{
+    // An in-flight DDI cannot be cancelled safely. Request restart of the
+    // dedicated BackstageDisplayGroup host via the class extension.
+    IDARG_IN_REPORTCRITICALERROR error{};
+    error.MajorErrorCode = 0xb5;
+    error.MinorErrorCode = reason;
+    IddCxReportCriticalError(adapter, &error);
+    // Reporting returns only on failure. Stop the host before live calls can
+    // observe invalidated framework objects.
+    __fastfail(FAST_FAIL_FATAL_APP_EXIT);
+}
+
 class FrameWorker {
 public:
     FrameWorker(IDDCX_ADAPTER adapter, const IDARG_IN_SETSWAPCHAIN& assignment) :
@@ -164,15 +177,7 @@ private:
 
     [[noreturn]] void FailQuiesce(ULONG reason) const
     {
-        // An in-flight D3D/IddCx call cannot be cancelled safely. Use the
-        // documented restart path for the dedicated BackstageDisplayGroup host.
-        IDARG_IN_REPORTCRITICALERROR error{};
-        error.MajorErrorCode = 0xb5;
-        error.MinorErrorCode = reason;
-        IddCxReportCriticalError(adapter_, &error);
-        // Reporting returns only on failure. Stop this Backstage-only host
-        // rather than letting IddCx invalidate objects a stalled call may use.
-        __fastfail(FAST_FAIL_FATAL_APP_EXIT);
+        FailDriver(adapter_, reason);
     }
 
     void WaitForQuiesce(HANDLE event, ULONG reason) const
@@ -554,6 +559,14 @@ extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registryP
     WDF_DRIVER_CONFIG config;
     WDF_DRIVER_CONFIG_INIT(&config, DeviceAdd);
     return WdfDriverCreate(driver, registryPath, WDF_NO_OBJECT_ATTRIBUTES, &config, WDF_NO_HANDLE);
+}
+
+[[noreturn]] void BsdFailControlDrain(WDFDEVICE device, ULONG reason)
+{
+    auto* context = WdfObjectGet_DeviceContext(device);
+    auto adapter = static_cast<IDDCX_ADAPTER>(
+        InterlockedCompareExchangePointer(&context->adapter, nullptr, nullptr));
+    FailDriver(adapter, reason);
 }
 
 NTSTATUS BsdMonitorPlug(WDFDEVICE device, const BSD_PLUG& request)

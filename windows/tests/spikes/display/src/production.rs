@@ -164,6 +164,7 @@ mod native {
         inspector: &'a DriverDevice,
         pin: &'a DevicePin,
         initial: &'a Snapshot,
+        initial_saved: &'a Snapshot,
         home: &'a Path,
         topology: Topology,
         other_topology: Topology,
@@ -180,7 +181,22 @@ mod native {
         }
 
         fn check_originals(&self) -> Result<()> {
-            snapshot()?.check_originals(self.initial, self.driver().instance_id())
+            let instance = self.driver().instance_id();
+            snapshot()?
+                .check_originals(self.initial, instance)
+                .context("Check original active CCD paths")?;
+            Config::saved()?
+                .snapshot()?
+                .check_originals(self.initial_saved, instance)
+                .context("Check original saved CCD paths")
+        }
+
+        fn check_restored(&self) -> Result<()> {
+            snapshot()?.check_restored(
+                &Config::saved()?.snapshot()?,
+                self.initial,
+                self.initial_saved,
+            )
         }
 
         fn run(&mut self, guest: &GuestPin) -> Result<()> {
@@ -190,9 +206,11 @@ mod native {
 
             require_console(self.inspector)?;
             let baseline = self.topology.capture_baseline(driver)?;
+            self.check_restored()
+                .context("Check console topology before production PLUG")?;
             ensure!(
-                snapshot()? == *self.initial && all_free(self.inspector)?,
-                "Console topology or slot ownership changed before production PLUG"
+                all_free(self.inspector)?,
+                "Slot ownership changed before production PLUG"
             );
             let primary = self.primary.as_mut().context("Missing primary handle")?;
             primary.ensure(u32::from(slot), self.mode)?;
@@ -218,6 +236,8 @@ mod native {
             )?;
 
             require_console(self.inspector)?;
+            self.check_originals()
+                .context("Check console topology before additional-home PLUG")?;
             let baseline = self.other_topology.capture_baseline(driver)?;
             let other = self
                 .other
@@ -309,6 +329,8 @@ mod native {
                     observed.is_lingering() && observed.linger_remaining_ms > 3000,
                     "The claim window expired before reopening"
                 );
+                self.check_originals()
+                    .context("Check console topology before reclaiming the primary lease")?;
                 let mut replacement = DisplayLeases::open(self.home, true, Some(self.pin))?;
                 replacement.ensure(u32::from(slot), self.mode)?;
                 self.primary = Some(replacement);
@@ -359,16 +381,15 @@ mod native {
                     failures.push(format!("recover {role} CCD transaction: {error:#}"));
                 }
             }
-            wait_until(DISPLAY_WAIT, || {
-                ensure!(
-                    snapshot()? == *self.initial,
-                    "Original active CCD topology did not return"
-                );
-                Ok(())
-            })?;
+            wait_until(DISPLAY_WAIT, || self.check_restored())?;
             emit(
                 "production-cleanup",
-                json!({"allSlotsFree":true,"originalTopologyRestored":true,"releaseErrors":failures}),
+                json!({
+                    "allSlotsFree":true,
+                    "originalTopologyRestored":true,
+                    "originalSavedTopologyRestored":true,
+                    "releaseErrors":failures,
+                }),
             )?;
             ensure!(
                 failures.is_empty(),
@@ -412,6 +433,7 @@ mod native {
         );
         require_console(&inspector)?;
         let initial = snapshot()?;
+        let initial_saved = Config::saved()?.snapshot()?;
         ensure!(
             !initial.paths.is_empty()
                 && all_free(&inspector)?
@@ -440,6 +462,7 @@ mod native {
             inspector: &inspector,
             pin: &device_pin,
             initial: &initial,
+            initial_saved: &initial_saved,
             home: &home,
             topology: Topology::new(home.join("layout.json")),
             other_topology: Topology::new(other_home.join("layout.json")),

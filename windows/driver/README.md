@@ -7,8 +7,8 @@ Backstage Display is a UMDF 2 indirect display driver for Windows 11 build 26100
 Run the following from the repository root inside the EWDK environment for the selected target. Use a separate matching environment for x64.
 
 ```powershell
-windows\driver\Build-BackstageDisplay.ps1 -Architecture ARM64
-windows\driver\Build-BackstageDisplay.ps1 -Architecture x64
+.\windows\driver\Build-BackstageDisplay.ps1 -Architecture ARM64
+.\windows\driver\Build-BackstageDisplay.ps1 -Architecture x64
 ```
 
 Each run compiles the C++ driver with code analysis, validates its imports and builds a Windows 11 24H2 catalog. The unsigned DLL, INF, catalog and Microsoft sample license are under `windows\target\driver\<architecture>\package`. The build log is beside that directory. [Microsoft Inf2Cat reference](https://learn.microsoft.com/en-us/windows-hardware/drivers/devtest/inf2cat)
