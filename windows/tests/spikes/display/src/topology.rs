@@ -1,0 +1,216 @@
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Rect {
+    fn horizontal(self) -> (i64, i64) {
+        let x = i64::from(self.x);
+        (x, x + i64::from(self.width))
+    }
+
+    fn vertical(self) -> (i64, i64) {
+        let y = i64::from(self.y);
+        (y, y + i64::from(self.height))
+    }
+
+    fn shared_edge(self, other: Self) -> i64 {
+        let (left, right) = self.horizontal();
+        let (top, bottom) = self.vertical();
+        let (other_left, other_right) = other.horizontal();
+        let (other_top, other_bottom) = other.vertical();
+        if right == other_left || left == other_right {
+            (bottom.min(other_bottom) - top.max(other_top)).max(0)
+        } else if bottom == other_top || top == other_bottom {
+            (right.min(other_right) - left.max(other_left)).max(0)
+        } else {
+            0
+        }
+    }
+
+    fn overlaps(self, other: Self) -> bool {
+        let (a_left, a_right) = self.horizontal();
+        let (a_top, a_bottom) = self.vertical();
+        let (b_left, b_right) = other.horizontal();
+        let (b_top, b_bottom) = other.vertical();
+        a_left.max(b_left) < a_right.min(b_right) && a_top.max(b_top) < a_bottom.min(b_bottom)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Path {
+    pub adapter_instance: String,
+    pub monitor_path: String,
+    pub source: (u64, u32),
+    pub target: (u64, u32),
+    pub bounds: Rect,
+    pub mode: Value,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Snapshot {
+    pub paths: Vec<Path>,
+}
+
+impl Snapshot {
+    pub fn originals(&self, instance: &str) -> Vec<&Path> {
+        self.paths
+            .iter()
+            .filter(|path| !path.adapter_instance.eq_ignore_ascii_case(instance))
+            .collect()
+    }
+
+    pub fn check_originals(&self, baseline: &Self, instance: &str) -> Result<()> {
+        ensure!(
+            self.originals(instance) == baseline.originals(instance),
+            "Original console paths, path order or placement changed"
+        );
+        Ok(())
+    }
+
+    pub fn layout_target(&self, instance: &str) -> Result<&Path> {
+        let mut hidden = self
+            .paths
+            .iter()
+            .filter(|path| path.adapter_instance.eq_ignore_ascii_case(instance));
+        let path = hidden
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("Backstage target is inactive"))?;
+        ensure!(
+            hidden.next().is_none(),
+            "Multiple Backstage paths are active"
+        );
+        let originals = self.originals(instance);
+        ensure!(!originals.is_empty(), "Backstage is the only active target");
+        ensure!(
+            originals
+                .iter()
+                .all(|original| original.source != path.source
+                    && !original.bounds.overlaps(path.bounds)),
+            "Backstage shares a console source or desktop region"
+        );
+        Ok(path)
+    }
+}
+
+// Try both ends of every original edge at each length. Touching other edges is
+// allowed. The hidden rectangle may never intersect an original desktop area.
+pub fn candidates(hidden: Rect, originals: &[&Path], shared: u32) -> Vec<(i32, i32)> {
+    let mut positions = Vec::new();
+    let width = i64::from(hidden.width);
+    let height = i64::from(hidden.height);
+    let edge = i64::from(shared);
+    assert!(shared > 0);
+
+    for original in originals {
+        let (left, right) = original.bounds.horizontal();
+        let (top, bottom) = original.bounds.vertical();
+        let mut append = |x: i64, y: i64| {
+            if let (Ok(x), Ok(y)) = (i32::try_from(x), i32::try_from(y)) {
+                let rect = Rect { x, y, ..hidden };
+                if !positions.contains(&(x, y))
+                    && originals.iter().all(|original| {
+                        !rect.overlaps(original.bounds) && rect.shared_edge(original.bounds) <= edge
+                    })
+                {
+                    positions.push((x, y));
+                }
+            }
+        };
+        if edge <= height.min(bottom - top) {
+            for y in [top - height + edge, bottom - edge] {
+                append(left - width, y);
+                append(right, y);
+            }
+        }
+        if edge <= width.min(right - left) {
+            for x in [left - width + edge, right - edge] {
+                append(x, top - height);
+                append(x, bottom);
+            }
+        }
+    }
+    positions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn path(instance: &str, source: u32, target: u32, x: i32, y: i32) -> Path {
+        Path {
+            adapter_instance: instance.into(),
+            monitor_path: format!("monitor-{target}"),
+            source: (1, source),
+            target: (1, target),
+            bounds: Rect {
+                x,
+                y,
+                width: 100,
+                height: 80,
+            },
+            mode: serde_json::json!({"refresh":[60, 1]}),
+        }
+    }
+
+    #[test]
+    fn detects_original_changes_even_when_real_output_count_matches() {
+        let baseline = Snapshot {
+            paths: vec![path("a", 1, 1, 0, 0), path("b", 2, 2, -100, 0)],
+        };
+        let mut observed = baseline.clone();
+        observed.paths.insert(1, path("PIN", 3, 3, 100, 0));
+        assert!(observed.check_originals(&baseline, "pin").is_ok());
+        observed.paths[2].bounds.y = 1;
+        assert!(observed.check_originals(&baseline, "pin").is_err());
+        observed.paths[2].bounds.y = 0;
+        observed.paths[2].monitor_path = "replacement".into();
+        assert!(observed.check_originals(&baseline, "pin").is_err());
+        observed.paths[2] = baseline.paths[1].clone();
+        observed.paths[2].mode = serde_json::json!({"refresh":[120, 1]});
+        assert!(observed.check_originals(&baseline, "pin").is_err());
+        observed.paths[2] = baseline.paths[1].clone();
+        observed.paths.swap(0, 2);
+        assert!(observed.check_originals(&baseline, "pin").is_err());
+    }
+
+    #[test]
+    fn only_selects_one_extended_hidden_source() {
+        let real = path("real", 1, 1, 0, 0);
+        let mut hidden = path("pin", 2, 2, 100, 79);
+        let mut snapshot = Snapshot {
+            paths: vec![real.clone(), hidden.clone()],
+        };
+        assert_eq!(snapshot.layout_target("pin").unwrap(), &hidden);
+        // CCD can represent a clone with a different source at the same position.
+        hidden.bounds.x = 0;
+        hidden.bounds.y = 0;
+        snapshot.paths[1] = hidden;
+        assert!(snapshot.layout_target("pin").is_err());
+        snapshot.paths[1] = path("pin", 1, 2, 100, 0);
+        assert!(snapshot.layout_target("pin").is_err());
+        snapshot.paths = vec![path("pin", 2, 2, 100, 0)];
+        assert!(snapshot.layout_target("pin").is_err());
+        snapshot.paths = vec![real, path("pin", 2, 2, 100, 0), path("pin", 3, 3, 200, 0)];
+        assert!(snapshot.layout_target("pin").is_err());
+    }
+
+    #[test]
+    fn considers_one_pixel_edges_without_overlapping_neighbors() {
+        let primary = path("real", 1, 1, 0, 0);
+        let neighbor = path("real", 2, 2, 100, 0);
+        let hidden = path("pin", 3, 3, 200, 0);
+        let one_pixel = candidates(hidden.bounds, &[&primary, &neighbor], 1);
+        assert!(one_pixel.contains(&(-100, 79)));
+        assert!(one_pixel.contains(&(200, -79)));
+        assert!(!one_pixel.contains(&(100, 79)));
+        assert!(candidates(hidden.bounds, &[&primary, &neighbor], 101).is_empty());
+    }
+}

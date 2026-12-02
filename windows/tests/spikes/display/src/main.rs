@@ -1,0 +1,22 @@
+#[cfg(windows)]
+mod device;
+#[cfg(windows)]
+mod run;
+#[cfg(any(windows, test))]
+mod topology;
+#[cfg(windows)]
+mod windows_topology;
+
+#[cfg(windows)]
+fn main() {
+    if let Err(error) = run::execute() {
+        eprintln!("{error:#}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("Live display probes require native Windows.");
+    std::process::exit(1);
+}
