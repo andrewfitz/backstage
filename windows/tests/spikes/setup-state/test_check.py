@@ -65,6 +65,21 @@ def installed(*, driver=True, isolated=True):
     return snapshot
 
 
+def daemon_task(snapshot, tray):
+    sid = snapshot["host"]["profileSid"]
+    return {
+        "path": "\\Backstage Daemon " + sid,
+        "principalSid": sid,
+        "xml": '<Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">'
+               '<Principals><Principal id="Backstage">'
+               f'<UserId>{sid}</UserId><LogonType>InteractiveToken</LogonType>'
+               '<RunLevel>LeastPrivilege</RunLevel></Principal></Principals>'
+               '<Actions Context="Backstage"><Exec>'
+               f'<Command>{tray}</Command><Arguments>--scheduled</Arguments>'
+               '</Exec></Actions></Task>',
+    }
+
+
 def options(mode, **overrides):
     return Namespace(**({"mode": mode, "driver": True, "isolated": True, "task": False,
                         "run_entry": False, "version": None} | overrides))
@@ -139,17 +154,42 @@ class SetupStateTests(unittest.TestCase):
 
     def test_task_and_run_entry_are_owned_and_opted_in(self):
         candidate = installed()
-        sid = candidate["host"]["profileSid"]
         tray = candidate["selection"]["installDirectory"] + "\\backstage-tray.exe"
         state = candidate["state"]
-        state["task"] = {"path": "\\Backstage Daemon " + sid, "principalSid": sid,
-                         "xml": '<Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">'
-                                f'<Actions><Exec><Command>{tray}</Command><Arguments>--scheduled</Arguments></Exec></Actions></Task>'}
+        state["task"] = daemon_task(candidate, tray)
         state["registry"]["run"]["Registry64"] = reg('"' + tray + '"')
         self.assertTrue(compare(baseline(), candidate, options("installed", task=True, run_entry=True))["ok"])
         self.assertFalse(compare(baseline(), candidate, options("installed"))["ok"])
         state["task"]["principalSid"] = candidate["host"]["collectorSid"]
         self.assertFalse(compare(baseline(), candidate, options("installed", task=True, run_entry=True))["ok"])
+
+    def test_daemon_task_principal_and_triggers_are_checked_on_install_and_repair(self):
+        candidate = installed()
+        tray = candidate["selection"]["installDirectory"] + "\\backstage-tray.exe"
+        candidate["state"]["task"] = daemon_task(candidate, tray)
+        xml = candidate["state"]["task"]["xml"]
+        variants = [
+            ("empty triggers", xml.replace("<Principals>", "<Triggers/><Principals>"), None),
+            ("elevated", xml.replace("LeastPrivilege", "HighestAvailable"), "RunLevel"),
+            ("password logon", xml.replace("InteractiveToken", "Password"), "LogonType"),
+            ("missing logon type", xml.replace("<LogonType>InteractiveToken</LogonType>", ""), "LogonType"),
+            ("logon trigger", xml.replace("<Principals>", "<Triggers><LogonTrigger/></Triggers><Principals>"),
+             "unexpected triggers"),
+            ("wrong principal in XML", xml.replace(candidate["host"]["profileSid"], candidate["host"]["collectorSid"]),
+             "another principal"),
+            ("wrong action context", xml.replace('Context="Backstage"', 'Context="Different"'), "another principal"),
+        ]
+        for variant, changed_xml, error in variants:
+            with self.subTest(variant=variant):
+                candidate["state"]["task"]["xml"] = changed_xml
+                for mode, before, after in (("installed", baseline(), candidate),
+                                            ("repair", candidate, as_stage(candidate, "repaired", 2))):
+                    trial = compare(before, after, options(mode, task=True))
+                    if error is None:
+                        self.assertTrue(trial["ok"], trial["error"])
+                    else:
+                        self.assertFalse(trial["ok"], mode)
+                        self.assertIn(error, trial["error"])
 
     def test_reject_different_host_missing_field_and_unobserved_child_flag(self):
         before = baseline()
