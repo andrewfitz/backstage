@@ -72,5 +72,7 @@ foreground transitions.
 Only keyboard messages delivered to the fixture's own window populate its
 evidence. Each `key_edge` row identifies a down or up without recording key
 codes. The `done` row carries the fixture's exact accumulated character text,
-its key-down and key-up counts, and its completed attempt count. An empty
-fixture is reported as `"text":""` with both counts zero.
+its key-down and key-up counts, and its completed attempt count. The fixture
+records only the E8 alphabet (`asdfjkl`). A character outside that alphabet
+fails the trial without logging the character. The fixture accepts up to
+200 characters and 400 key edges per run. An empty fixture is reported as `"text":""` with both counts zero.

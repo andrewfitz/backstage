@@ -1,6 +1,7 @@
 use crate::commands::{Command, command};
 use crate::desktop::{require_active_desktop, require_interactive_user};
 use crate::protocol::{Config, Mode, config};
+use crate::test_input::{MAX_TEST_CHARACTERS, MAX_TEST_EDGES, test_character};
 use backstage_fixture_hook::FixtureHook;
 use serde_json::{Value, json};
 use std::cell::RefCell;
@@ -29,11 +30,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 #[derive(Default)]
 struct Occupancy {
-    text: Vec<u16>,
+    text: String,
     edges: Vec<(io::Result<i64>, bool)>,
     downs: usize,
     ups: usize,
-    overflow: bool,
+    failure: Option<&'static str>,
 }
 
 thread_local! {
@@ -53,10 +54,18 @@ unsafe extern "system" fn window_proc(
         }
         WM_CHAR => {
             OCCUPANCY.with_borrow_mut(|occupancy| {
-                if occupancy.text.len() == 4096 {
-                    occupancy.overflow = true;
-                } else {
-                    occupancy.text.push(wparam as u16);
+                if occupancy.failure.is_some() {
+                    return;
+                }
+                match test_character(wparam) {
+                    Some(character) if occupancy.text.len() < MAX_TEST_CHARACTERS => {
+                        occupancy.text.push(character);
+                    }
+                    Some(_) => occupancy.failure = Some("fixture text exceeded the test limit"),
+                    None => {
+                        occupancy.failure =
+                            Some("fixture received a character outside the test alphabet")
+                    }
                 }
             });
             0
@@ -64,6 +73,13 @@ unsafe extern "system" fn window_proc(
         WM_KEYDOWN | WM_KEYUP => {
             let down = message == WM_KEYDOWN;
             OCCUPANCY.with_borrow_mut(|occupancy| {
+                if occupancy.failure.is_some() {
+                    return;
+                }
+                if occupancy.downs + occupancy.ups == MAX_TEST_EDGES {
+                    occupancy.failure = Some("fixture key edges exceeded the test limit");
+                    return;
+                }
                 if down {
                     occupancy.downs += 1;
                 } else {
@@ -180,7 +196,12 @@ impl<'a> Evidence<'a> {
     }
 
     fn emit_edges(&self, out: &mut impl Write) -> io::Result<()> {
-        let edges = OCCUPANCY.with_borrow_mut(|occupancy| std::mem::take(&mut occupancy.edges));
+        let edges = OCCUPANCY.with_borrow_mut(|occupancy| {
+            if let Some(failure) = occupancy.failure {
+                return Err(io::Error::other(failure));
+            }
+            Ok(std::mem::take(&mut occupancy.edges))
+        })?;
         for (time, down) in edges {
             self.emit(out, "key_edge", time?, json!({ "down": down }))?;
         }
@@ -189,12 +210,11 @@ impl<'a> Evidence<'a> {
 
     fn done(&self, out: &mut impl Write, attempt_count: u32) -> io::Result<()> {
         let fields = OCCUPANCY.with_borrow(|occupancy| -> io::Result<_> {
-            if occupancy.overflow {
-                return Err(io::Error::other("fixture text exceeded the test limit"));
+            if let Some(failure) = occupancy.failure {
+                return Err(io::Error::other(failure));
             }
-            let text = String::from_utf16(&occupancy.text).map_err(io::Error::other)?;
             Ok(json!({
-                "text": text,
+                "text": occupancy.text,
                 "key_downs": occupancy.downs,
                 "key_ups": occupancy.ups,
                 "attempt_count": attempt_count,

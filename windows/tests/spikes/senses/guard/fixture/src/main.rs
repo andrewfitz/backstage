@@ -6,6 +6,8 @@ mod desktop;
 mod native;
 #[cfg(any(windows, test))]
 mod protocol;
+#[cfg(any(windows, test))]
+mod test_input;
 
 #[cfg(windows)]
 fn main() -> std::io::Result<()> {
