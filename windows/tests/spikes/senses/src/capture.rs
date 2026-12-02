@@ -423,13 +423,13 @@ pub fn run(
     }))?;
 
     desktop::wait_for_evidence(gate)?;
+    let current = BaselineObservation::read(fixture, window);
+    ensure!(
+        current.positive(fixture) == baseline.positive(fixture),
+        "fixture changed after capture setup: {}",
+        current.diagnostic()
+    );
     let _swatch = if scenario == "covered" {
-        let current = BaselineObservation::read(fixture, window);
-        ensure!(
-            current.positive(fixture) == baseline.positive(fixture),
-            "fixture changed before foreign overlap: {}",
-            current.diagnostic()
-        );
         let swatch = desktop::TestWindow::create(bounds, true)?;
         unsafe { DwmFlush()? };
         ensure!(
