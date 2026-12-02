@@ -11,6 +11,10 @@ param(
 $ErrorActionPreference = 'Stop'
 if ($env:OS -ne 'Windows_NT') { throw 'This check requires Windows.' }
 if ($BuildOnly -and $Conformance) { throw 'Select either BuildOnly or Conformance.' }
+if ($env:EnterpriseWDK -eq 'True') {
+    . (Join-Path $PSScriptRoot 'EwdkEnvironment.ps1')
+    Initialize-EwdkSdk -Architecture $Architecture
+}
 
 $windowsRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $repo = (Resolve-Path (Join-Path $windowsRoot '..')).Path

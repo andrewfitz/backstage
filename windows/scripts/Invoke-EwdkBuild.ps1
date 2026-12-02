@@ -25,6 +25,9 @@ function Assert-PeMachine([string]$Path, [uint16]$Machine) {
 }
 
 if ($env:OS -ne 'Windows_NT') { throw 'The EWDK build probe requires Windows.' }
+. (Join-Path $PSScriptRoot 'EwdkEnvironment.ps1')
+Initialize-EwdkSdk -Architecture $Architecture
+
 # The EWDK puts its target compiler before the native-host compiler on PATH.
 $compiler = (Get-Command cl.exe -CommandType Application | Select-Object -First 1).Source
 $rustup = (Get-Command rustup.exe -CommandType Application | Select-Object -First 1).Source
