@@ -7,6 +7,7 @@ use std::sync::{
     mpsc,
 };
 use std::thread::JoinHandle;
+use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::Accessibility::*;
 use windows_sys::Win32::UI::HiDpi::{
@@ -224,6 +225,59 @@ impl AppOwnership {
                     .collect())
             }
         }
+    }
+
+    /// Read the current placement of an exact, visible, uncloaked root window.
+    pub fn positioned_window(
+        &self,
+        handle: usize,
+        process: ProcessIdentity,
+    ) -> Result<Option<Window>, LaunchError> {
+        let hwnd = handle as HWND;
+        if !self.owns_window(handle, process)? || unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd {
+            return Ok(None);
+        }
+        let Some(owner) = window_owner(hwnd, None).filter(|owner| owner.process == process) else {
+            return Ok(None);
+        };
+        let window = WindowInfo::read(hwnd, owner)?.window;
+        if !window.visible
+            || window.minimized
+            || window.bounds.left >= window.bounds.right
+            || window.bounds.top >= window.bounds.bottom
+        {
+            return Ok(None);
+        }
+        let mut client = RECT::default();
+        checked(
+            unsafe { GetClientRect(hwnd, &mut client) },
+            "read window client rectangle",
+        )?;
+        if client.left >= client.right || client.top >= client.bottom {
+            return Ok(None);
+        }
+        let mut cloaked = 0u32;
+        let result = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED as u32,
+                (&mut cloaked as *mut u32).cast(),
+                size_of::<u32>() as u32,
+            )
+        };
+        if result < 0 {
+            return Err(LaunchError::System {
+                operation: "read window cloak state",
+                source: io::Error::from_raw_os_error(result),
+            });
+        }
+        if cloaked != 0
+            || window_owner(hwnd, None) != Some(owner)
+            || !self.owns_window(handle, process)?
+        {
+            return Ok(None);
+        }
+        Ok(Some(window))
     }
 
     pub fn owns_process(&self, process: ProcessIdentity) -> Result<bool, LaunchError> {
