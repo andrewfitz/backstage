@@ -36,7 +36,8 @@ use windows_sys::Win32::{
     },
     UI::{
         HiDpi::{GetProcessDpiAwareness, PROCESS_DPI_AWARENESS},
-        WindowsAndMessaging::{EnumWindows, GW_OWNER, GetWindow, IsWindowVisible},
+        Input::KeyboardAndMouse::IsWindowEnabled,
+        WindowsAndMessaging::{EnumWindows, GW_ENABLEDPOPUP, GW_OWNER, GetWindow, IsWindowVisible},
     },
 };
 
@@ -44,8 +45,8 @@ use super::{DisplayApp, DisplayBackend, NativeApp, launch_error};
 use crate::{
     error,
     parity::{
-        AppFacts, AutoSendDecision, AutoSendFacts, AutoSendTrigger, SendDecision, SendFacts,
-        Windows, assess_send, decide_auto_send,
+        AppFacts, AutoSendDecision, AutoSendFacts, SendDecision, SendFacts, Windows, assess_send,
+        decide_auto_send,
     },
 };
 
@@ -132,6 +133,7 @@ impl DisplayBackend {
         context: &OperationContext,
     ) -> BackendResult<Option<AppTarget>> {
         let mut state = self.state()?;
+        let automatic = matches!(policy, SendPolicy::Automatic(_));
         let prepared = AdoptedWindow::prepare(hwnd).map_err(launch_error)?;
         let id = ProcessIdentity {
             pid: prepared.identity().pid,
@@ -140,7 +142,16 @@ impl DisplayBackend {
         if matches!(policy, SendPolicy::Explicit { expected, .. } if expected != id) {
             return Err(BackendError::new("the selected window has changed"));
         }
-        if matches!(policy, SendPolicy::Automatic(_)) && state.apps.contains_key(&id) {
+        let mut managed = state.apps.contains_key(&id);
+        for app in state.apps.values() {
+            if managed {
+                break;
+            }
+            if let NativeApp::Job(process) = &app.native {
+                managed = process.pids().map_err(launch_error)?.contains(&id.pid);
+            }
+        }
+        if automatic && managed {
             return Ok(None);
         }
         let executable = process_image(id.pid).map_err(launch_error)?;
@@ -165,9 +176,11 @@ impl DisplayBackend {
                 && self.host.health()?.allows_pixels(),
             audio_available: self.host.audio_available(),
             live: true,
-            managed: state.apps.keys().any(|app| app.pid == id.pid),
+            managed,
             on_other_backstage_display: user_monitor.is_none(),
-            windows: if user_monitor.is_some_and(|monitor| covers(window.bounds, monitor)) {
+            windows: if automatic && has_open_dialog(hwnd) {
+                Windows::OwnedDialog
+            } else if user_monitor.is_some_and(|monitor| covers(window.bounds, monitor)) {
                 Windows::ExclusiveFullScreen
             } else {
                 Windows::Open
@@ -183,11 +196,8 @@ impl DisplayBackend {
                     .as_secs();
                 let facts = AutoSendFacts {
                     send: facts,
-                    trigger: AutoSendTrigger::AlreadyRunning,
                     show_exempt: exempt,
                     agent_launch_pending: false,
-                    own_relaunch_pending: false,
-                    can_relaunch_safely: false,
                     send_busy: false,
                     queued_at: None,
                     monotonic_now: self.started.elapsed().as_secs(),
@@ -220,6 +230,10 @@ impl DisplayBackend {
         let owner = AppOwner::User;
         let (slot, monitor) = self.reserve(&mut state, None, context, &owner)?;
         let mut audio = self.host.mute(id, &[id.pid])?;
+        if automatic && has_open_dialog(hwnd) {
+            audio.release().map_err(launch_error)?;
+            return Ok(None);
+        }
         let native = match UserWindow::send(&self.home, prepared, monitor) {
             Ok(window) => window,
             Err(failure) => {
@@ -308,6 +322,15 @@ impl DisplayBackend {
             .push((app, Instant::now() + VISIBLE_LAUNCH_EXEMPTION));
         Ok(())
     }
+}
+
+fn has_open_dialog(hwnd: usize) -> bool {
+    let hwnd = hwnd as HWND;
+    if unsafe { IsWindowEnabled(hwnd) } == 0 {
+        return true;
+    }
+    let popup = unsafe { GetWindow(hwnd, GW_ENABLEDPOPUP) };
+    popup.is_null() || (popup != hwnd && unsafe { IsWindowVisible(popup) } != 0)
 }
 
 unsafe extern "system" fn visit_user_window(hwnd: HWND, state: LPARAM) -> i32 {
@@ -444,6 +467,15 @@ struct UserWindowJournal {
     hidden: bool,
 }
 
+impl UserWindowJournal {
+    fn record_hidden(&mut self, path: &Path, hidden: bool) -> io::Result<()> {
+        let updated = Self { hidden, ..*self };
+        write_json(path, &updated)?;
+        *self = updated;
+        Ok(())
+    }
+}
+
 pub(super) struct UserWindow {
     window: AdoptedWindow,
     journal: PathBuf,
@@ -512,13 +544,15 @@ impl UserWindow {
 
     pub(super) fn set_visible(&mut self, visible: bool) -> BackendResult<()> {
         if !visible && !self.current.hidden {
-            self.current.hidden = true;
-            write_json(&self.journal, &self.current).map_err(error)?;
+            self.current
+                .record_hidden(&self.journal, true)
+                .map_err(error)?;
         }
         self.window.set_visible(visible).map_err(launch_error)?;
         if visible && self.current.hidden {
-            self.current.hidden = false;
-            write_json(&self.journal, &self.current).map_err(error)?;
+            self.current
+                .record_hidden(&self.journal, false)
+                .map_err(error)?;
         }
         Ok(())
     }
@@ -581,4 +615,51 @@ fn covers(window: Monitor, output: Monitor) -> bool {
         && window.right >= output.right
         && window.top <= output.top
         && window.bottom >= output.bottom
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_visibility_journal_write_does_not_mark_the_window_hidden() {
+        let directory = tempfile::tempdir().unwrap();
+        let blocked_parent = directory.path().join("file");
+        fs::write(&blocked_parent, b"not a directory").unwrap();
+        let original = WindowRestore {
+            hwnd: 10,
+            process: backstage_launch::ProcessIdentity {
+                pid: 42,
+                created_at: 100,
+            },
+            thread: 20,
+            bounds: Monitor {
+                left: 0,
+                top: 0,
+                right: 50,
+                bottom: 50,
+            },
+            ex_style: 0,
+        };
+        let mut record = UserWindowJournal {
+            before: original,
+            written: original,
+            hidden: false,
+        };
+        assert!(
+            record
+                .record_hidden(&blocked_parent.join("window.json"), true)
+                .is_err()
+        );
+        assert!(!record.hidden);
+        let available = directory.path().join("window.json");
+        record.record_hidden(&available, true).unwrap();
+        assert!(record.hidden);
+        assert!(
+            read_json::<UserWindowJournal>(&available)
+                .unwrap()
+                .unwrap()
+                .hidden
+        );
+    }
 }

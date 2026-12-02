@@ -36,6 +36,7 @@ pub enum SendRefusal {
     WindowQueryFailed,
     NoOpenWindow,
     ExclusiveFullScreen,
+    WindowHasDialog,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +58,7 @@ pub enum Windows {
     NoOpenWindow,
     Open,
     ExclusiveFullScreen,
+    OwnedDialog,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -205,6 +207,7 @@ pub fn assess_send(facts: &SendFacts<'_>, confirmed: bool) -> SendDecision {
             Windows::Unavailable => Some(SendRefusal::WindowQueryFailed),
             Windows::NoOpenWindow => Some(SendRefusal::NoOpenWindow),
             Windows::ExclusiveFullScreen => Some(SendRefusal::ExclusiveFullScreen),
+            Windows::OwnedDialog => Some(SendRefusal::WindowHasDialog),
             Windows::Open => None,
         }
     };
@@ -218,22 +221,11 @@ pub fn assess_send(facts: &SendFacts<'_>, confirmed: bool) -> SendDecision {
     SendDecision::Send
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AutoSendTrigger {
-    FreshLaunch,
-    AlreadyRunning,
-}
-
 #[derive(Clone, Copy, Debug)]
 pub struct AutoSendFacts<'a> {
     pub send: SendFacts<'a>,
-    pub trigger: AutoSendTrigger,
     pub show_exempt: bool,
     pub agent_launch_pending: bool,
-    pub own_relaunch_pending: bool,
-    /// A launch is only eligible for relaunch if its launch context can be
-    /// preserved and the runtime has established that it is safe to restart.
-    pub can_relaunch_safely: bool,
     pub send_busy: bool,
     /// Monotonic timestamps for retrying an already queued send.
     pub queued_at: Option<u64>,
@@ -245,7 +237,6 @@ pub enum AutoSendDecision {
     Ignore,
     Wait,
     SendAsIs,
-    RelaunchHidden,
 }
 
 pub const AUTO_SEND_WINDOW_TIMEOUT_SECS: u64 = 30;
@@ -277,48 +268,27 @@ pub fn decide_auto_send(
 
     if facts.show_exempt
         || facts.agent_launch_pending
-        || facts.own_relaunch_pending
         || facts.queued_at.is_some_and(|queued_at| {
             facts.monotonic_now.saturating_sub(queued_at) > AUTO_SEND_WINDOW_TIMEOUT_SECS
         })
     {
         return AutoSendDecision::Ignore;
     }
-    let decision = assess_send(send, rule.confirmed);
-    if matches!(
-        decision,
-        SendDecision::Refuse(
-            SendRefusal::DisplayUnavailable
-                | SendRefusal::AudioUnavailable
-                | SendRefusal::ProcessGone
-                | SendRefusal::UnverifiedImage
-                | SendRefusal::WindowsSystemApp
-                | SendRefusal::Backstage
-                | SendRefusal::Elevated
-                | SendRefusal::AlreadyManaged
-                | SendRefusal::OtherBackstageDisplay
-        )
-    ) || (!rule.confirmed && send_caution(&send.app).is_some())
-    {
+    if !rule.confirmed && send_caution(&send.app).is_some() {
         return AutoSendDecision::Ignore;
     }
-    if facts.send_busy {
-        return AutoSendDecision::Wait;
-    }
-    if rule.relaunch
-        && facts.trigger == AutoSendTrigger::FreshLaunch
-        && facts.can_relaunch_safely
-        && facts.queued_at.is_none()
-        && matches!(send.windows, Windows::Open | Windows::NoOpenWindow)
-    {
-        return AutoSendDecision::RelaunchHidden;
-    }
-    match decision {
+
+    // Windows can move the current window in place. A persisted relaunch
+    // preference does not establish that the application's state can survive
+    // a restart.
+    match assess_send(send, rule.confirmed) {
+        SendDecision::Send if facts.send_busy => AutoSendDecision::Wait,
         SendDecision::Send => AutoSendDecision::SendAsIs,
         SendDecision::Refuse(
             SendRefusal::WindowQueryFailed
             | SendRefusal::NoOpenWindow
-            | SendRefusal::ExclusiveFullScreen,
+            | SendRefusal::ExclusiveFullScreen
+            | SendRefusal::WindowHasDialog,
         ) => AutoSendDecision::Wait,
         _ => AutoSendDecision::Ignore,
     }
@@ -372,48 +342,143 @@ mod tests {
         );
     }
 
-    #[test]
-    fn an_existing_editor_is_sent_as_is_and_a_fresh_editor_can_relaunch() {
-        let rules = [AutoSendRule {
+    fn editor_rule() -> AutoSendRule {
+        AutoSendRule {
             target: AutoSendTarget::Exe(r"c:/EDITORS/editor.exe".into()),
             relaunch: true,
             confirmed: false,
             expires_at: Some(100),
-        }];
-        let mut facts = AutoSendFacts {
+        }
+    }
+
+    fn auto_send_facts() -> AutoSendFacts<'static> {
+        AutoSendFacts {
             send: send_facts(r"\\?\C:\Editors\Editor.exe"),
-            trigger: AutoSendTrigger::AlreadyRunning,
             show_exempt: false,
             agent_launch_pending: false,
-            own_relaunch_pending: false,
-            can_relaunch_safely: true,
             send_busy: false,
             queued_at: None,
             monotonic_now: 0,
-        };
+        }
+    }
+
+    #[test]
+    fn relaunch_intent_only_sends_the_current_window_in_place() {
+        let mut rule = editor_rule();
+        for relaunch in [true, false] {
+            rule.relaunch = relaunch;
+            let rules = std::slice::from_ref(&rule);
+            let mut facts = auto_send_facts();
+            assert_eq!(
+                decide_auto_send(&facts, rules, 99),
+                AutoSendDecision::SendAsIs
+            );
+
+            facts.send.windows = Windows::NoOpenWindow;
+            assert_eq!(decide_auto_send(&facts, rules, 99), AutoSendDecision::Wait);
+            facts.queued_at = Some(0);
+            facts.send.windows = Windows::Open;
+            assert_eq!(
+                decide_auto_send(&facts, rules, 99),
+                AutoSendDecision::SendAsIs
+            );
+        }
+    }
+
+    #[test]
+    fn relaunch_intent_waits_for_an_owned_dialog_to_close() {
+        let rules = [editor_rule()];
+        let mut facts = auto_send_facts();
+        facts.send.windows = Windows::OwnedDialog;
+        assert_eq!(decide_auto_send(&facts, &rules, 99), AutoSendDecision::Wait);
+
+        facts.queued_at = Some(0);
+        facts.monotonic_now = 1;
+        assert_eq!(decide_auto_send(&facts, &rules, 99), AutoSendDecision::Wait);
+        facts.send.windows = Windows::Open;
         assert_eq!(
             decide_auto_send(&facts, &rules, 99),
             AutoSendDecision::SendAsIs
         );
+    }
+
+    #[test]
+    fn relaunch_intent_respects_exemptions_ownership_and_expiration() {
+        let rules = [editor_rule()];
+        let facts = auto_send_facts();
         assert_eq!(
             decide_auto_send(&facts, &rules, 100),
             AutoSendDecision::Ignore
         );
-        facts.trigger = AutoSendTrigger::FreshLaunch;
-        assert_eq!(
-            decide_auto_send(&facts, &rules, 99),
-            AutoSendDecision::RelaunchHidden
-        );
-        facts.agent_launch_pending = true;
-        assert_eq!(
-            decide_auto_send(&facts, &rules, 99),
-            AutoSendDecision::Ignore
-        );
-        facts.agent_launch_pending = false;
-        facts.send.windows = Windows::NoOpenWindow;
-        facts.queued_at = Some(0);
+        for exempt in [
+            AutoSendFacts {
+                show_exempt: true,
+                ..facts
+            },
+            AutoSendFacts {
+                agent_launch_pending: true,
+                ..facts
+            },
+        ] {
+            assert_eq!(
+                decide_auto_send(&exempt, &rules, 99),
+                AutoSendDecision::Ignore
+            );
+        }
+        for send in [
+            SendFacts {
+                managed: true,
+                ..facts.send
+            },
+            SendFacts {
+                on_other_backstage_display: true,
+                ..facts.send
+            },
+            SendFacts {
+                display_available: false,
+                ..facts.send
+            },
+            SendFacts {
+                audio_available: false,
+                ..facts.send
+            },
+        ] {
+            let denied = AutoSendFacts {
+                send,
+                send_busy: true,
+                ..facts
+            };
+            assert_eq!(
+                decide_auto_send(&denied, &rules, 99),
+                AutoSendDecision::Ignore
+            );
+        }
+    }
+
+    #[test]
+    fn relaunch_intent_respects_transient_refusals_and_retry_deadline() {
+        let rules = [editor_rule()];
+        let mut facts = auto_send_facts();
+        facts.queued_at = Some(10);
+        facts.monotonic_now = 10 + AUTO_SEND_WINDOW_TIMEOUT_SECS;
+        for windows in [
+            Windows::Unavailable,
+            Windows::NoOpenWindow,
+            Windows::ExclusiveFullScreen,
+        ] {
+            facts.send.windows = windows;
+            assert_eq!(decide_auto_send(&facts, &rules, 99), AutoSendDecision::Wait);
+        }
+        facts.send.windows = Windows::Open;
+        facts.send_busy = true;
         assert_eq!(decide_auto_send(&facts, &rules, 99), AutoSendDecision::Wait);
-        facts.monotonic_now = 31;
+        facts.send_busy = false;
+        assert_eq!(
+            decide_auto_send(&facts, &rules, 99),
+            AutoSendDecision::SendAsIs
+        );
+
+        facts.monotonic_now += 1;
         assert_eq!(
             decide_auto_send(&facts, &rules, 99),
             AutoSendDecision::Ignore
