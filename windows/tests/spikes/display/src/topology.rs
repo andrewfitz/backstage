@@ -75,6 +75,28 @@ impl Snapshot {
         Ok(())
     }
 
+    pub fn can_persist(&self, saved: &Self, saved_baseline: &Self, instance: &str) -> bool {
+        self.originals(instance) == saved.originals(instance)
+            && saved.originals(instance) == saved_baseline.originals(instance)
+    }
+
+    pub fn check_restored(
+        &self,
+        saved: &Self,
+        baseline: &Self,
+        saved_baseline: &Self,
+    ) -> Result<()> {
+        ensure!(
+            self == baseline,
+            "Original active CCD topology did not return"
+        );
+        ensure!(
+            saved == saved_baseline,
+            "Original saved CCD topology did not return"
+        );
+        Ok(())
+    }
+
     pub fn layout_target(&self, instance: &str) -> Result<&Path> {
         let mut hidden = self
             .paths
@@ -212,5 +234,48 @@ mod tests {
         assert!(one_pixel.contains(&(200, -79)));
         assert!(!one_pixel.contains(&(100, 79)));
         assert!(candidates(hidden.bounds, &[&primary, &neighbor], 101).is_empty());
+    }
+
+    #[test]
+    fn persistence_requires_saved_console_paths_to_match_both_observations() {
+        let active = Snapshot {
+            paths: vec![
+                path("real", 1, 1, 0, 0),
+                path("real", 2, 2, 1920, 0),
+                path("probe", 3, 3, -100, 0),
+            ],
+        };
+        let mut saved_baseline = Snapshot {
+            paths: active.paths[..2].to_vec(),
+        };
+        let mut saved_at_write = saved_baseline.clone();
+        saved_at_write.paths.push(path("probe", 3, 3, -100, 79));
+        assert!(active.can_persist(&saved_at_write, &saved_baseline, "probe"));
+
+        saved_baseline.paths[1].bounds.x = 1600;
+        assert!(!active.can_persist(&saved_at_write, &saved_baseline, "probe"));
+        saved_at_write.paths[1].bounds.x = 1600;
+        assert!(!active.can_persist(&saved_at_write, &saved_baseline, "probe"));
+
+        saved_baseline.paths[1].bounds.x = 1920;
+        saved_at_write.paths[1].bounds.x = 1920;
+        saved_at_write.paths[1].mode = serde_json::json!({"refresh":[120, 1]});
+        assert!(!active.can_persist(&saved_at_write, &saved_baseline, "probe"));
+    }
+
+    #[test]
+    fn cleanup_requires_exact_active_and_saved_baselines_independently() {
+        let active = Snapshot {
+            paths: vec![path("real", 1, 1, 0, 0), path("real", 2, 2, 1920, 0)],
+        };
+        let mut saved = active.clone();
+        saved.paths[1].bounds.x = 1600;
+        assert!(active.check_restored(&saved, &active, &saved).is_ok());
+        assert!(active.check_restored(&active, &active, &saved).is_err());
+        assert!(saved.check_restored(&saved, &active, &saved).is_err());
+
+        let mut stale = saved.clone();
+        stale.paths.push(path("probe", 3, 3, -100, 0));
+        assert!(active.check_restored(&stale, &active, &saved).is_err());
     }
 }

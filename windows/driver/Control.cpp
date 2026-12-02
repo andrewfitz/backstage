@@ -10,6 +10,7 @@ constexpr GUID ControlInterface{
     0x75af3b33, 0x656e, 0x4d8b, {0xb7, 0x0a, 0x2b, 0x58, 0xb9, 0x3e, 0xbb, 0x38}
 };
 using backstage::ControlIdentity;
+using backstage::ControlAdmission;
 using backstage::ControlSlot;
 using backstage::SameControlIdentity;
 using backstage::SlotPhase;
@@ -29,7 +30,8 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DepartureContext, GetDepartureContext)
 
 struct ControlState {
     SRWLOCK lock;
-    bool running;
+    CONDITION_VARIABLE inlineDrained;
+    ControlAdmission admission;
     ControlSlot slots[BSD_MAX_SLOTS];
     WDFWORKITEM departures[BSD_MAX_SLOTS];
     WDFTIMER timer;
@@ -48,6 +50,20 @@ public:
 private:
     SRWLOCK& lock_;
 };
+
+template <typename Callback>
+NTSTATUS ExecuteInline(ControlLock& lock, ControlState& control, bool& admitted, Callback callback)
+{
+    uint64_t entered = control.admission.BeginInline();
+    lock.Release();
+    NTSTATUS status = callback();
+    lock.Acquire();
+    admitted = control.admission.FinishInline(entered);
+    if (control.admission.inlineCount == 0) {
+        WakeAllConditionVariable(&control.inlineDrained);
+    }
+    return status;
+}
 
 bool IsInteractive(HANDLE token)
 {
@@ -152,7 +168,7 @@ void ScheduleExpiredSlots(ControlState& control, uint32_t active, uint64_t now)
     for (size_t index = 0; index < BSD_MAX_SLOTS; ++index) {
         auto& slot = control.slots[index];
         slot.ObserveConsole(active, now);
-        if (control.running && slot.BeginExpiredDeparture(now)) {
+        if (control.admission.running && slot.BeginExpiredDeparture(now)) {
             WdfWorkItemEnqueue(control.departures[index]);
         }
     }
@@ -166,7 +182,7 @@ void DepartExpiredMonitor(WDFWORKITEM workItem)
 
     {
         ControlLock lock(control.lock);
-        if (!control.running) {
+        if (!control.admission.running) {
             // A suspend raced with the enqueue. A restart can retry this slot.
             control.slots[index].FinishDeparture(false);
             return;
@@ -257,14 +273,17 @@ NTSTATUS SlotControl(WDFDEVICE device, ControlLock& lock, ControlState& control,
             return status;
         }
         slot.BeginArrival(mode, lease, file, caller);
-        lock.Release();
-        status = BsdMonitorPlug(device, mode);
-        lock.Acquire();
+        bool admitted = false;
+        status = ExecuteInline(lock, control, admitted, [&] { return BsdMonitorPlug(device, mode); });
 
         active = WTSGetActiveConsoleSessionId();
         now = GetTickCount64();
         slot.ObserveConsole(active, now);
-        bool publishLease = slot.FinishArrival(NT_SUCCESS(status));
+        bool publishLease = slot.FinishArrival(NT_SUCCESS(status), admitted, now);
+        if (!admitted) {
+            ScheduleExpiredSlots(control, active, now);
+            return STATUS_DEVICE_NOT_READY;
+        }
         if (!NT_SUCCESS(status)) {
             return status;
         }
@@ -314,12 +333,13 @@ NTSTATUS SlotControl(WDFDEVICE device, ControlLock& lock, ControlState& control,
     }
 
     slot.phase = SlotPhase::Departing;
-    lock.Release();
-    NTSTATUS status = BsdMonitorUnplug(device, static_cast<uint32_t>(index + 1));
-    lock.Acquire();
+    bool admitted = false;
+    NTSTATUS status = ExecuteInline(lock, control, admitted, [&] {
+        return BsdMonitorUnplug(device, static_cast<uint32_t>(index + 1));
+    });
     slot.FinishDeparture(NT_SUCCESS(status) || status == STATUS_NOT_FOUND);
     ScheduleExpiredSlots(control, WTSGetActiveConsoleSessionId(), GetTickCount64());
-    return status;
+    return admitted ? status : STATUS_DEVICE_NOT_READY;
 }
 
 NTSTATUS Dispatch(WDFDEVICE device, ControlLock& lock, ControlState& control, WDFREQUEST request,
@@ -328,7 +348,7 @@ NTSTATUS Dispatch(WDFDEVICE device, ControlLock& lock, ControlState& control, WD
     if (client.closed) {
         return STATUS_FILE_CLOSED;
     }
-    if (!control.running) {
+    if (!control.admission.running) {
         return STATUS_DEVICE_NOT_READY;
     }
     if (code == IOCTL_BSD_GET_VERSION) {
@@ -451,6 +471,7 @@ NTSTATUS BsdControlInitialize(WDFDEVICE device)
         return status;
     }
     InitializeSRWLock(&control->lock);
+    InitializeConditionVariable(&control->inlineDrained);
 
     for (size_t index = 0; index < BSD_MAX_SLOTS; ++index) {
         WDF_WORKITEM_CONFIG workConfig;
@@ -482,24 +503,29 @@ NTSTATUS BsdControlStart(WDFDEVICE device)
 {
     auto& control = *GetControlState(device);
     ControlLock lock(control.lock);
-    control.running = true;
+    if (!control.admission.Open()) {
+        return control.admission.removed ? STATUS_DEVICE_REMOVED : STATUS_DEVICE_NOT_READY;
+    }
     ScheduleExpiredSlots(control, WTSGetActiveConsoleSessionId(), GetTickCount64());
     WdfTimerStart(control.timer, WDF_REL_TIMEOUT_IN_MS(1000));
     return STATUS_SUCCESS;
 }
 
-void BsdControlCloseAdmission(WDFDEVICE device)
+void BsdControlSurpriseRemoval(WDFDEVICE device)
 {
     if (auto* control = GetControlState(device)) {
         ControlLock lock(control->lock);
-        control->running = false;
+        control->admission.Remove();
     }
 }
 
 NTSTATUS BsdControlStop(WDFDEVICE device)
 {
     auto& control = *GetControlState(device);
-    BsdControlCloseAdmission(device);
+    {
+        ControlLock lock(control.lock);
+        control.admission.Close();
+    }
 
     // Self-managed I/O stops before D0 exit. The WDFDEVICE parents these
     // objects. Stop the timer and drain their callbacks before the class
@@ -508,6 +534,11 @@ NTSTATUS BsdControlStop(WDFDEVICE device)
     WdfTimerStop(control.timer, TRUE);
     for (auto workItem : control.departures) {
         WdfWorkItemFlush(workItem);
+    }
+    ControlLock lock(control.lock);
+    while (control.admission.inlineCount != 0) {
+        // The wait releases the control lock so admitted requests can finish.
+        SleepConditionVariableSRW(&control.inlineDrained, &control.lock, INFINITE, 0);
     }
     return STATUS_SUCCESS;
 }

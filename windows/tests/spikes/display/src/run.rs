@@ -1,6 +1,6 @@
 use crate::device::{Device, DevicePin, GuestPin, Handle, Lease, Plug, Session, SlotState};
 use crate::topology::Snapshot;
-use crate::windows_topology::{Config, save_smallest_edge, scale};
+use crate::windows_topology::{Config, place_smallest_edge, scale};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -99,6 +99,7 @@ struct OwnerArgs {
     pin: DevicePin,
     plug: Plug,
     baseline: Snapshot,
+    saved_baseline: Snapshot,
 }
 
 fn check_baseline(baseline: &Snapshot, pin: &DevicePin) -> Result<()> {
@@ -137,7 +138,9 @@ fn owner_worker() -> Result<()> {
     check_baseline(&args.baseline, &args.pin)?;
     let console = require_console_driver(&device)?;
     ensure!(
-        all_free(&device)? && snapshot()? == args.baseline,
+        all_free(&device)?
+            && snapshot()? == args.baseline
+            && Config::saved()?.snapshot()? == args.saved_baseline,
         "Slot or topology changed before PLUG"
     );
     let lease = device.plug(args.plug)?;
@@ -240,17 +243,28 @@ impl Drop for Owner {
 
 fn wait_for_originals(device: &Device, args: &OwnerArgs) -> Result<()> {
     let mut last = None;
+    let mut last_saved = None;
+    let mut last_difference = None;
     let restored = poll(Duration::from_secs(u64::from(DRIVER_LINGER) + 8), || {
         let current = snapshot()?;
-        let matches = current == args.baseline && all_free(device)?;
+        let saved = Config::saved()?.snapshot()?;
+        let difference = current
+            .check_restored(&saved, &args.baseline, &args.saved_baseline)
+            .err();
+        let matches = difference.is_none() && all_free(device)?;
         last = Some(current);
+        last_saved = Some(saved);
+        last_difference = difference;
         Ok(matches.then_some(()))
     });
     emit(
         "cleanup",
-        json!({"snapshot":last, "driver":device.state()?}),
+        json!({"snapshot":last, "savedSnapshot":last_saved, "driver":device.state()?}),
     )?;
-    restored?.context("The original console topology or free driver state did not return")
+    if restored?.is_some() {
+        return Ok(());
+    }
+    Err(last_difference.unwrap_or_else(|| anyhow::anyhow!("Free driver state did not return")))
 }
 
 fn observe_default(args: &OwnerArgs) -> Result<Snapshot> {
@@ -279,7 +293,12 @@ fn observe_default(args: &OwnerArgs) -> Result<Snapshot> {
     Ok(observed)
 }
 
-fn observe_layout(args: &OwnerArgs, observed: &Snapshot) -> Result<Option<Snapshot>> {
+struct ObservedPlacement {
+    active: Snapshot,
+    persisted: bool,
+}
+
+fn observe_layout(args: &OwnerArgs, observed: &Snapshot) -> Result<Option<ObservedPlacement>> {
     let instance = &args.pin.instance;
     let hidden = match observed.layout_target(instance) {
         Ok(path) => path,
@@ -299,7 +318,7 @@ fn observe_layout(args: &OwnerArgs, observed: &Snapshot) -> Result<Option<Snapsh
         "default-scale",
         json!({"requested":args.plug.scale_percent, "actual":default_scale}),
     )?;
-    let (shared, position) = save_smallest_edge(observed, instance)?;
+    let placement = place_smallest_edge(observed, &args.saved_baseline, instance)?;
     let wait_placed = poll(DISPLAY_WAIT, || {
         let current = snapshot()?;
         current.check_originals(&args.baseline, instance)?;
@@ -307,7 +326,7 @@ fn observe_layout(args: &OwnerArgs, observed: &Snapshot) -> Result<Option<Snapsh
             .layout_target(instance)
             .is_ok_and(|path| {
                 path.monitor_path == hidden.monitor_path
-                    && (path.bounds.x, path.bounds.y) == position
+                    && (path.bounds.x, path.bounds.y) == placement.position
                     && (path.bounds.width, path.bounds.height)
                         == (hidden.bounds.width, hidden.bounds.height)
                     && path.mode == hidden.mode
@@ -316,18 +335,37 @@ fn observe_layout(args: &OwnerArgs, observed: &Snapshot) -> Result<Option<Snapsh
     })?
     .context("The hidden target did not take the validated placement")?;
     let saved = Config::saved()?.snapshot()?;
-    saved.check_originals(&args.baseline, instance)?;
-    let saved_hidden = saved.layout_target(instance)?;
-    ensure!(
-        saved_hidden.monitor_path == hidden.monitor_path
-            && (saved_hidden.bounds.x, saved_hidden.bounds.y) == position,
-        "CCD database did not save the hidden display position"
-    );
+    if placement.persisted {
+        saved.check_originals(&args.saved_baseline, instance)?;
+        let saved_hidden = saved.layout_target(instance)?;
+        ensure!(
+            saved_hidden.monitor_path == hidden.monitor_path
+                && (saved_hidden.bounds.x, saved_hidden.bounds.y) == placement.position,
+            "CCD database did not save the hidden display position"
+        );
+    } else {
+        ensure!(
+            saved == placement.saved_before_write,
+            "Temporary placement changed the saved CCD topology"
+        );
+    }
     emit(
-        "saved-layout",
-        json!({"edgePixels":shared, "active":wait_placed, "saved":saved}),
+        if placement.persisted {
+            "saved-layout"
+        } else {
+            "temporary-layout"
+        },
+        json!({
+            "edgePixels":placement.shared,
+            "persisted":placement.persisted,
+            "active":wait_placed,
+            "saved":saved,
+        }),
     )?;
-    Ok(Some(wait_placed))
+    Ok(Some(ObservedPlacement {
+        active: wait_placed,
+        persisted: placement.persisted,
+    }))
 }
 
 fn exercise(inspector: &Device, args: &OwnerArgs) -> Result<()> {
@@ -372,7 +410,7 @@ fn exercise(inspector: &Device, args: &OwnerArgs) -> Result<()> {
     )?;
     if let Some(placed) = &layout {
         ensure!(
-            snapshot()? == *placed,
+            snapshot()? == placed.active,
             "Claim changed the active monitor layout"
         );
     }
@@ -391,7 +429,9 @@ fn exercise(inspector: &Device, args: &OwnerArgs) -> Result<()> {
     let expiration_owner = Device::open(&args.pin, true)?;
     require_console_driver(&expiration_owner)?;
     ensure!(
-        snapshot()? == args.baseline && all_free(inspector)?,
+        snapshot()? == args.baseline
+            && Config::saved()?.snapshot()? == args.saved_baseline
+            && all_free(inspector)?,
         "Slot or topology changed before replug"
     );
     let _lease = expiration_owner.plug(args.plug)?;
@@ -403,9 +443,10 @@ fn exercise(inspector: &Device, args: &OwnerArgs) -> Result<()> {
             || replugged.layout_target(&args.pin.instance).is_ok(),
         "The replug topology did not create a dedicated extended display"
     );
-    if let Some(placed) = &layout {
+    let persisted = layout.as_ref().filter(|placed| placed.persisted);
+    if let Some(placed) = persisted {
         let hidden = replugged.layout_target(&args.pin.instance)?;
-        let original = placed.layout_target(&args.pin.instance)?;
+        let original = placed.active.layout_target(&args.pin.instance)?;
         ensure!(
             hidden.monitor_path == original.monitor_path && hidden.bounds == original.bounds,
             "Windows did not restore the saved hidden display after replug"
@@ -413,7 +454,7 @@ fn exercise(inspector: &Device, args: &OwnerArgs) -> Result<()> {
     }
     emit(
         "replugged",
-        json!({"snapshot":replugged, "restoredSavedPlacement":layout.is_some()}),
+        json!({"snapshot":replugged, "restoredSavedPlacement":persisted.is_some()}),
     )?;
     expiration_owner.linger(args.plug, EXPIRY_LINGER)?;
     drop(expiration_owner);
@@ -479,6 +520,28 @@ pub fn execute() -> Result<()> {
             };
             crate::root_node::exercise(mode, &guest, directory.as_ref(), package)
         }
+        [mode, name, guid, mac] if mode == "console-topology" => {
+            let guest = GuestPin {
+                name: name.clone(),
+                machine_guid: guid.clone(),
+                mac: mac.clone(),
+            };
+            guest.verify()?;
+            Session::read()?.require_console()?;
+            let _lock = ExperimentLock::acquire()?;
+            let active = snapshot()?;
+            let saved = Config::saved()?.snapshot()?;
+            ensure!(
+                !active.paths.is_empty() && !saved.paths.is_empty(),
+                "Console topology evidence requires active and saved paths"
+            );
+            ensure!(
+                snapshot()? == active && Config::saved()?.snapshot()? == saved,
+                "Console topology changed while collecting evidence"
+            );
+            Session::read()?.require_console()?;
+            emit("console-topology", json!({"active":active,"saved":saved}))
+        }
         [mode, name, guid, mac] if mode == "discover" => {
             let guest = GuestPin {
                 name: name.clone(),
@@ -535,10 +598,11 @@ pub fn execute() -> Result<()> {
                 pin: device,
                 plug,
                 baseline,
+                saved_baseline: Config::saved()?.snapshot()?,
             };
             emit(
                 "baseline",
-                json!({"session":session, "requested":plug, "version":inspector.version, "snapshot":run.baseline}),
+                json!({"session":session, "requested":plug, "version":inspector.version, "snapshot":run.baseline, "savedSnapshot":run.saved_baseline}),
             )?;
             let exercise = exercise(&inspector, &run);
             let cleanup = wait_for_originals(&inspector, &run);
@@ -551,7 +615,7 @@ pub fn execute() -> Result<()> {
             }
         }
         _ => bail!(
-            "Usage: backstage-display-probe inspect DEVICE_PATH ROOT_INSTANCE INTERFACE_GUID\n       backstage-display-probe e2 COMPUTER MACHINE_GUID MAC DEVICE_PATH ROOT_INSTANCE INTERFACE_GUID SLOT WIDTH HEIGHT SCALE"
+            "Usage: backstage-display-probe inspect DEVICE_PATH ROOT_INSTANCE INTERFACE_GUID\n       backstage-display-probe console-topology COMPUTER MACHINE_GUID MAC\n       backstage-display-probe e2 COMPUTER MACHINE_GUID MAC DEVICE_PATH ROOT_INSTANCE INTERFACE_GUID SLOT WIDTH HEIGHT SCALE"
         ),
     }
 }

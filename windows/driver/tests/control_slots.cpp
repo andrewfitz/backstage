@@ -5,6 +5,7 @@
 
 namespace {
 using backstage::ControlIdentity;
+using backstage::ControlAdmission;
 using backstage::ControlSlot;
 using backstage::SlotPhase;
 
@@ -24,7 +25,7 @@ void CloseDuringArrival()
     slot.CloseOwner(&owner, 100);
     assert(!slot.BeginExpiredDeparture(100));
     assert(!slot.CanClaim(100));
-    assert(!slot.FinishArrival(true));
+    assert(!slot.FinishArrival(true, true, 99));
     assert(slot.BeginExpiredDeparture(100));
     assert(!slot.BeginExpiredDeparture(100));
     slot.FinishDeparture(true);
@@ -32,7 +33,7 @@ void CloseDuringArrival()
 
     slot.BeginArrival(Mode, InitialLease, &owner, Identity);
     slot.CloseOwner(&owner, 101);
-    assert(!slot.FinishArrival(false));
+    assert(!slot.FinishArrival(false, true, 99));
     assert(slot.phase == SlotPhase::Free);
 }
 
@@ -42,7 +43,7 @@ void ConsoleChangesDuringArrival()
     slot.BeginArrival(Mode, InitialLease, &owner, Identity);
     slot.ObserveConsole(Session + 1, 100);
     slot.ObserveConsole(Session, 101);
-    assert(!slot.FinishArrival(true));
+    assert(!slot.FinishArrival(true, true, 99));
     assert(slot.BeginExpiredDeparture(101));
 }
 
@@ -50,7 +51,7 @@ void ClaimAndCleanup()
 {
     ControlSlot slot{};
     slot.BeginArrival(Mode, InitialLease, &owner, Identity);
-    assert(slot.FinishArrival(true));
+    assert(slot.FinishArrival(true, true, 99));
     slot.lingerSeconds = 15;
     slot.CloseOwner(&owner, 100);
     assert(slot.CanClaim(101));
@@ -70,7 +71,7 @@ void ExpiryWinsClaim()
 {
     ControlSlot slot{};
     slot.BeginArrival(Mode, InitialLease, &owner, Identity);
-    assert(slot.FinishArrival(true));
+    assert(slot.FinishArrival(true, true, 99));
     slot.lingerSeconds = 1;
     slot.CloseOwner(&owner, 100);
     assert(!slot.BeginExpiredDeparture(1099));
@@ -88,7 +89,7 @@ void RestartRetriesSkippedDeparture()
 {
     ControlSlot slot{};
     slot.BeginArrival(Mode, InitialLease, &owner, Identity);
-    assert(slot.FinishArrival(true));
+    assert(slot.FinishArrival(true, true, 99));
     slot.CloseOwner(&owner, 100);
     assert(slot.BeginExpiredDeparture(100));
     // The queued callback encounters a suspended device before calling IddCx.
@@ -98,11 +99,58 @@ void RestartRetriesSkippedDeparture()
     assert(slot.BeginExpiredDeparture(200));
 }
 
+void SurpriseRemovalDuringArrival()
+{
+    ControlAdmission admission{};
+    ControlSlot slot{};
+    assert(admission.Open());
+    auto arrivedIn = admission.BeginInline();
+    slot.BeginArrival(Mode, InitialLease, &owner, Identity);
+
+    admission.Remove();
+    assert(admission.inlineCount == 1);
+    assert(admission.generation > arrivedIn);
+    assert(!admission.Open());
+    assert(!slot.BeginExpiredDeparture(100));
+
+    bool admitted = admission.FinishInline(arrivedIn);
+    assert(admission.inlineCount == 0);
+    assert(!slot.FinishArrival(true, admitted, 101));
+    assert(!slot.CanClaim(101));
+    assert(!admission.Open());
+}
+
+void SuspendDuringArrivalThenRestart()
+{
+    ControlAdmission admission{};
+    ControlSlot slot{};
+    assert(admission.Open());
+    auto arrivedIn = admission.BeginInline();
+    slot.BeginArrival(Mode, InitialLease, &owner, Identity);
+    auto departedIn = admission.BeginInline();
+
+    admission.Close();
+    assert(!admission.Open());
+    bool admitted = admission.FinishInline(arrivedIn);
+    assert(!slot.FinishArrival(true, admitted, 100));
+    assert(!admission.Open());
+    assert(!admission.FinishInline(departedIn));
+    assert(admission.Open());
+    assert(admission.generation > arrivedIn);
+
+    // Restart retires the old arrival before this slot can host another plug.
+    assert(slot.phase == SlotPhase::Present);
+    assert(!slot.CanClaim(101));
+    assert(slot.BeginExpiredDeparture(101));
+    slot.FinishDeparture(true);
+    assert(slot.phase == SlotPhase::Free);
+}
+
 void CloseDuringExplicitDeparture()
 {
     ControlSlot first{};
     first.BeginArrival(Mode, InitialLease, &owner, Identity);
-    assert(first.FinishArrival(true));
+    assert(first.FinishArrival(true, true, 99));
     first.lingerSeconds = 15;
     first.phase = SlotPhase::Departing;
     first.CloseOwner(&owner, 100);
@@ -110,7 +158,7 @@ void CloseDuringExplicitDeparture()
 
     ControlSlot second{};
     second.BeginArrival({2, 800, 600, 100}, InitialLease, &successor, Identity);
-    assert(second.FinishArrival(true));
+    assert(second.FinishArrival(true, true, 99));
     second.CloseOwner(&successor, 101);
     assert(second.BeginExpiredDeparture(101));
     second.FinishDeparture(true);
@@ -131,5 +179,7 @@ int main()
     ClaimAndCleanup();
     ExpiryWinsClaim();
     RestartRetriesSkippedDeparture();
+    SurpriseRemovalDuringArrival();
+    SuspendDuringArrivalThenRestart();
     CloseDuringExplicitDeparture();
 }
