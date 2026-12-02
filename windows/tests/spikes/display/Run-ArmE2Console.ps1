@@ -191,4 +191,8 @@ public static class ArmE2Token {
     $result | ConvertTo-Json -Depth 30 | Set-Content -LiteralPath $pending -Encoding UTF8
     Move-Item -LiteralPath $pending -Destination $finished
 }
-if (-not $result.ok) { exit 1 }
+# Reserve both joined codes for completed workers. Exceptions while publishing
+# the atomic result and workers with unknown descendant state use other codes.
+if (-not $result.childrenJoined) { exit 1 }
+if ($result.ok) { exit 0x2E21 }
+exit 0x2E22
