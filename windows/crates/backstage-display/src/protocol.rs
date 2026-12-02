@@ -135,6 +135,7 @@ impl SlotState {
 #[cfg(windows)]
 pub(crate) mod wire {
     use super::{DriverState, DriverVersion, Lease};
+    use crate::frames::{FrameSlot, FrameState};
 
     const fn ioctl(function: u32, access: u32) -> u32 {
         (0x22 << 16) | (access << 14) | (function << 2)
@@ -146,6 +147,7 @@ pub(crate) mod wire {
     pub const UNPLUG: u32 = ioctl(0x803, 2);
     pub const CLAIM: u32 = ioctl(0x804, 2);
     pub const SET_LINGER: u32 = ioctl(0x805, 2);
+    pub const GET_FRAME_STATE: u32 = ioctl(0x806, 1);
 
     #[repr(C)]
     pub struct Plug {
@@ -170,11 +172,14 @@ pub(crate) mod wire {
     const _: () = {
         assert!(size_of::<DriverVersion>() == 12);
         assert!(size_of::<DriverState>() == 228);
+        assert!(size_of::<FrameSlot>() == 16);
+        assert!(size_of::<FrameState>() == 128);
         assert!(size_of::<Lease>() == 16);
         assert!(size_of::<Plug>() == 16);
         assert!(size_of::<Claim>() == 20);
         assert!(size_of::<Linger>() == 8);
         assert!(GET_VERSION == 0x0022_6000);
         assert!(SET_LINGER == 0x0022_a014);
+        assert!(GET_FRAME_STATE == 0x0022_6018);
     };
 }

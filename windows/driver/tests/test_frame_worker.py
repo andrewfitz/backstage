@@ -14,7 +14,7 @@ render_start = worker.index("    void ConsumeFrames()")
 render_end = worker.index("    const IDDCX_ADAPTER adapter_", render_start)
 worker = (
     worker[:render_start]
-    + "    void ConsumeFrames() { (void)renderAdapter_; render(); }\n\n"
+    + "    void ConsumeFrames() { (void)renderAdapter_; render([this] { return FinishFrame(); }); }\n\n"
     + worker[render_end:]
 )
 with tempfile.TemporaryDirectory(prefix="backstage-frame-worker-") as directory:

@@ -120,6 +120,17 @@ impl Backend for Fixture {
         request: &CommandRequest,
         cancellation: &dyn Cancellation,
     ) -> BackendResult<Value> {
+        if matches!(request.command.as_str(), "status" | "doctor") {
+            assert_eq!(request.argv, [request.command.as_str()]);
+            let mut result = json!({"driver": {"slots": []}, "guard": {"qualified": false}});
+            if request.command == "doctor" {
+                result["driver"]["frameState"] = json!({
+                    "state": "unavailable",
+                    "reason": "The Backstage driver does not support frame diagnostics",
+                });
+            }
+            return Ok(result);
+        }
         if request.command == "wait" {
             self.waiting.as_ref().unwrap().send(()).unwrap();
             let deadline = Instant::now() + Duration::from_secs(2);
@@ -153,6 +164,30 @@ impl Backend for Fixture {
     fn is_live(&self, _: &AppTarget) -> bool {
         true
     }
+}
+
+#[test]
+fn doctor_dispatches_optional_frame_diagnostics_alongside_driver_status() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = Daemon::new(
+        home.path().into(),
+        false,
+        Some(Fixture::new(BackendMode::Display, None)),
+        None,
+        Arc::new(TestPlatform),
+        || {},
+    )
+    .unwrap();
+
+    let status = dispatch(&daemon, home.path(), &["status"]).unwrap();
+    let mut doctor = dispatch(&daemon, home.path(), &["doctor"]).unwrap();
+    let driver = doctor["daemon"]["driver"].as_object_mut().unwrap();
+    let frames = driver.remove("frameState").unwrap();
+    assert_eq!(frames["state"], "unavailable");
+    assert_eq!(doctor, status);
+    assert_eq!(status["daemon"]["driver"]["slots"], json!([]));
+    assert_eq!(status["daemon"]["guard"]["qualified"], false);
+    assert_eq!(status["ok"], true);
 }
 
 #[test]

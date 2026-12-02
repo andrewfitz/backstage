@@ -66,7 +66,7 @@ pub trait DisplayHost: Send + Sync {
     fn physical_monitor_of(&self, window: &Window) -> BackendResult<Option<Monitor>>;
     fn plug(&self, slot: u32, context: &OperationContext) -> BackendResult<Monitor>;
     fn unplug(&self, slot: u32) -> BackendResult<()>;
-    fn diagnostics(&self) -> BackendResult<Value>;
+    fn diagnostics(&self, include_frames: bool) -> BackendResult<Value>;
     fn execute(
         &self,
         request: &CommandRequest,
@@ -724,7 +724,7 @@ impl Backend for DisplayBackend {
     ) -> BackendResult<Value> {
         cancellation.check()?;
         match request.command.as_str() {
-            "status" => self.host.diagnostics(),
+            "status" | "doctor" => self.host.diagnostics(request.command == "doctor"),
             "recover" => self.host.recover_strays(request, cancellation),
             "__tray-send" if request.context.session == "user" => self.send_user(request),
             "close-display" => {

@@ -136,11 +136,12 @@ impl Daemon {
                 session: request.session.clone(),
                 ..Default::default()
             };
+            let command = if doctor { "doctor" } else { "status" };
             if let Ok(Value::Object(fields)) = backend.execute(
                 &backstage_backend::CommandRequest {
                     context,
-                    command: "status".into(),
-                    argv: vec!["status".into()],
+                    command: command.into(),
+                    argv: vec![command.into()],
                     targets: vec![],
                     display: None,
                 },

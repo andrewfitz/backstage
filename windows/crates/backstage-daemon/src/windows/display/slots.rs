@@ -909,7 +909,7 @@ mod tests {
             Ok(())
         }
 
-        fn diagnostics(&self) -> BackendResult<Value> {
+        fn diagnostics(&self, _include_frames: bool) -> BackendResult<Value> {
             Ok(json!({}))
         }
 

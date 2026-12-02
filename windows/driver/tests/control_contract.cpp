@@ -24,6 +24,7 @@ static_assert(IOCTL_BSD_PLUG == BufferedIoctl(0x802, 2));
 static_assert(IOCTL_BSD_UNPLUG == BufferedIoctl(0x803, 2));
 static_assert(IOCTL_BSD_CLAIM == BufferedIoctl(0x804, 2));
 static_assert(IOCTL_BSD_SET_LINGER == BufferedIoctl(0x805, 2));
+static_assert(IOCTL_BSD_GET_FRAME_STATE == BufferedIoctl(0x806, 1));
 
 #ifdef _WIN32
 namespace {
@@ -37,9 +38,9 @@ void Require(bool condition, const char* description)
     }
 }
 
-HANDLE Open(const wchar_t* path)
+HANDLE Open(const wchar_t* path, DWORD access = GENERIC_READ | GENERIC_WRITE)
 {
-    HANDLE file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+    HANDLE file = CreateFileW(path, access, FILE_SHARE_READ | FILE_SHARE_WRITE,
         nullptr, OPEN_EXISTING, SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
     Require(file != INVALID_HANDLE_VALUE, "open control interface");
     return file;
@@ -83,6 +84,17 @@ int wmain(int argc, wchar_t** argv)
     }
     HANDLE owner = Open(argv[1]);
     HANDLE successor = Open(argv[1]);
+    HANDLE observer = Open(argv[1], GENERIC_READ);
+    BSD_FRAME_STATE frames{};
+    Call(observer, IOCTL_BSD_GET_FRAME_STATE, nullptr, 0, &frames, sizeof(frames), false,
+        "frame state requires negotiation");
+    Hello(observer);
+    Call(observer, IOCTL_BSD_GET_FRAME_STATE, nullptr, 0, &frames, sizeof(frames) - 1, false,
+        "frame state rejects short output");
+    Call(observer, IOCTL_BSD_GET_FRAME_STATE, nullptr, 0, &frames, sizeof(frames), true,
+        "frame state on read-only handle");
+    Require(frames.slots[Slot - 1].generation == 0 && frames.slots[Slot - 1].completedFrames == 0,
+        "free slot has no frame assignment");
     BSD_STATE state{};
     Call(owner, IOCTL_BSD_GET_STATE, nullptr, 0, &state, sizeof(state), false, "request before handshake");
     Hello(owner);
@@ -117,6 +129,7 @@ int wmain(int argc, wchar_t** argv)
         State(successor).ownedByCaller == 1, "claim rotates lease and transfers ownership");
     Call(successor, IOCTL_BSD_UNPLUG, &number, sizeof(number), nullptr, 0, true, "unplug");
     Require(State(successor).state == 0, "slot free after unplug");
+    CloseHandle(observer);
     CloseHandle(successor);
 }
 #else

@@ -4,6 +4,7 @@
 #include "Driver.h"
 
 #include <avrt.h>
+#include <bcrypt.h>
 #include <d3d11.h>
 #include <dxgi1_4.h>
 #include <intrin.h>
@@ -24,9 +25,14 @@ namespace {
 using backstage::Mode;
 using Microsoft::WRL::ComPtr;
 
+class FrameWorker;
+
 struct Slot {
     IDDCX_MONITOR monitor;
     backstage::Edid edid;
+    // Guards publication and inspection of the monitor-owned worker pointer.
+    SRWLOCK frameLock;
+    FrameWorker* worker;
 };
 
 struct DeviceContext {
@@ -56,10 +62,11 @@ WDF_DECLARE_CONTEXT_TYPE(AdapterContext);
 
 class FrameWorker {
 public:
-    FrameWorker(IDDCX_ADAPTER adapter, const IDARG_IN_SETSWAPCHAIN& assignment) :
+    FrameWorker(IDDCX_ADAPTER adapter, const IDARG_IN_SETSWAPCHAIN& assignment, uint64_t generation) :
         adapter_(adapter),
         swapChain_(assignment.hSwapChain),
-        renderAdapter_(assignment.RenderAdapterLuid)
+        renderAdapter_(assignment.RenderAdapterLuid),
+        generation_(generation)
     {
     }
 
@@ -125,6 +132,13 @@ public:
         if (refs_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             delete this;
         }
+    }
+
+    BSD_FRAME_SLOT_STATE Snapshot() const
+    {
+        const auto completed = completedFrames_.load();
+        return generation_ != 0 && !Stopping() ? BSD_FRAME_SLOT_STATE{generation_, completed}
+                                                : BSD_FRAME_SLOT_STATE{};
     }
 
     void Stop(bool releaseSwapChain)
@@ -215,6 +229,15 @@ private:
         FreeLibraryAndExitThread(module, 0);
     }
 
+    bool FinishFrame()
+    {
+        if (Stopping() || FAILED(IddCxSwapChainFinishedProcessingFrame(swapChain_))) {
+            return false;
+        }
+        ++completedFrames_;
+        return true;
+    }
+
     void ConsumeFrames()
     {
         ComPtr<IDXGIFactory4> factory;
@@ -256,7 +279,7 @@ private:
             }
             // Release the returned COM reference without reading or copying the surface.
             buffer.MetaData.pSurface->Release();
-            if (Stopping() || FAILED(IddCxSwapChainFinishedProcessingFrame(swapChain_))) {
+            if (!FinishFrame()) {
                 return;
             }
         }
@@ -265,6 +288,8 @@ private:
     const IDDCX_ADAPTER adapter_;
     const IDDCX_SWAPCHAIN swapChain_;
     const LUID renderAdapter_;
+    const uint64_t generation_;
+    std::atomic<uint64_t> completedFrames_{0};
     HANDLE frameReady_ = nullptr;
     std::atomic<unsigned> refs_{1};
     std::atomic<ExitOwner> exitOwner_{ExitOwner::Processing};
@@ -280,7 +305,8 @@ private:
 struct MonitorContext {
     Mode preferred;
     IDDCX_ADAPTER adapter;
-    PVOID volatile worker;
+    Slot* slot;
+    FrameWorker* worker; // Guarded by slot->frameLock.
 };
 WDF_DECLARE_CONTEXT_TYPE(MonitorContext);
 
@@ -340,6 +366,10 @@ NTSTATUS DeviceAdd(WDFDRIVER, PWDFDEVICE_INIT deviceInit)
     status = WdfDeviceCreate(&deviceInit, &attributes, &device);
     if (!NT_SUCCESS(status)) {
         return status;
+    }
+    auto* context = WdfObjectGet_DeviceContext(device);
+    for (auto& slot : context->slots) {
+        InitializeSRWLock(&slot.frameLock);
     }
     status = IddCxDeviceInitialize(device);
     if (!NT_SUCCESS(status)) {
@@ -512,8 +542,18 @@ NTSTATUS QueryTargetModes(IDDCX_MONITOR monitor, const IDARG_IN_QUERYTARGETMODES
 
 void StopMonitorWorker(MonitorContext* context, bool releaseSwapChain)
 {
-    // Clear the context before a deletion can reenter the monitor callbacks.
-    auto* worker = static_cast<FrameWorker*>(InterlockedExchangePointer(&context->worker, nullptr));
+    if (!context->slot) {
+        return;
+    }
+    auto& slot = *context->slot;
+    AcquireSRWLockExclusive(&slot.frameLock);
+    // Unpublish before stopping the worker, since deletion can reenter callbacks.
+    auto* worker = context->worker;
+    context->worker = nullptr;
+    if (worker && slot.worker == worker) {
+        slot.worker = nullptr;
+    }
+    ReleaseSRWLockExclusive(&slot.frameLock);
     if (worker) {
         worker->Stop(releaseSwapChain);
         worker->Release();
@@ -548,15 +588,25 @@ NTSTATUS AssignSwapChain(IDDCX_MONITOR monitor, const IDARG_IN_SETSWAPCHAIN* inp
     if (WdfObjectAllocateContext(input->hSwapChain, &attributes, &allocatedContext) != STATUS_SUCCESS) {
         return STATUS_GRAPHICS_INDIRECT_DISPLAY_ABANDON_SWAPCHAIN;
     }
-    std::unique_ptr<FrameWorker> worker(new (std::nothrow) FrameWorker(context->adapter, *input));
+    uint64_t generation{};
+    if (!NT_SUCCESS(BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(&generation),
+        static_cast<ULONG>(sizeof(generation)), BCRYPT_USE_SYSTEM_PREFERRED_RNG))) {
+        // Telemetry is optional and must not keep the monitor from rendering.
+        generation = 0;
+    }
+    std::unique_ptr<FrameWorker> worker(new (std::nothrow) FrameWorker(context->adapter, *input, generation));
     if (!worker || !worker->Start(input->hNextSurfaceAvailable)) {
         return STATUS_GRAPHICS_INDIRECT_DISPLAY_ABANDON_SWAPCHAIN;
     }
     worker->AddRef();
     static_cast<SwapChainContext*>(allocatedContext)->worker = worker.get();
     auto* published = worker.release();
-    InterlockedExchangePointer(&context->worker, published);
+    auto& slot = *context->slot;
+    AcquireSRWLockExclusive(&slot.frameLock);
+    context->worker = published;
+    slot.worker = published;
     published->Publish();
+    ReleaseSRWLockExclusive(&slot.frameLock);
     return STATUS_SUCCESS;
 }
 
@@ -580,6 +630,21 @@ extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registryP
     WDF_DRIVER_CONFIG config;
     WDF_DRIVER_CONFIG_INIT(&config, DeviceAdd);
     return WdfDriverCreate(driver, registryPath, WDF_NO_OBJECT_ATTRIBUTES, &config, WDF_NO_HANDLE);
+}
+
+BSD_FRAME_STATE BsdFrameState(WDFDEVICE device)
+{
+    auto* context = WdfObjectGet_DeviceContext(device);
+    BSD_FRAME_STATE state{};
+    for (size_t index = 0; index < BSD_MAX_SLOTS; ++index) {
+        auto& slot = context->slots[index];
+        AcquireSRWLockShared(&slot.frameLock);
+        if (slot.worker) {
+            state.slots[index] = slot.worker->Snapshot();
+        }
+        ReleaseSRWLockShared(&slot.frameLock);
+    }
+    return state;
 }
 
 [[noreturn]] void BsdFailControlDrain(WDFDEVICE device, ULONG reason)
@@ -644,6 +709,7 @@ NTSTATUS BsdMonitorPlug(WDFDEVICE device, const BSD_PLUG& request)
     auto* monitorContext = WdfObjectGet_MonitorContext(created.MonitorObject);
     monitorContext->preferred = mode;
     monitorContext->adapter = adapter;
+    monitorContext->slot = &slot;
     IDARG_OUT_MONITORARRIVAL arrival{};
     status = IddCxMonitorArrival(created.MonitorObject, &arrival);
     if (!NT_SUCCESS(status)) {

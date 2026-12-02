@@ -11,7 +11,7 @@ use std::{
 use backstage_backend::{BackendError, BackendResult, OperationContext};
 use backstage_core::placement::DisplayHealth;
 use backstage_display::{
-    DevicePin, DisplayLeases, DisplayMode, MAX_SLOTS, Session,
+    DevicePin, DisplayLeases, DisplayMode, DriverDevice, FrameDiagnostics, MAX_SLOTS, Session,
     topology::{PhysicalMonitor, Rect, Topology, VerifiedLayout},
 };
 use backstage_launch::{Monitor, Window};
@@ -304,6 +304,11 @@ impl DriverAdapter {
             "pendingUnplug": state.cleanup,
             "pendingLayoutRecovery": self.topology_journal.try_exists().map_err(error)?,
         }))
+    }
+
+    pub(super) fn frame_diagnostics(&self) -> BackendResult<FrameDiagnostics> {
+        let identity = self.state()?.leases.identity().clone();
+        Ok(DriverDevice::observe_frames(&identity))
     }
 
     fn state(&self) -> BackendResult<MutexGuard<'_, LeaseState>> {

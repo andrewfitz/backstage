@@ -13,6 +13,7 @@ use windows::Win32::System::StationsAndDesktops::*;
 use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcessId, WaitForSingleObject};
 use windows::core::{GUID, PCWSTR};
 
+use crate::frames::{FrameDiagnostics, FrameState, sample};
 use crate::leases::Transport;
 use crate::protocol::{Lease, VERSION, wire};
 use crate::request::{Worker, settle_pending};
@@ -20,6 +21,7 @@ use crate::{DisplayMode, DriverState, DriverVersion, MAX_SLOTS, Session};
 
 const INTERFACE: GUID = GUID::from_u128(0x75af3b33_656e_4d8b_b70a_2b58b93ebb38);
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
+const FRAME_SAMPLE_DELAY: Duration = Duration::from_millis(100);
 const HARDWARE_ID: &str = r"ROOT\BackstageDisplay";
 
 pub(crate) fn wide(value: &str) -> Vec<u16> {
@@ -325,6 +327,28 @@ impl DriverDevice {
         Ok(state)
     }
 
+    /// Observe the same verified interface on a separate read-only handle so
+    /// optional diagnostics cannot stall requests on the daemon's lease handle.
+    pub fn observe_frames(identity: &DriverIdentity) -> FrameDiagnostics {
+        let pin = DevicePin {
+            instance_id: identity.instance_id.clone(),
+            interface_path: Some(identity.interface_path.clone()),
+        };
+        match Self::probe(Some(&pin)) {
+            Ok(device) => sample(
+                || device.frame_state(),
+                || std::thread::sleep(FRAME_SAMPLE_DELAY),
+            ),
+            Err(error) => FrameDiagnostics::Error {
+                reason: format!("{error:#}"),
+            },
+        }
+    }
+
+    fn frame_state(&self) -> Result<Option<FrameState>> {
+        optional_frame_state(self.transfer(wire::GET_FRAME_STATE, ()))
+    }
+
     // Private to Appendix A's fixed-size integer wire structures.
     fn transfer<I: Send + 'static, O: Default + Send + 'static>(
         &self,
@@ -338,6 +362,19 @@ impl DriverDevice {
                 .context("Open verified Backstage interface")?;
             transfer_overlapped(handle, code, input, deadline)
         })
+    }
+}
+
+fn optional_frame_state(result: Result<FrameState>) -> Result<Option<FrameState>> {
+    match result {
+        Err(error)
+            if error
+                .downcast_ref::<windows::core::Error>()
+                .is_some_and(|error| error.code() == ERROR_INVALID_FUNCTION.to_hresult()) =>
+        {
+            Ok(None)
+        }
+        result => result.map(Some).context("Backstage GET_FRAME_STATE"),
     }
 }
 
@@ -480,4 +517,27 @@ fn default_input_desktop() -> bool {
         result
     };
     result.is_ok() && utf16(&name).is_ok_and(|value| value.eq_ignore_ascii_case("Default"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_legacy_unsupported_ioctl_error_becomes_unavailable() {
+        let failure =
+            |code: WIN32_ERROR| Err(windows::core::Error::from_hresult(code.to_hresult()).into());
+        assert!(
+            optional_frame_state(failure(ERROR_INVALID_FUNCTION))
+                .unwrap()
+                .is_none()
+        );
+        assert!(optional_frame_state(failure(ERROR_ACCESS_DENIED)).is_err());
+        assert!(optional_frame_state(Err(anyhow::anyhow!("short IOCTL reply"))).is_err());
+        assert!(
+            optional_frame_state(Ok(FrameState::default()))
+                .unwrap()
+                .is_some()
+        );
+    }
 }

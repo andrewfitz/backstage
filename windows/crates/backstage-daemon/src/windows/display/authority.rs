@@ -508,7 +508,7 @@ mod tests {
             unreachable!()
         }
 
-        fn diagnostics(&self) -> BackendResult<Value> {
+        fn diagnostics(&self, _include_frames: bool) -> BackendResult<Value> {
             unreachable!()
         }
 

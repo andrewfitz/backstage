@@ -1,4 +1,6 @@
 // Run with python3 test_frame_worker.py. The shim models Win32 waits and WDF reentry.
+#include "../Protocol.h"
+
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -85,7 +87,13 @@ void IddCxReportCriticalError(IDDCX_ADAPTER, const IDARG_IN_REPORTCRITICALERROR*
 [[noreturn]] void __fastfail(int) { std::abort(); }
 HANDLE AvSetMmThreadCharacteristicsW(LPCWSTR, DWORD*) { return nullptr; }
 void AvRevertMmThreadCharacteristics(HANDLE) {}
-std::function<void()> render;
+bool FAILED(HRESULT result) { return result < 0; }
+std::function<HRESULT(IDDCX_SWAPCHAIN)> reportFrame;
+HRESULT IddCxSwapChainFinishedProcessingFrame(IDDCX_SWAPCHAIN swapChain) {
+    return reportFrame(swapChain);
+}
+using FinishFrame = std::function<bool()>;
+std::function<void(const FinishFrame&)> render;
 std::function<void()> deleteSwapChain;
 void WdfObjectDelete(IDDCX_SWAPCHAIN) { deleteSwapChain(); }
 #include "FrameWorkerForTest.h"
@@ -96,11 +104,50 @@ int main() {
     auto renderEntered = new Handle;
     auto renderContinue = new Handle;
 
+    // The active generation reports successful acknowledgments only.
+    // A replacement starts at zero and the stopped worker reports no state.
+    {
+        auto worker = new FrameWorker(nullptr, assignment, 31);
+        const FrameWorker replacement(nullptr, assignment, 72);
+        unsigned attempts = 0;
+        reportFrame = [&](IDDCX_SWAPCHAIN) { return ++attempts == 1 ? 0 : -1; };
+        render = [&](const FinishFrame& finish) {
+            assert(worker->Snapshot().generation == 31);
+            assert(worker->Snapshot().completedFrames == 0);
+            assert(finish());
+            assert(worker->Snapshot().completedFrames == 1);
+            assert(!finish());
+            assert(worker->Snapshot().completedFrames == 1);
+            assert(replacement.Snapshot().generation == 72);
+            assert(replacement.Snapshot().completedFrames == 0);
+            SetEvent(renderEntered);
+            assert(WaitForSingleObject(renderContinue, 2000) == WAIT_OBJECT_0);
+        };
+        deleteSwapChain = [&] {
+            worker->Stop(false);
+            assert(worker->Snapshot().generation == 0);
+            assert(worker->Snapshot().completedFrames == 0);
+        };
+        assert(worker->Start(nullptr));
+        worker->Publish();
+        assert(WaitForSingleObject(renderEntered, 2000) == WAIT_OBJECT_0);
+        SetEvent(renderContinue);
+        worker->Stop(true);
+        worker->Stop(false);
+        assert(worker->Snapshot().generation == 0);
+        worker->Release();
+
+        CloseHandle(renderEntered);
+        CloseHandle(renderContinue);
+        renderEntered = new Handle;
+        renderContinue = new Handle;
+    }
+
     // A cancellation racing an active render gives deletion to the unassign
     // callback. Its synchronous cleanup can reenter Stop on the same thread.
     {
-        auto worker = new FrameWorker(nullptr, assignment);
-        render = [&] {
+        auto worker = new FrameWorker(nullptr, assignment, 1);
+        render = [&](const FinishFrame&) {
             SetEvent(renderEntered);
             assert(WaitForSingleObject(renderContinue, 2000) == WAIT_OBJECT_0);
         };
@@ -124,9 +171,9 @@ int main() {
     // Natural failure permits reentrant unassign on another thread and
     // cleanup on the worker that is performing WdfObjectDelete.
     {
-        auto worker = new FrameWorker(nullptr, assignment);
+        auto worker = new FrameWorker(nullptr, assignment, 1);
         auto deleteComplete = new Handle;
-        render = [] {};
+        render = [](const FinishFrame&) {};
         deleteSwapChain = [&] {
             ++deletes;
             std::thread unassign([&] { worker->Stop(true); });
@@ -146,12 +193,12 @@ int main() {
     // A renderer that stalls past the deadline reports a critical error and
     // performs no deletion or disposal while the rendering code is in flight.
     {
-        auto worker = new FrameWorker(nullptr, assignment);
+        auto worker = new FrameWorker(nullptr, assignment, 1);
         CloseHandle(renderEntered);
         CloseHandle(renderContinue);
         renderEntered = new Handle;
         renderContinue = new Handle;
-        render = [&] {
+        render = [&](const FinishFrame&) {
             SetEvent(renderEntered);
             assert(WaitForSingleObject(renderContinue, 5000) == WAIT_OBJECT_0);
         };
@@ -178,9 +225,9 @@ int main() {
     // A frame DDI that reenters unassign on the render thread cannot wait
     // for itself. The production path reports a critical error immediately.
     {
-        auto worker = new FrameWorker(nullptr, assignment);
+        auto worker = new FrameWorker(nullptr, assignment, 1);
         auto reported = new Handle;
-        render = [&] {
+        render = [&](const FinishFrame&) {
             try {
                 worker->Stop(true);
                 assert(false);

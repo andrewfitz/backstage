@@ -139,11 +139,20 @@ impl DisplayHost for NativeDisplayHost {
         self.driver()?.unplug(slot)
     }
 
-    fn diagnostics(&self) -> BackendResult<Value> {
-        let driver = self
+    fn diagnostics(&self, include_frames: bool) -> BackendResult<Value> {
+        let mut driver = self
             .driver()
             .and_then(|driver| driver.diagnostics())
             .unwrap_or_else(|error| json!({"driver": {"error": error.error}}));
+        if include_frames {
+            driver["driver"]["frameState"] = match self.driver() {
+                Ok(driver) => driver.frame_diagnostics().map_or_else(
+                    |error| json!({"state": "error", "reason": error.error}),
+                    |frames| json!(frames),
+                ),
+                Err(error) => json!({"state": "unavailable", "reason": error.error}),
+            };
+        }
         let console = self.console.as_ref().map_or_else(
             |error| json!({"error": error.error}),
             |observer| {

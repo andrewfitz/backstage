@@ -290,6 +290,7 @@ ControlSizes SizesFor(ULONG code)
     switch (code) {
     case IOCTL_BSD_GET_VERSION: return {sizeof(BSD_HELLO), sizeof(BSD_VERSION)};
     case IOCTL_BSD_GET_STATE:   return {0, sizeof(BSD_STATE)};
+    case IOCTL_BSD_GET_FRAME_STATE: return {0, sizeof(BSD_FRAME_STATE)};
     case IOCTL_BSD_PLUG:        return {sizeof(BSD_PLUG), sizeof(BSD_LEASE)};
     case IOCTL_BSD_UNPLUG:      return {sizeof(BSD_SLOT), 0};
     case IOCTL_BSD_CLAIM:       return {sizeof(BSD_CLAIM), sizeof(BSD_LEASE)};
@@ -446,6 +447,15 @@ NTSTATUS Dispatch(WDFDEVICE device, ControlLock& lock, ControlState& control, WD
         const BSD_VERSION version{BSD_INTERFACE_VERSION, BSD_DRIVER_VERSION, BSD_MAX_SLOTS};
         std::memcpy(output, &version, sizeof(version));
         client.negotiated = true;
+        return STATUS_SUCCESS;
+    }
+
+    if (code == IOCTL_BSD_GET_FRAME_STATE) {
+        if (!output) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        auto snapshot = BsdFrameState(device);
+        std::memcpy(output, &snapshot, sizeof(snapshot));
         return STATUS_SUCCESS;
     }
 
