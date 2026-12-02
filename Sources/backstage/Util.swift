@@ -205,7 +205,7 @@ struct Args {
         case "__send-refusal": allowed = ["bundle-id", "name", "path"]; arity = 0...0
         case "__guard-selftest": allowed = ["pid"]; arity = 0...0
         case "help", "-h", "--help", "version", "--version", "start", "status", "doctor",
-             "__daemon", "__audio-taps":
+             "__daemon", "__audio-taps", "__session":
             allowed = []; arity = 0...0
         default: throw CLIError("unknown command '\(command)'. Run `backstage help`.")
         }

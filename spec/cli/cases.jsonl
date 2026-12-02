@@ -1,0 +1,152 @@
+{"id":"help-arity-extra","argv":["help","extra"],"error":"wrong number of arguments for help. Run backstage help."}
+{"id":"-h-arity-extra","argv":["-h","extra"],"error":"wrong number of arguments for -h. Run backstage help."}
+{"id":"--help-arity-extra","argv":["--help","extra"],"error":"wrong number of arguments for --help. Run backstage help."}
+{"id":"version-arity-extra","argv":["version","extra"],"error":"wrong number of arguments for version. Run backstage help."}
+{"id":"--version-arity-extra","argv":["--version","extra"],"error":"wrong number of arguments for --version. Run backstage help."}
+{"id":"list-arity-extra","argv":["list","extra"],"error":"wrong number of arguments for list. Run backstage help."}
+{"id":"ps-arity-extra","argv":["ps","extra"],"error":"wrong number of arguments for ps. Run backstage help."}
+{"id":"quit-arity-extra","argv":["quit","extra"],"error":"wrong number of arguments for quit. Run backstage help."}
+{"id":"kill-arity-extra","argv":["kill","extra"],"error":"wrong number of arguments for kill. Run backstage help."}
+{"id":"status-arity-extra","argv":["status","extra"],"error":"wrong number of arguments for status. Run backstage help."}
+{"id":"doctor-arity-extra","argv":["doctor","extra"],"error":"wrong number of arguments for doctor. Run backstage help."}
+{"id":"start-arity-extra","argv":["start","extra"],"error":"wrong number of arguments for start. Run backstage help."}
+{"id":"stop-arity-extra","argv":["stop","extra"],"error":"wrong number of arguments for stop. Run backstage help."}
+{"id":"logs-arity-extra","argv":["logs","extra"],"error":"wrong number of arguments for logs. Run backstage help."}
+{"id":"recover-arity-extra","argv":["recover","extra"],"error":"wrong number of arguments for recover. Run backstage help."}
+{"id":"install-arity-extra","argv":["install","extra"],"error":"wrong number of arguments for install. Run backstage help."}
+{"id":"uninstall-arity-extra","argv":["uninstall","extra"],"error":"wrong number of arguments for uninstall. Run backstage help."}
+{"id":"skill-arity-extra","argv":["skill","extra"],"error":"wrong number of arguments for skill. Run backstage help."}
+{"id":"screenshot-arity-extra","argv":["screenshot","extra"],"error":"wrong number of arguments for screenshot. Run backstage help."}
+{"id":"shot-arity-extra","argv":["shot","extra"],"error":"wrong number of arguments for shot. Run backstage help."}
+{"id":"tree-arity-extra","argv":["tree","extra"],"error":"wrong number of arguments for tree. Run backstage help."}
+{"id":"windows-arity-extra","argv":["windows","extra"],"error":"wrong number of arguments for windows. Run backstage help."}
+{"id":"launch-arity","argv":["launch"],"error":"wrong number of arguments for launch. Run backstage help."}
+{"id":"open-arity","argv":["open"],"error":"wrong number of arguments for open. Run backstage help."}
+{"id":"close-display-arity","argv":["close-display"],"error":"wrong number of arguments for close-display. Run backstage help."}
+{"id":"hook-arity","argv":["hook"],"error":"wrong number of arguments for hook. Run backstage help."}
+{"id":"press-arity","argv":["press"],"error":"wrong number of arguments for press. Run backstage help."}
+{"id":"focus-arity","argv":["focus"],"error":"wrong number of arguments for focus. Run backstage help."}
+{"id":"set-arity","argv":["set"],"error":"wrong number of arguments for set. Run backstage help."}
+{"id":"action-arity","argv":["action"],"error":"wrong number of arguments for action. Run backstage help."}
+{"id":"click-arity","argv":["click"],"error":"wrong number of arguments for click. Run backstage help."}
+{"id":"hover-arity","argv":["hover"],"error":"wrong number of arguments for hover. Run backstage help."}
+{"id":"drag-arity","argv":["drag"],"error":"wrong number of arguments for drag. Run backstage help."}
+{"id":"scroll-arity","argv":["scroll"],"error":"wrong number of arguments for scroll. Run backstage help."}
+{"id":"type-arity","argv":["type"],"error":"wrong number of arguments for type. Run backstage help."}
+{"id":"key-arity","argv":["key"],"error":"wrong number of arguments for key. Run backstage help."}
+{"id":"menu-arity","argv":["menu"],"error":"wrong number of arguments for menu. Run backstage help."}
+{"id":"cleanup-displays-arity-extra","argv":["cleanup-displays","extra"],"error":"wrong number of arguments for cleanup-displays. Run backstage help.","platforms":["macos"]}
+{"id":"show-arity","argv":["show","backstage-missing-fixture-a","backstage-missing-fixture-b"],"error":"wrong number of arguments for show. Run backstage help."}
+{"id":"settings-arity-extra-extra-extra","argv":["settings","mode","extra","extra","extra"],"error":"wrong number of arguments for settings. Run backstage help."}
+{"id":"find-arity-extra","argv":["find","text","extra"],"error":"wrong number of arguments for find. Run backstage help."}
+{"id":"wait-arity-extra","argv":["wait","text","extra"],"error":"wrong number of arguments for wait. Run backstage help."}
+{"id":"unknown-command","argv":["invalid-command","extra"],"error":"unknown command 'invalid-command'. Run `backstage help`."}
+{"id":"unknown-option","argv":["list","--not-a-backstage-option"],"error":"unknown option --not-a-backstage-option"}
+{"id":"unknown-option-before-invalid-command","argv":["invalid-command","--not-a-backstage-option"],"error":"unknown option --not-a-backstage-option"}
+{"id":"help-does-not-mask-tokenization-error","argv":["list","--help","--not-a-backstage-option"],"error":"unknown option --not-a-backstage-option"}
+{"id":"flag-rejects-inline-value","argv":["list","--all=false"],"error":"--all takes no value"}
+{"id":"flag-rejects-empty-inline-value","argv":["list","--all="],"error":"--all takes no value"}
+{"id":"pid-missing-value","argv":["quit","--pid"],"error":"--pid needs a value (use --pid=VALUE for a value that looks like an option)"}
+{"id":"pid-long-option-value","argv":["quit","--pid","--force"],"error":"--pid needs a value (use --pid=VALUE for a value that looks like an option)"}
+{"id":"pid-short-help-value","argv":["quit","--pid","-h"],"error":"--pid needs a value (use --pid=VALUE for a value that looks like an option)"}
+{"id":"pid-short-output-value","argv":["quit","--pid","-o"],"error":"--pid needs a value (use --pid=VALUE for a value that looks like an option)"}
+{"id":"pid-separator-value","argv":["quit","--pid","--"],"error":"--pid needs a value (use --pid=VALUE for a value that looks like an option)"}
+{"id":"repeated-option","argv":["tree","--depth","1","--depth=2"],"error":"repeated option --depth"}
+{"id":"repeated-short-and-long-output","argv":["screenshot","-o","a.png","--o","b.png"],"error":"repeated option --o"}
+{"id":"non-launch-separator-preserves-positional","argv":["status","--","--invalid"],"error":"wrong number of arguments for status. Run backstage help."}
+{"id":"launch-separator-does-not-supply-target","argv":["launch","--","backstage-nonexistent-fixture"],"error":"wrong number of arguments for launch. Run backstage help."}
+{"id":"open-separator-does-not-supply-target","argv":["open","--","backstage-nonexistent-fixture"],"error":"wrong number of arguments for open. Run backstage help."}
+{"id":"unexpected-option-selection-is-sorted","argv":["status","--force","--all"],"error":"--all is not an option for status"}
+{"id":"stop-disallows-pid","argv":["stop","--pid","1"],"error":"--pid is not an option for stop"}
+{"id":"uninstall-disallows-hooks","argv":["uninstall","--hooks"],"error":"--hooks is not an option for uninstall"}
+{"id":"install-disallows-all","argv":["install","--all"],"error":"--all is not an option for install"}
+{"id":"install-no-cursor-agent","argv":["install","--cursor"],"error":"unknown option --cursor"}
+{"id":"uninstall-no-cursor-agent","argv":["uninstall","--cursor"],"error":"unknown option --cursor"}
+{"id":"selectors-are-exclusive","argv":["logs","--pid","1","--app","fixture"],"error":"choose one of --pid and --app"}
+{"id":"pid-zero","argv":["quit","--pid","0"],"error":"--pid needs a positive process ID"}
+{"id":"pid-negative","argv":["quit","--pid","-1"],"error":"--pid needs a positive process ID"}
+{"id":"pid-non-numeric","argv":["quit","--pid","bogus"],"error":"--pid needs a positive process ID"}
+{"id":"pid-overflow","argv":["quit","--pid","2147483648"],"error":"--pid needs a positive process ID","platforms":["macos"]}
+{"id":"app-empty","argv":["list","--app="],"error":"--app is not an option for list"}
+{"id":"managed-selector-name-empty","argv":["logs","--app="],"error":"--app needs a name or bundle identifier","platforms":["macos"]}
+{"id":"lines-negative","argv":["logs","--lines","-1"],"error":"invalid --lines"}
+{"id":"depth-invalid","argv":["tree","--depth","not-an-integer"],"error":"invalid --depth"}
+{"id":"window-index-negative","argv":["tree","--window","-1"],"error":"--window takes a window ref (w1234) or a nonnegative index"}
+{"id":"window-ref-invalid","argv":["tree","--window","wabc"],"error":"--window takes a window ref (w1234) or a nonnegative index"}
+{"id":"window-ref-overflow","argv":["tree","--window","w4294967296"],"error":"--window takes a window ref (w1234) or a nonnegative index","platforms":["macos"]}
+{"id":"move-missing-display","argv":["move"],"error":"move needs --display N (or new)"}
+{"id":"move-invalid-display","argv":["move","--display","0"],"error":"--display takes a display number (1-8) or new"}
+{"id":"close-display-invalid","argv":["close-display","9"],"error":"usage: backstage close-display N [--force]  (N: a display number from `backstage status`)"}
+{"id":"window-missing-subcommand","argv":["window"],"error":"usage: backstage window fill [--window W]  |  backstage window size <w> <h> [--window W]"}
+{"id":"window-invalid-subcommand","argv":["window","maximize"],"error":"usage: backstage window fill [--window W]  |  backstage window size <w> <h> [--window W]"}
+{"id":"window-fill-extra-argument","argv":["window","fill","2"],"error":"wrong number of arguments for window. Run backstage help."}
+{"id":"window-size-missing-height","argv":["window","size","800"],"error":"wrong number of arguments for window. Run backstage help."}
+{"id":"window-size-zero-height","argv":["window","size","800","0"],"error":"window size needs a width and height in points (at least 1)"}
+{"id":"window-size-nonfinite-height","argv":["window","size","800","inf"],"error":"window size needs a width and height in points (at least 1)"}
+{"id":"window-fill-disallows-scale","argv":["window","fill","--scale","2"],"error":"--scale is not an option for window"}
+{"id":"launch-audio-exclusive","argv":["launch","backstage-nonexistent-fixture","--audio","--inaudible"],"error":"--audio and --inaudible exclude each other"}
+{"id":"launch-invalid-display","argv":["launch","backstage-nonexistent-fixture","--display","9"],"error":"--display takes a display number (1-8) or new"}
+{"id":"launch-environment-no-equals","argv":["launch","backstage-nonexistent-fixture","--env","NAME"],"error":"--env needs NAME=value"}
+{"id":"launch-environment-empty-name","argv":["launch","backstage-nonexistent-fixture","--env","=VALUE"],"error":"--env needs NAME=value"}
+{"id":"launch-environment-repeat-checks-all-entries","argv":["launch","backstage-nonexistent-fixture","--env","NAME=first","--env","invalid"],"error":"--env needs NAME=value"}
+{"id":"launch-timeout-outside-integer-range","argv":["launch","backstage-nonexistent-fixture","--timeout","1e99"],"error":"invalid --timeout"}
+{"id":"launch-timeout-negative","argv":["launch","backstage-nonexistent-fixture","--timeout","-1"],"error":"invalid --timeout"}
+{"id":"launch-dock-is-macos-only","argv":["launch","backstage-nonexistent-fixture","--dock"],"error":"unknown option --dock","platforms":["windows"]}
+{"id":"launch-taskbar-is-windows-only","argv":["launch","backstage-nonexistent-fixture","--taskbar"],"error":"unknown option --taskbar","platforms":["macos"]}
+{"id":"launch-no-hook-is-windows-only","argv":["launch","backstage-nonexistent-fixture","--no-hook"],"error":"unknown option --no-hook","platforms":["macos"]}
+{"id":"launch-strict-is-windows-only","argv":["launch","backstage-nonexistent-fixture","--strict"],"error":"unknown option --strict","platforms":["macos"]}
+{"id":"launch-mode-is-windows-only","argv":["launch","backstage-nonexistent-fixture","--mode=isolated"],"error":"unknown option --mode","platforms":["macos"]}
+{"id":"windows-taskbar-takes-no-value","argv":["launch","backstage-nonexistent-fixture","--taskbar=true"],"error":"--taskbar takes no value","platforms":["windows"]}
+{"id":"windows-mode-needs-value","argv":["launch","backstage-nonexistent-fixture","--mode"],"error":"--mode needs a value (use --mode=VALUE for a value that looks like an option)","platforms":["windows"]}
+{"id":"windows-hook-host-needs-value","argv":["hook","pre-tool-use","--json","--host"],"error":"--host needs a value (use --host=VALUE for a value that looks like an option)","platforms":["windows"]}
+{"id":"uninstall-disallows-host-rule","argv":["uninstall","--host-rule"],"error":"--host-rule is not an option for uninstall","platforms":["windows"]}
+{"id":"macos-uninstall-host-rule-unknown","argv":["uninstall","--host-rule"],"error":"unknown option --host-rule","platforms":["macos"]}
+{"id":"windows-cleanup-displays-unavailable","argv":["cleanup-displays"],"error":"unknown command 'cleanup-displays'. Run `backstage help`.","platforms":["windows"]}
+{"id":"show-ambiguous-target","argv":["show","backstage-nonexistent-fixture","--pid","1"],"error":"give either a target or --pid/--app, not both"}
+{"id":"screenshot-display-requires-full","argv":["screenshot","--display","2"],"error":"--display goes with --full (an app's screenshot is taken on its own display)"}
+{"id":"screenshot-display-no-new","argv":["screenshot","--full","--display","new"],"error":"--display takes a display number (1-8)"}
+{"id":"screenshot-display-number-overflow","argv":["screenshot","--full","--display","9"],"error":"--display takes a display number (1-8)"}
+{"id":"screenshot-full-rejects-pid","argv":["screenshot","--full","--pid","1"],"error":"--full captures all of your session's apps over the whole display and takes no app or window selector"}
+{"id":"screenshot-full-rejects-app","argv":["screenshot","--full","--app","fixture"],"error":"--full captures all of your session's apps over the whole display and takes no app or window selector"}
+{"id":"screenshot-full-rejects-window","argv":["screenshot","--full","--window","1"],"error":"--full captures all of your session's apps over the whole display and takes no app or window selector"}
+{"id":"screenshot-output-conflict","argv":["screenshot","-o","a.png","--out","b.png"],"error":"supply one output path"}
+{"id":"screenshot-output-empty","argv":["screenshot","--out="],"error":"--out needs a nonempty value"}
+{"id":"screenshot-scale-zero","argv":["screenshot","--scale","0"],"error":"invalid --scale"}
+{"id":"screenshot-scale-nan","argv":["screenshot","--scale","nan"],"error":"invalid --scale"}
+{"id":"find-text-selector-conflict","argv":["find","extra","--text","name"],"error":"wrong number of arguments for find. Run backstage help."}
+{"id":"element-wait-needs-predicate","argv":["wait"],"error":"wait needs --text and/or --role"}
+{"id":"element-wait-timeout-infinite","argv":["wait","--text","ready","--timeout","inf"],"error":"invalid --timeout"}
+{"id":"sound-wait-excludes-text","argv":["wait","--sound","--text","x"],"error":"--text/--role and --sound can't be combined"}
+{"id":"sound-wait-excludes-role","argv":["wait","--sound","--role","x"],"error":"--text/--role and --sound can't be combined"}
+{"id":"sound-wait-disallows-window","argv":["wait","--sound","--window","0"],"error":"--window is not an option for wait"}
+{"id":"sound-wait-since-nan","argv":["wait","--sound","--since","nan"],"error":"invalid --since"}
+{"id":"sound-wait-min-db-infinite","argv":["wait","--sound","--min-db","inf"],"error":"invalid --min-db"}
+{"id":"audio-invalid-subcommand","argv":["audio","extra"],"error":"wrong number of arguments for audio. Usage: backstage audio | backstage audio record [-o out.wav] [--seconds N]"}
+{"id":"audio-status-disallows-seconds","argv":["audio","--seconds","3"],"error":"--seconds is not an option for audio"}
+{"id":"audio-record-disallows-window","argv":["audio","record","--window","0"],"error":"--window is not an option for audio"}
+{"id":"audio-record-extra-argument","argv":["audio","record","extra"],"error":"wrong number of arguments for audio. Run backstage help."}
+{"id":"audio-record-output-conflict","argv":["audio","record","-o","a.wav","--out","b.wav"],"error":"supply one output path"}
+{"id":"audio-record-seconds-zero","argv":["audio","record","--seconds","0"],"error":"invalid --seconds: give 0 < N <= 15 (the daemon keeps the last 15 s)"}
+{"id":"audio-record-seconds-too-long","argv":["audio","record","--seconds","16"],"error":"invalid --seconds: give 0 < N <= 15 (the daemon keeps the last 15 s)"}
+{"id":"audio-record-seconds-nan","argv":["audio","record","--seconds","nan"],"error":"invalid --seconds: give 0 < N <= 15 (the daemon keeps the last 15 s)"}
+{"id":"click-empty-ref","argv":["click","--ref="],"error":"--ref needs a nonempty value"}
+{"id":"click-ref-excludes-coordinates","argv":["click","1","2","--ref","w0.1"],"error":"wrong number of arguments for click. Run backstage help."}
+{"id":"click-infinite-coordinate","argv":["click","inf","5"],"error":"coordinates must be finite numbers at the selected scale"}
+{"id":"hover-nonnumeric-coordinate","argv":["hover","unparseable","0"],"error":"coordinates must be finite numbers at the selected scale"}
+{"id":"drag-nan-coordinate","argv":["drag","0","0","nan","10"],"error":"coordinates must be finite numbers at the selected scale"}
+{"id":"scroll-scaled-coordinate-overflow","argv":["scroll","1e308","0","--scale","0.1"],"error":"coordinates must be finite numbers at the selected scale"}
+{"id":"drag-steps-zero","argv":["drag","0","0","10","10","--steps","0"],"error":"--steps must be between 1 and 1000"}
+{"id":"drag-steps-too-many","argv":["drag","0","0","10","10","--steps","1001"],"error":"--steps must be between 1 and 1000"}
+{"id":"scroll-dx-underflow","argv":["scroll","0","0","--dx","-2147483649"],"error":"--dx must fit in a signed 32-bit integer"}
+{"id":"scroll-dy-overflow","argv":["scroll","0","0","--dy","2147483648"],"error":"--dy must fit in a signed 32-bit integer"}
+{"id":"invalid-hook-event","argv":["hook","wrong-event"],"error":"usage: backstage hook pre-tool-use  (reads the agent's hook JSON on stdin)","platforms":["macos"]}
+{"id":"auto-hide-invalid-toggle","argv":["settings","auto-hide","maybe"],"error":"usage: backstage settings auto-hide on|off"}
+{"id":"keep-in-menu-bar-invalid-toggle","argv":["settings","keep-in-menu-bar","maybe"],"error":"usage: backstage settings keep-in-menu-bar on|off","platforms":["macos"]}
+{"id":"start-at-login-invalid-toggle","argv":["settings","start-at-login","maybe"],"error":"usage: backstage settings start-at-login on|off"}
+{"id":"settings-unknown-subcommand","argv":["settings","colour","blue"],"error":"usage: backstage settings [auto-hide on|off | hotkey <combo|off> | start-at-login on|off | auto-send add|remove|list …]  (combo e.g. ctrl+opt+cmd+b)","platforms":["macos"]}
+{"id":"hotkey-too-few-modifiers","argv":["settings","hotkey","ctrl+b"],"error":"hotkey 'ctrl+b' needs at least two modifiers, one of them cmd or ctrl (e.g. ctrl+opt+cmd+b or cmd+opt+b)","platforms":["macos"]}
+{"id":"hotkey-unsupported-key","argv":["settings","hotkey","ctrl+opt+tab"],"error":"hotkey key must be a letter, a digit or F1–F12, not 'tab'","platforms":["macos"]}
+{"id":"hotkey-multiple-keys","argv":["settings","hotkey","ctrl+opt+a+b"],"error":"more than one key in hotkey 'ctrl+opt+a+b'","platforms":["macos"]}
+{"id":"hotkey-missing-key","argv":["settings","hotkey","ctrl+opt"],"error":"no key in hotkey 'ctrl+opt': end it with a letter, digit or F-key, e.g. ctrl+opt+cmd+b","platforms":["macos"]}
+{"id":"auto-send-add-missing-target","argv":["settings","auto-send","add"],"error":"usage: backstage settings auto-send add <app|bundle-id> [--for 2h | --until 18:00|tomorrow] [--as-is] [--confirm]","platforms":["macos"]}
+{"id":"auto-send-remove-missing-target","argv":["settings","auto-send","remove"],"error":"usage: backstage settings auto-send remove <app|bundle-id>","platforms":["macos"]}
