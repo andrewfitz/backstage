@@ -30,8 +30,10 @@ constexpr wchar_t windowClass[] = L"BackstageE0NativeRdp";
 constexpr wchar_t gateName[] = L"Global\\Backstage.E0.ChildSessionProbe";
 constexpr wchar_t scratchPrefix[] = L"BackstageE0Child-";
 constexpr wchar_t loopback[] = L"localhost";
+constexpr char desktopSizeOption[] = "--desktop-1024x768";
 bool supervised = false;
 bool connecting = false;
+bool explicitDesktopSize = false;
 std::wstring permit;
 int exitCode = EXIT_FAILURE;
 
@@ -249,7 +251,73 @@ HRESULT check_wts_before_connect() {
     return enabled && empty ? S_OK : E_UNEXPECTED;
 }
 
-bool verify_preconnect(IDispatch* client) {
+HRESULT get_advanced_settings(IDispatch* client, Value& advanced) {
+    const HRESULT hr = invoke(client, L"AdvancedSettings9", DISPATCH_PROPERTYGET, &advanced.data);
+    if (FAILED(hr)) return hr;
+    return advanced.data.vt == VT_DISPATCH && advanced.data.pdispVal ? S_OK : E_NOINTERFACE;
+}
+
+HRESULT read_integer(IDispatch* object, const wchar_t* name, LONG& number) {
+    Value observed;
+    const HRESULT hr = invoke(object, name, DISPATCH_PROPERTYGET, &observed.data);
+    if (FAILED(hr)) return hr;
+    if (observed.data.vt != VT_I4) return DISP_E_TYPEMISMATCH;
+    number = observed.data.lVal;
+    return S_OK;
+}
+
+void report_integer(IDispatch* object, const wchar_t* name, const char* stage) {
+    step(stage, [&] {
+        LONG number = 0;
+        const HRESULT hr = read_integer(object, name, number);
+        if (SUCCEEDED(hr))
+            std::printf("{\"event\":\"native_control_property\",\"name\":\"%ls\",\"value\":%ld}\n", name, number);
+        return hr;
+    });
+}
+
+void report_client_geometry(HWND host, HWND control, IDispatch* client) {
+    step("native_client_geometry", [&] {
+        RECT hostArea{}, controlArea{};
+        if (!GetClientRect(host, &hostArea) || !GetClientRect(control, &controlArea)) {
+            const DWORD error = GetLastError();
+            return error ? HRESULT_FROM_WIN32(error) : E_FAIL;
+        }
+        std::printf("{\"event\":\"native_client_geometry\",\"host_width_px\":%ld,\"host_height_px\":%ld,"
+                    "\"control_width_px\":%ld,\"control_height_px\":%ld,\"control_dpi\":%u}\n",
+                    hostArea.right - hostArea.left, hostArea.bottom - hostArea.top,
+                    controlArea.right - controlArea.left, controlArea.bottom - controlArea.top, GetDpiForWindow(control));
+        return S_OK;
+    });
+    report_integer(client, L"DesktopWidth", "native_read_DesktopWidth");
+    report_integer(client, L"DesktopHeight", "native_read_DesktopHeight");
+    report_integer(client, L"ColorDepth", "native_read_ColorDepth");
+    Value advanced;
+    if (SUCCEEDED(step("native_read_AdvancedSettings9", [&] { return get_advanced_settings(client, advanced); })))
+        report_integer(advanced.data.pdispVal, L"RDPPort", "native_read_RDPPort");
+}
+
+bool set_explicit_desktop_size(IDispatch* client) {
+    constexpr LONG width = 1024;
+    constexpr LONG height = 768;
+    static_assert(width >= 200 && width <= 8192 && height >= 200 && height <= 8192);
+    std::printf("{\"event\":\"native_desktop_size_opt_in\",\"width_px\":%ld,\"height_px\":%ld}\n", width, height);
+    const auto set = [&](const wchar_t* name, LONG size) {
+        Value value;
+        value.data.vt = VT_I4;
+        value.data.lVal = size;
+        const HRESULT writeHr = invoke(client, name, DISPATCH_PROPERTYPUT, &value.data);
+        if (FAILED(writeHr)) return writeHr;
+        LONG observed = 0;
+        const HRESULT readHr = read_integer(client, name, observed);
+        if (FAILED(readHr)) return readHr;
+        return observed == size ? S_OK : E_UNEXPECTED;
+    };
+    return SUCCEEDED(step("native_set_DesktopWidth", [&] { return set(L"DesktopWidth", width); })) &&
+           SUCCEEDED(step("native_set_DesktopHeight", [&] { return set(L"DesktopHeight", height); }));
+}
+
+bool verify_preconnect(HWND host, HWND control, IDispatch* client) {
     ExtendedSettings* rawSettings = nullptr;
     const HRESULT settingsHr = step("native_preconnect_extended_settings", [&] {
         return client->QueryInterface(extendedSettings, reinterpret_cast<void**>(&rawSettings));
@@ -265,15 +333,17 @@ bool verify_preconnect(IDispatch* client) {
                         static_cast<int>(state.data.iVal));
             return state.data.iVal == 0 ? S_OK : E_UNEXPECTED;
         }))) return false;
-    return SUCCEEDED(step("native_preconnect_Server", [&] { return verify_server(client); })) &&
+    const bool verified = SUCCEEDED(step("native_preconnect_Server", [&] { return verify_server(client); })) &&
            SUCCEEDED(step("native_preconnect_ConnectToChildSession", [&] {
                return verify_extended(settings.get(), L"ConnectToChildSession");
            })) &&
            SUCCEEDED(step("native_preconnect_IgnoreServerGeneratedMouseMoves", [&] {
                // The setter is required. The SDK does not document this specific getter.
                return verify_extended(settings.get(), L"IgnoreServerGeneratedMouseMoves", false);
-           })) &&
-           SUCCEEDED(step("native_preconnect_wts", check_wts_before_connect));
+           }));
+    if (!verified) return false;
+    report_client_geometry(host, control, client);
+    return SUCCEEDED(step("native_preconnect_wts", check_wts_before_connect));
 }
 
 bool configure(IDispatch* client) {
@@ -296,11 +366,7 @@ bool configure(IDispatch* client) {
     if (FAILED(step("native_verify_Server", [&] { return verify_server(client); }))) return false;
 
     Value advanced;
-    if (FAILED(step("native_get_AdvancedSettings9", [&] {
-            const HRESULT result = invoke(client, L"AdvancedSettings9", DISPATCH_PROPERTYGET, &advanced.data);
-            if (FAILED(result)) return result;
-            return advanced.data.vt == VT_DISPATCH && advanced.data.pdispVal ? S_OK : E_NOINTERFACE;
-        }))) return false;
+    if (FAILED(step("native_get_AdvancedSettings9", [&] { return get_advanced_settings(client, advanced); }))) return false;
     IDispatch* properties = advanced.data.pdispVal;
 
     Value audio;
@@ -480,13 +546,18 @@ bool wait_for_connection(HWND window, IDispatch* client, const RdpEvents& events
     return false;
 }
 
-bool connect_child(HWND window, IOleObject* control) {
+bool read_or_connect(HWND window, HWND child, IOleObject* control) {
     IDispatch* rawDispatch = nullptr;
     const HRESULT dispatchHr = step("native_query_IDispatch", [&] {
         return control->QueryInterface(IID_IDispatch, reinterpret_cast<void**>(&rawDispatch));
     });
     ComPtr<IDispatch> client(rawDispatch);
-    if (FAILED(dispatchHr) || !configure(client.get())) return false;
+    if (FAILED(dispatchHr) || (explicitDesktopSize && !set_explicit_desktop_size(client.get()))) return false;
+    if (!connecting) {
+        report_client_geometry(window, child, client.get());
+        return true;
+    }
+    if (!configure(client.get())) return false;
 
     IConnectionPointContainer* rawContainer = nullptr;
     const HRESULT containerHr = step("native_event_container", [&] {
@@ -509,7 +580,7 @@ bool connect_child(HWND window, IOleObject* control) {
     bool passed = false;
     if (!wait_for_grant(window)) {
         std::puts("{\"event\":\"error\",\"stage\":\"native_connect_authorization_missing\"}");
-    } else if (!verify_preconnect(client.get()) || !supervisor_present()) {
+    } else if (!verify_preconnect(window, child, client.get()) || !supervisor_present()) {
         std::puts("{\"event\":\"error\",\"stage\":\"native_connect_readback_unverified\"}");
     } else {
         std::puts("{\"event\":\"connect_requested\"}");
@@ -580,6 +651,7 @@ bool diagnose(HWND window) {
     } else {
         passed = false;
     }
+    HWND child = nullptr;
     if (passed) {
         IOleInPlaceObject* rawInPlace = nullptr;
         passed = SUCCEEDED(step("QueryInterface_IOleInPlaceObject", [&] {
@@ -587,7 +659,6 @@ bool diagnose(HWND window) {
         }));
         ComPtr<IOleInPlaceObject> inPlace(rawInPlace);
         if (passed) {
-            HWND child = nullptr;
             passed = SUCCEEDED(step("GetControlWindow", [&] {
                 const HRESULT hr = inPlace->GetWindow(&child);
                 if (FAILED(hr)) return hr;
@@ -596,7 +667,7 @@ bool diagnose(HWND window) {
         }
     }
     if (passed) std::puts("{\"event\":\"native_host_ready\"}");
-    if (passed && connecting) passed = connect_child(window, control.get());
+    if (passed) passed = read_or_connect(window, child, control.get());
     if (attached) {
         const HRESULT closed = step("Close", [&] { return control->Close(OLECLOSE_NOSAVE); }, true);
         const HRESULT detached = step("DetachClientSite", [&] { return control->SetClientSite(nullptr); }, true);
@@ -622,6 +693,8 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wParam, LPARAM lP
 }  // namespace
 
 int main(int argc, char** argv) {
+    explicitDesktopSize = argc > 1 && std::strcmp(argv[argc - 1], desktopSizeOption) == 0;
+    if (explicitDesktopSize) --argc;
     if (argc == 2 && std::strcmp(argv[1], "--supervised-diagnose") == 0) {
         supervised = true;
     } else if (argc == 2 && std::strcmp(argv[1], "--supervised-connect") == 0) {
