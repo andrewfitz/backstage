@@ -1,16 +1,76 @@
 #include "common.h"
 
-#include <string_view>
-
 static DWORD fixturePid;
+static DWORD sinkPid;
+static HWND sinkWindow;
+static const wchar_t* runNonce;
+static bool timestampFailed;
+static HANDLE watchedFixture;
+static HANDLE watchedSink;
+
+static bool processes_alive() {
+    return WaitForSingleObject(watchedFixture, 0) == WAIT_TIMEOUT &&
+           WaitForSingleObject(watchedSink, 0) == WAIT_TIMEOUT;
+}
+
+static bool is_sink_window(HWND window, DWORD pid) {
+    wchar_t name[sizeof(keySinkClass) / sizeof(wchar_t) + 1]{};
+    return pid == sinkPid && window &&
+           GetClassNameW(window, name, static_cast<int>(sizeof(name) / sizeof(wchar_t))) &&
+           std::wcscmp(name, keySinkClass) == 0;
+}
+
+struct SinkSearch {
+    HWND match = nullptr;
+    bool ambiguous = false;
+};
+
+static BOOL CALLBACK find_sink(HWND window, LPARAM context) {
+    auto& search = *reinterpret_cast<SinkSearch*>(context);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(window, &pid);
+    if (is_sink_window(window, pid)) {
+        if (search.match) {
+            search.ambiguous = true;
+        }
+        search.match = window;
+    }
+    return TRUE;
+}
+
+struct Foreground {
+    bool fixture;
+    bool sink;
+};
+
+static Foreground classify(HWND window) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(window, &pid);
+    return {pid == fixturePid, sinkPid && pid == sinkPid && window == sinkWindow};
+}
 
 static void CALLBACK observe(HWINEVENTHOOK, DWORD event, HWND window, LONG object,
                              LONG child, DWORD, DWORD eventTime) {
+    if (sinkPid && !processes_alive()) {
+        return;
+    }
     if (event == EVENT_SYSTEM_FOREGROUND) {
-        DWORD pid = 0;
-        GetWindowThreadProcessId(window, &pid);
-        std::printf("{\"event\":\"foreground\",\"fixture\":%s,\"tick32_ms\":%lu}\n",
-                    pid == fixturePid ? "true" : "false", eventTime);
+        const auto counter = sinkPid ? query_qpc() : 0;
+        timestampFailed |= counter < 0;
+        const auto state = classify(window);
+        if (sinkPid && !processes_alive()) {
+            return;
+        }
+        std::printf("{\"event\":\"foreground\",\"fixture\":%s,\"tick32_ms\":%lu",
+                    state.fixture ? "true" : "false", eventTime);
+        if (sinkPid) {
+            std::printf(",\"sink\":%s,\"qpc\":%lld,\"run_nonce\":\"%ls\"",
+                        state.sink ? "true" : "false", counter, runNonce);
+            if (state.fixture) {
+                std::printf(",\"fixture_window\":\"%p\"", static_cast<void*>(window));
+            }
+        }
+        std::puts("}");
     } else if (object == OBJID_WINDOW && child == CHILDID_SELF && window) {
         // The hook is filtered to the fixture PID by Windows, including for destroy events.
         const char* kind = "window_move";
@@ -44,10 +104,10 @@ struct EventHook {
     }
 };
 
-struct FixtureProcess {
+struct ProcessHandle {
     HANDLE handle = nullptr;
 
-    ~FixtureProcess() {
+    ~ProcessHandle() {
         if (handle) {
             CloseHandle(handle);
         }
@@ -55,30 +115,42 @@ struct FixtureProcess {
 };
 
 struct ScopedRun {
-    FixtureProcess fixture;
+    ProcessHandle fixture;
+    ProcessHandle sink;
     const wchar_t* nonce;
     unsigned long long birth = 0;
+    unsigned long long sinkBirth = 0;
 
     explicit ScopedRun(const wchar_t* runNonce) : nonce(runNonce) {
         if (!nonce) {
             return;
         }
-        const std::wstring_view value(nonce);
-        if (value.size() != 32 || value.find_first_not_of(L"0123456789abcdef") != value.npos) {
-            throw std::runtime_error("RUN_NONCE must be 32 lowercase hexadecimal digits");
-        }
+        validate_nonce(nonce);
         fixture.handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, fixturePid);
-        FILETIME creation{}, exit{}, kernel{}, user{};
-        if (!fixture.handle || !GetProcessTimes(fixture.handle, &creation, &exit, &kernel, &user)) {
-            throw std::runtime_error("could not identify fixture process");
+        birth = process_birth(fixture.handle, "could not identify fixture process");
+        if (sinkPid) {
+            sink.handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, sinkPid);
+            sinkBirth = process_birth(sink.handle, "could not identify key sink process");
+            SinkSearch search;
+            if (!EnumWindows(find_sink, reinterpret_cast<LPARAM>(&search)) || search.ambiguous || !search.match) {
+                throw std::runtime_error("expected exactly one BackstageTestKeySink window for SINK_PID");
+            }
+            sinkWindow = search.match;
+            watchedFixture = fixture.handle;
+            watchedSink = sink.handle;
         }
-        birth = (static_cast<unsigned long long>(creation.dwHighDateTime) << 32)
-              | creation.dwLowDateTime;
     }
 
     void verify_alive() const {
         if (nonce && WaitForSingleObject(fixture.handle, 0) != WAIT_TIMEOUT) {
             throw std::runtime_error("fixture process exited during recording");
+        }
+        if (sinkPid) {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(sinkWindow, &pid);
+            if (WaitForSingleObject(sink.handle, 0) != WAIT_TIMEOUT || !is_sink_window(sinkWindow, pid)) {
+                throw std::runtime_error("key sink process or window exited during recording");
+            }
         }
     }
 
@@ -87,11 +159,7 @@ struct ScopedRun {
             return 0;
         }
         verify_alive();
-        LARGE_INTEGER counter{};
-        if (!QueryPerformanceCounter(&counter)) {
-            throw std::runtime_error("QueryPerformanceCounter failed");
-        }
-        return counter.QuadPart;
+        return ::timestamp();
     }
 
     void append(long long counter) const {
@@ -100,16 +168,28 @@ struct ScopedRun {
                         fixturePid, birth, nonce, counter);
         }
     }
+
+    void append_sink(Foreground state) const {
+        std::printf(",\"sink_pid\":%lu,\"sink_birth_100ns\":%llu,\"sink_window\":\"%p\",\"sink_foreground\":%s",
+                    sinkPid, sinkBirth, static_cast<void*>(sinkWindow), state.sink ? "true" : "false");
+    }
 };
 
 int wmain(int argc, wchar_t** argv) {
     try {
-        if (argc != 3 && argc != 4) {
-            throw std::runtime_error("usage: events SECONDS FIXTURE_PID [RUN_NONCE]");
+        if (argc < 3 || argc > 5) {
+            throw std::runtime_error("usage: events SECONDS FIXTURE_PID [RUN_NONCE [SINK_PID]]");
         }
         const auto duration = number(argv[1], 1, 600) * 1000;
         fixturePid = number(argv[2], 1, MAXDWORD);
-        ScopedRun run(argc == 4 ? argv[3] : nullptr);
+        runNonce = argc >= 4 ? argv[3] : nullptr;
+        if (argc == 5) {
+            sinkPid = number(argv[4], 1, MAXDWORD);
+            if (sinkPid == fixturePid) {
+                throw std::runtime_error("fixture and key sink must be different processes");
+            }
+        }
+        ScopedRun run(runNonce);
         EventHook windows(EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, fixturePid);
         EventHook location(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, fixturePid);
         EventHook foreground(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, 0);
@@ -119,16 +199,21 @@ int wmain(int argc, wchar_t** argv) {
         if (!GetCursorInfo(&previous)) {
             throw std::runtime_error("GetCursorInfo failed");
         }
-        DWORD pid = 0;
-        GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+        const auto initialForeground = classify(GetForegroundWindow());
         const auto started = GetTickCount64();
         const auto ready = run.timestamp();
         std::printf("{\"event\":\"ready\",\"fixture_foreground\":%s",
-                    pid == fixturePid ? "true" : "false");
+                    initialForeground.fixture ? "true" : "false");
         run.append(ready);
+        if (sinkPid) {
+            run.append_sink(initialForeground);
+        }
         std::puts("}");
         std::fflush(stdout);
         for (;;) {
+            if (sinkPid) {
+                run.verify_alive();
+            }
             // Drain the event queue and sample the cursor after the final bound.
             const auto finished = elapsed(started) >= duration;
             const auto observedThrough = finished ? run.timestamp() : 0;
@@ -155,9 +240,17 @@ int wmain(int argc, wchar_t** argv) {
                 previous = current;
             }
             if (finished) {
+                const auto finalForeground = sinkPid ? classify(GetForegroundWindow()) : Foreground{};
                 run.verify_alive();
+                if (timestampFailed) {
+                    throw std::runtime_error("QueryPerformanceCounter failed");
+                }
                 std::printf("{\"event\":\"done\"");
                 run.append(observedThrough);
+                if (sinkPid) {
+                    std::printf(",\"fixture_foreground\":%s", finalForeground.fixture ? "true" : "false");
+                    run.append_sink(finalForeground);
+                }
                 std::puts("}");
                 return 0;
             }

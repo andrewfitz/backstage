@@ -40,6 +40,31 @@ contain `fixture_pid`, `fixture_birth_100ns`, `run_nonce` and monotonic `qpc`
 bounds for comparison with the caller's action timestamps. The nonce is 32
 lowercase hexadecimal digits. An exited fixture invalidates the recording.
 
+For a test that needs to correlate foreground transitions with focused key
+delivery, start `keys SECONDS RUN_NONCE` and wait for its `ready` record. Then
+start `events SECONDS FIXTURE_PID RUN_NONCE SINK_PID` with the same nonce and
+the PID from the key sink's `ready` record. Give the key sink enough time to
+outlast the entire event recording. Match both recorders' sink PID, creation
+time and window handle at their boundaries.
+
+The key sink adds `run_nonce`, `qpc`, `sink_pid` and `sink_birth_100ns`
+to both boundaries and reports the same `window` in each. Key rows add a
+QPC timestamp sampled inside the focused test window's message handler.
+The event recorder holds both process handles, finds the sole
+`BackstageTestKeySink` window owned by the sink process, and fails if either
+process or the sink window goes away during acquisition. Its boundary rows
+carry both process identities, `sink_window`, `fixture_foreground` and
+`sink_foreground`. Foreground rows add `run_nonce`, `sink` and the QPC
+timestamp sampled in the callback. A fixture foreground row also carries
+its `fixture_window`. The existing `tick32_ms` field is the system event
+timestamp. Callback delivery can lag it.
+
+The event recorder samples its initial foreground state before its
+`ready` QPC bound and drains queued events before sampling the final
+foreground state and emitting `done`. Its `done` QPC bound is taken
+before this final drain. Read both streams through EOF and require exit
+code zero and their final `done` records before accepting the evidence.
+
 ## Check coverage in the guest
 
 1. Confirm the display names and desktop rectangles with `pixels --list`. Record
