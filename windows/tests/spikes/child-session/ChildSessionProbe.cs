@@ -80,14 +80,19 @@ internal static class ChildSessionProbe
             if (args[0] != "Inspect" && args[0] != "Diagnose" && args[0] != "Connect" && args[0] != "EnableTemporarily")
                 return Fail("invalid_arguments", null);
             const string explicitSizeOption = "--desktop-1024x768";
+            const string limitedOption = "--native-host-limited=";
             bool explicitDesktopSize = args[args.Length - 1] == explicitSizeOption;
             int argumentCount = args.Length - (explicitDesktopSize ? 1 : 0);
-            bool nativeHost = argumentCount > 0 && args[argumentCount - 1] == "--native-host";
+            string hostOption = argumentCount > 0 ? args[argumentCount - 1] : "";
+            string limitedDigest = hostOption.StartsWith(limitedOption, StringComparison.Ordinal) ? hostOption.Substring(limitedOption.Length) : null;
+            bool nativeHost = hostOption == "--native-host" || limitedDigest != null;
             if (explicitDesktopSize && !nativeHost)
                 return Fail("invalid_arguments", null);
             if (nativeHost)
                 --argumentCount;
             bool mutating = args[0] == "Connect" || args[0] == "EnableTemporarily";
+            if (limitedDigest != null && (!mutating || !IsSha256Digest(limitedDigest)))
+                return Fail("invalid_limited_viewer_digest_or_mode", null);
             GuestPins expected = null;
             if (mutating)
             {
@@ -114,7 +119,7 @@ internal static class ChildSessionProbe
                     return Fail("previous_probe_interrupted", null);
                 }
 
-                try { return RunProbe(args[0], expected, nativeHost, explicitDesktopSize ? explicitSizeOption : null); }
+                try { return RunProbe(args[0], expected, nativeHost, explicitDesktopSize ? explicitSizeOption : null, limitedDigest); }
                 finally { gate.ReleaseMutex(); }
             }
         }
@@ -122,6 +127,14 @@ internal static class ChildSessionProbe
         {
             return Fail("probe_preflight", error);
         }
+    }
+
+    private static bool IsSha256Digest(string value)
+    {
+        if (value.Length != 64) return false;
+        foreach (char digit in value)
+            if (!Uri.IsHexDigit(digit)) return false;
+        return true;
     }
 
     private static string GuestIdentityMismatch(GuestPins pins)
@@ -188,7 +201,7 @@ internal static class ChildSessionProbe
         return 0;
     }
 
-    private static int RunProbe(string mode, GuestPins pins, bool nativeHost, string desktopSizeOption)
+    private static int RunProbe(string mode, GuestPins pins, bool nativeHost, string desktopSizeOption, string limitedDigest)
     {
         uint parent = ParentSession();
         bool wasEnabled = ChildSessionsEnabled();
@@ -221,23 +234,34 @@ internal static class ChildSessionProbe
         bool viewerExited = false;
         bool cleanupVerified = false;
         bool settingVerified = false;
-        bool keepNativeScratch = false;
+        bool useLimitedViewer = limitedDigest != null;
+        bool keepNativeScratch = useLimitedViewer;
         int result = 1;
         string runId = Guid.NewGuid().ToString("N");
         string scratch = Path.Combine(Path.GetTempPath(), "BackstageE0Child-" + runId);
         string journal = null;
         Mutex viewerPermit = null;
+        LimitedNativeViewer limited = null;
         try
         {
-            Directory.CreateDirectory(scratch);
+            if (!useLimitedViewer) Directory.CreateDirectory(scratch);
             if (!diagnose)
             {
-                string recoveryRoot = RecoveryRoot();
-                Directory.CreateDirectory(recoveryRoot);
-                if (Directory.GetDirectories(recoveryRoot).Length != 0)
+                string ordinaryRecovery = RecoveryRoot();
+                string limitedRecovery = LimitedNativeViewer.RecoveryPath();
+                if (HasRecovery(ordinaryRecovery) || HasRecovery(limitedRecovery))
                     return Fail("pending_child_recovery", null);
-                journal = Path.Combine(recoveryRoot, runId);
-                Directory.CreateDirectory(journal);
+                string recoveryRoot = useLimitedViewer ? limitedRecovery : ordinaryRecovery;
+                string attemptPath = Path.Combine(recoveryRoot, runId);
+                if (useLimitedViewer)
+                {
+                    limited = new LimitedNativeViewer(runId, attemptPath, desktopSizeOption, limitedDigest, parent);
+                    LimitedNativeViewer.CreateRecoveryDirectory(recoveryRoot);
+                    LimitedNativeViewer.CreateRecoveryDirectory(attemptPath);
+                }
+                else
+                    Directory.CreateDirectory(attemptPath);
+                journal = attemptPath;
                 using (var file = new FileStream(Path.Combine(journal, "attempt.txt"), FileMode.CreateNew, FileAccess.Write))
                 using (var writer = new StreamWriter(file))
                 {
@@ -248,70 +272,37 @@ internal static class ChildSessionProbe
                     file.Flush(true);
                 }
                 Trace("child_recovery_armed", "\"run_id\":\"" + runId + "\"");
-                bool created;
-                var permit = new Mutex(true, GateName + "." + runId, out created);
-                if (!created)
+                if (!useLimitedViewer)
                 {
-                    permit.Dispose();
-                    return Fail("viewer_supervisor_permit_unavailable", null);
+                    bool created;
+                    var permit = new Mutex(true, GateName + "." + runId, out created);
+                    if (!created)
+                    {
+                        permit.Dispose();
+                        return Fail("viewer_supervisor_permit_unavailable", null);
+                    }
+                    viewerPermit = permit;
                 }
-                viewerPermit = permit;
             }
+            Func<int> prepare = () => PrepareConnection(pins, parent, baseline, wasEnabled, () => enabledByProbe = true);
             if (!diagnose && !nativeHost)
             {
-                int prepared = PrepareConnection(pins, parent, baseline, wasEnabled, () => enabledByProbe = true);
+                int prepared = prepare();
                 if (prepared != 0)
                     return prepared;
             }
 
-            string executable = Assembly.GetExecutingAssembly().Location;
-            string arguments = diagnose ? "--viewer-diagnose" : "--viewer";
-            if (nativeHost)
-            {
-                executable = Path.Combine(Path.GetDirectoryName(executable), "RdpNativeHost.exe");
-                arguments = diagnose ? "--supervised-diagnose" : "--supervised-connect";
-                if (desktopSizeOption != null)
-                    arguments += " " + desktopSizeOption;
-            }
-            var start = new ProcessStartInfo(executable, arguments)
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                WorkingDirectory = scratch,
-                RedirectStandardInput = !diagnose
-            };
-            Trace("viewer_launch", null);
-            using (Process viewer = Process.Start(start))
+            if (limited != null)
             {
                 viewerStarted = true;
-                try
-                {
-                    if (!diagnose && !nativeHost)
-                    {
-                        using (StreamWriter input = viewer.StandardInput)
-                        {
-                            input.WriteLine(runId);
-                            input.WriteLine(pins.ComputerName);
-                            input.WriteLine(pins.MachineGuid.ToString("D"));
-                            input.WriteLine(pins.MacAddress);
-                        }
-                    }
-                    string checkpoint = Path.Combine(scratch, WorkerStageFile);
-                    if (nativeHost && !diagnose)
-                    {
-                        result = WatchNativeConnection(viewer, checkpoint, Path.Combine(journal, ChildIdFile),
-                            parent, baseline, () => PrepareConnection(pins, parent, baseline, wasEnabled, () => enabledByProbe = true));
-                    }
-                    else
-                        result = WatchViewer(viewer, checkpoint);
-                }
-                finally
-                {
-                    if (!viewer.HasExited)
-                        TerminateViewer(viewer);
-                    viewerExited = viewer.HasExited;
-                }
+                limited.Launch();
+                Trace("limited_viewer_verified", "\"integrity\":\"medium\",\"elevated\":false");
+                result = ObserveNativeConnection(poll => WatchLimitedViewer(limited, poll), () => limited.HasExited,
+                    limited.Send, Path.Combine(journal, ChildIdFile), parent, baseline, prepare);
             }
+            else
+                result = LaunchLocalViewer(nativeHost, diagnose, desktopSizeOption, scratch, runId, journal, pins,
+                    parent, baseline, prepare, ref viewerStarted, ref viewerExited);
         }
         catch (Exception error)
         {
@@ -319,6 +310,21 @@ internal static class ChildSessionProbe
         }
         finally
         {
+            if (limited != null)
+            {
+                try
+                {
+                    viewerExited = limited.StopAndRemove();
+                    if (viewerExited && viewerStarted) Trace("limited_viewer_task_removed", null);
+                }
+                catch (Exception error) { result = Fail("limited_viewer_task_cleanup", error); }
+                finally
+                {
+                    try { limited.Dispose(); }
+                    catch (Exception error) { result = Fail("limited_viewer_release", error); }
+                }
+                if (viewerStarted) Trace("limited_viewer_diagnostics_retained", "\"run_id\":\"" + runId + "\"");
+            }
             if (viewerPermit != null)
             {
                 viewerPermit.ReleaseMutex();
@@ -326,15 +332,12 @@ internal static class ChildSessionProbe
             }
             try
             {
-                try
+                if (!useLimitedViewer)
                 {
-                    ReplayViewerLog(Path.Combine(scratch, WorkerLogFile));
+                    try { ReplayViewerLog(Path.Combine(scratch, WorkerLogFile)); }
+                    catch (Exception error) { result = Fail("read_viewer_trace", error); }
                 }
-                catch (Exception error)
-                {
-                    result = Fail("read_viewer_trace", error);
-                }
-                if (nativeHost)
+                if (nativeHost && !useLimitedViewer)
                 {
                     keepNativeScratch = viewerStarted && !viewerExited;
                     if (!keepNativeScratch)
@@ -411,6 +414,70 @@ internal static class ChildSessionProbe
         return result;
     }
 
+    private static bool HasRecovery(string root)
+    {
+        try { return Directory.GetDirectories(root).Length != 0; }
+        catch (DirectoryNotFoundException) { return false; }
+    }
+
+    private static int LaunchLocalViewer(bool nativeHost, bool diagnose, string desktopSizeOption, string scratch,
+        string runId, string journal, GuestPins pins, uint parent, Dictionary<uint, int> baseline, Func<int> prepare,
+        ref bool viewerStarted, ref bool viewerExited)
+    {
+        string executable = Assembly.GetExecutingAssembly().Location;
+        string arguments = diagnose ? "--viewer-diagnose" : "--viewer";
+        if (nativeHost)
+        {
+            executable = Path.Combine(Path.GetDirectoryName(executable), "RdpNativeHost.exe");
+            arguments = diagnose ? "--supervised-diagnose" : "--supervised-connect";
+            if (desktopSizeOption != null)
+                arguments += " " + desktopSizeOption;
+        }
+        var start = new ProcessStartInfo(executable, arguments)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            WorkingDirectory = scratch,
+            RedirectStandardInput = !diagnose
+        };
+        Trace("viewer_launch", null);
+        using (Process viewer = Process.Start(start))
+        {
+            viewerStarted = true;
+            try
+            {
+                string checkpoint = Path.Combine(scratch, WorkerStageFile);
+                if (diagnose)
+                    return WatchViewer(viewer, checkpoint);
+                if (nativeHost)
+                {
+                    Stream pipe = viewer.StandardInput.BaseStream;
+                    Action<byte> send = command =>
+                    {
+                        pipe.WriteByte(command);
+                        pipe.Flush();
+                    };
+                    return ObserveNativeConnection(poll => WatchViewer(viewer, checkpoint, poll), () => viewer.HasExited,
+                        send, Path.Combine(journal, ChildIdFile), parent, baseline, prepare);
+                }
+                using (StreamWriter input = viewer.StandardInput)
+                {
+                    input.WriteLine(runId);
+                    input.WriteLine(pins.ComputerName);
+                    input.WriteLine(pins.MachineGuid.ToString("D"));
+                    input.WriteLine(pins.MacAddress);
+                }
+                return WatchViewer(viewer, checkpoint);
+            }
+            finally
+            {
+                if (!viewer.HasExited)
+                    TerminateViewer(viewer);
+                viewerExited = viewer.HasExited;
+            }
+        }
+    }
+
     private static void RetainNativeErrorReport(string scratch, string runId)
     {
         string source = Path.Combine(scratch, NativeErrorFile);
@@ -438,24 +505,22 @@ internal static class ChildSessionProbe
         }
     }
 
-    private static int WatchNativeConnection(Process viewer, string checkpoint, string ownershipPath,
-                                              uint parent, Dictionary<uint, int> baseline, Func<int> prepare)
+    private static int ObserveNativeConnection(Func<Func<string, int?>, int> watch, Func<bool> hasExited,
+        Action<byte> send, string ownershipPath, uint parent, Dictionary<uint, int> baseline, Func<int> prepare)
     {
         bool authorized = false;
         bool confirmed = false;
         uint ownedChild = NoSession;
-        Stream pipe = viewer.StandardInput.BaseStream;
-        int result = WatchViewer(viewer, checkpoint, stage =>
+        int result = watch(stage =>
         {
             if (stage == "native_waiting_for_authorization" && !authorized)
             {
-                if (viewer.HasExited)
+                if (hasExited())
                     return Fail("native_viewer_exited_before_authorization", null);
                 int prepared = prepare();
                 if (prepared != 0)
                     return prepared;
-                pipe.WriteByte((byte)'C');
-                pipe.Flush();
+                send((byte)'C');
                 authorized = true;
                 Trace("native_connect_authorized", null);
             }
@@ -464,7 +529,7 @@ internal static class ChildSessionProbe
                 return null;
 
             uint child = ChildId();
-            if (child == NoSession || child == 0 || child == parent || baseline.ContainsKey(child) || viewer.HasExited)
+            if (child == NoSession || child == 0 || child == parent || baseline.ContainsKey(child) || hasExited())
                 return null;
             if (ownedChild == NoSession)
                 ownedChild = RecordActiveChild(child, ownershipPath);
@@ -473,14 +538,43 @@ internal static class ChildSessionProbe
                 ChildOwnership owner = ChildOwnership.Read(ownershipPath);
                 if (owner == null || AssessCleanup(parent, baseline, owner) != ChildCleanup.LogoffOwned)
                     return Fail("native_connection_ownership_unverified", null);
-                pipe.WriteByte((byte)'D');
-                pipe.Flush();
+                send((byte)'D');
                 confirmed = true;
                 Trace("connected", "\"child_session_id\":" + child);
             }
             return null;
         });
         return result == 0 && !confirmed ? Fail("native_connection_unverified", null) : result;
+    }
+
+    private static int WatchLimitedViewer(LimitedNativeViewer viewer, Func<string, int?> poll)
+    {
+        var timer = Stopwatch.StartNew();
+        string stage = null;
+        while (!viewer.WaitForExit(50))
+        {
+            if (timer.ElapsedMilliseconds >= (stage == null ? StartBudgetMs : OverallBudgetMs))
+                return Fail("limited_viewer_watchdog_timeout", null);
+            int status = viewer.ReadStatus();
+            if (status == -1)
+            {
+                if (viewer.WaitForExit(1000)) break;
+                return Fail("limited_viewer_channel_closed", null);
+            }
+            if (status == 'R' && stage == null)
+                stage = "native_waiting_for_authorization";
+            else if (status == 'T' && stage == "native_waiting_for_authorization")
+                stage = "native_transport_live";
+            else if (status == 'L' && (stage == "native_waiting_for_authorization" || stage == "native_transport_live"))
+                stage = "native_login_live";
+            else if (status != 0)
+                return Fail("limited_viewer_protocol", null);
+            int? stop = poll(stage);
+            if (stop.HasValue) return stop.Value;
+        }
+        int result = viewer.ExitCode;
+        Trace("viewer_exit", "\"exit_code\":" + result + ",\"exit_hex\":\"0x" + result.ToString("X8") + "\"");
+        return result;
     }
 
     private static int WatchViewer(Process viewer, string checkpoint, Func<string, int?> poll = null)

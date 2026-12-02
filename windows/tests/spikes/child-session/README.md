@@ -36,7 +36,7 @@ When the setting is disabled, run the temporary-enable mode from the dedicated V
 
 Add `-OutputPath <path>` to keep the JSON Lines output. Add `-CompileOnly` to check compilation using inbox Windows PowerShell and .NET Framework. A scheduled run uses the caller's existing interactive logon and unregisters its task after the run.
 
-For a prebuilt run, compile `ChildSessionProbe.cs` and `ChildSessionSafety.cs` together against the .NET Framework 4.8.1 reference assemblies. Use `/target:exe`, the guest's platform, and references to `mscorlib.dll`, `System.dll`, `System.Drawing.dll`, and `System.Windows.Forms.dll`. Invoke the executable from the console account's interactive task or desktop and capture stdout and its exit code. `Inspect` and `Diagnose` take no pins. Pass the same three pins as positional arguments to the connection modes. [Microsoft .NET Framework reference assemblies](https://www.nuget.org/packages/Microsoft.NETFramework.ReferenceAssemblies.net481/)
+For a prebuilt run, compile `ChildSessionProbe.cs`, `ChildSessionSafety.cs`, and `LimitedNativeViewer.cs` together against the .NET Framework 4.8.1 reference assemblies. Use `/target:exe`, the guest's platform, and references to `mscorlib.dll`, `System.dll`, `System.Core.dll`, `System.Drawing.dll`, and `System.Windows.Forms.dll`. Invoke the executable from the console account's interactive task or desktop and capture stdout and its exit code. `Inspect` and `Diagnose` take no pins. Pass the same three pins as positional arguments to the connection modes. [Microsoft .NET Framework reference assemblies](https://www.nuget.org/packages/Microsoft.NETFramework.ReferenceAssemblies.net481/)
 
 ```powershell
 .\ChildSessionProbe.exe Connect GUEST-NAME GUEST-GUID GUEST-MAC
@@ -101,7 +101,7 @@ Live class 11 `Diagnose` reached the STA message loop and AxHost handle creation
 `RdpNativeHost.cpp` hosts class 11 in a fixed-size, nonactivating Win32 window from the signed-in console. It emits a marker before and after each OLE call, including client-site attachment, persistence initialization, in-place display and detachment. `native_host_ready` requires a valid control window beneath the host. A successful process exit also requires teardown to finish.
 
 ```bat
-cl /nologo /std:c++17 /EHsc /W4 /WX /MT RdpNativeHost.cpp /link ole32.lib oleaut32.lib user32.lib uuid.lib wtsapi32.lib
+cl /nologo /std:c++17 /EHsc /W4 /WX /MT RdpNativeHost.cpp /link ole32.lib oleaut32.lib user32.lib uuid.lib wtsapi32.lib advapi32.lib
 ```
 
 Run `RdpNativeHost.exe` without arguments in a bounded interactive task and capture stdout for read-only containment. The host reports `native_host_ready` after confirming that the ActiveX window belongs to the local container. [Client-site attachment](https://learn.microsoft.com/en-us/windows/win32/api/oleidl/nf-oleidl-ioleobject-setclientsite), [persistence initialization](https://learn.microsoft.com/en-us/windows/win32/api/ocidl/nf-ocidl-ipersiststreaminit-initnew), [OLE activation](https://learn.microsoft.com/en-us/windows/win32/api/oleidl/nf-oleidl-ioleobject-doverb)
@@ -138,3 +138,13 @@ The ARM64 diagnostic run verified the disconnected state, loopback server, both 
 The current native host reports the host and contained control's client dimensions in their Win32 client coordinate space, the control's DPI, and readbacks for `DesktopWidth`, `DesktopHeight`, `ColorDepth`, and `RDPPort`. A guarded connection measures them immediately before the final WTS readback and `Connect`. Run `RdpNativeHost.exe` or `ChildSessionProbe.exe Diagnose --native-host` in the signed-in console to collect the same measurements without enabling WTS or attempting a connection. [Client dimensions](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getclientrect)
 
 Append `--desktop-1024x768` after `--native-host`, or use `-ExplicitDesktopSize` with `-NativeHost` in the PowerShell wrapper, for a separate size experiment. The host logs `native_desktop_size_opt_in` before setting both documented desktop dimensions and requires exact readback of the chosen 1024 × 768 size. Diagnose still skips the connection in this mode. The default path measures the class defaults.
+
+### Limited Interactive connection experiment
+
+Place the same-architecture prebuilt `ChildSessionProbe.exe` and `RdpNativeHost.exe` under `%ProgramFiles%\BackstageTests\E0ChildSession` in the dedicated guest. The kit and both executables require administrators or system ownership and write access, with read and execute access for the console account. Run the prebuilt supervisor as the elevated signed-in console account and supply the native executable's SHA-256 from the verified external build. This experiment tests the viewer under a medium token. The earlier result leaves elevation as an untested variable. [Task Scheduler run levels](https://learn.microsoft.com/en-us/windows/win32/taskschd/principal-runlevel)
+
+```powershell
+.\ChildSessionProbe.exe EnableTemporarily GUEST-NAME GUEST-GUID GUEST-MAC --native-host-limited=NATIVE-SHA256
+```
+
+The supervisor starts one create-only, time-limited InteractiveToken task in the active console. It verifies the channel's client process, executable, session, SID, timing, and actual medium integrity before it enables WTS and authorizes `Connect`. The viewer verifies the channel's elevated server before proceeding. Only the elevated supervisor records WTS ownership and restores the setting. Timeouts stop only the specific Task Scheduler instance, and restoration requires verified task, process, and child cleanup. Recovery records stay in the protected kit's `Recovery` folder if cleanup is uncertain. Use `limited_viewer_diagnostics_retained` to find the viewer's console-user `%TEMP%\BackstageE0Child-<run-id>` output. [Interactive task launch](https://learn.microsoft.com/en-us/windows/win32/taskschd/registeredtask-runex), [named pipe client identity](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getnamedpipeclientprocessid), [task instance stop](https://learn.microsoft.com/en-us/windows/win32/taskschd/runningtask-stop)

@@ -109,12 +109,13 @@ $executable = Join-Path $runDirectory 'ChildSessionProbe.exe'
 $sources = @(
     (Join-Path $PSScriptRoot 'ChildSessionProbe.cs')
     (Join-Path $PSScriptRoot 'ChildSessionSafety.cs')
+    (Join-Path $PSScriptRoot 'LimitedNativeViewer.cs')
 )
 $records = @()
 $code = 1
 $stage = 'compile'
 try {
-    Add-Type -Path $sources -ReferencedAssemblies 'System', 'System.Drawing', 'System.Windows.Forms' `
+    Add-Type -Path $sources -ReferencedAssemblies 'System', 'System.Core', 'System.Drawing', 'System.Windows.Forms' `
         -OutputAssembly $executable -OutputType ConsoleApplication
     if ($CompileOnly) {
         $records = @('{"event":"compile_ok"}')
