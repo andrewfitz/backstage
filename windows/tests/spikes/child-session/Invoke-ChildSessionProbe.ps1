@@ -4,6 +4,9 @@ param(
     [string]$Mode = 'Inspect',
     [switch]$ScheduleInteractive,
     [string]$OutputPath,
+    [string]$ExpectedComputerName,
+    [string]$ExpectedMachineGuid,
+    [string]$ExpectedMacAddress,
     [switch]$CompileOnly
 )
 
@@ -29,6 +32,17 @@ function Publish-ProbeResult([string[]]$Lines, [int]$Code) {
     exit $Code
 }
 
+$pinArguments = @()
+if ($Mode -in 'Connect', 'EnableTemporarily' -and -not $CompileOnly) {
+    $machineGuid = [guid]::Empty
+    if ($ExpectedComputerName -notmatch '\A[A-Za-z0-9][A-Za-z0-9_-]{0,14}\z' -or
+        -not [guid]::TryParse($ExpectedMachineGuid, [ref]$machineGuid) -or $machineGuid -eq [guid]::Empty -or
+        $ExpectedMacAddress -notmatch '\A(?:[0-9A-Fa-f]{12}|(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2})\z') {
+        Publish-ProbeResult @((New-ProbeError 'guest_identity_pins_required' 1)) 1
+    }
+    $pinArguments = @($ExpectedComputerName, $machineGuid.ToString('D'), ($ExpectedMacAddress -replace '[:-]'))
+}
+
 New-Item -Path $runDirectory -ItemType Directory | Out-Null
 
 if ($ScheduleInteractive) {
@@ -45,6 +59,9 @@ if ($ScheduleInteractive) {
         $actionArgs = '-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy RemoteSigned ' +
             "-File `"$PSCommandPath`" -Mode $Mode -OutputPath `"$resultPath`""
         if ($CompileOnly) { $actionArgs += ' -CompileOnly' }
+        if ($pinArguments.Count) {
+            $actionArgs += " -ExpectedComputerName $($pinArguments[0]) -ExpectedMachineGuid $($pinArguments[1]) -ExpectedMacAddress $($pinArguments[2])"
+        }
         $action = New-ScheduledTaskAction -Execute $powerShell -Argument $actionArgs
         $runLevel = if ($Mode -eq 'EnableTemporarily' -and -not $CompileOnly) { 'Highest' } else { 'Limited' }
         $principal = New-ScheduledTaskPrincipal -UserId $sid -LogonType Interactive -RunLevel $runLevel
@@ -79,19 +96,22 @@ if ($ScheduleInteractive) {
 }
 
 $executable = Join-Path $runDirectory 'ChildSessionProbe.exe'
-$source = Join-Path $PSScriptRoot 'ChildSessionProbe.cs'
+$sources = @(
+    (Join-Path $PSScriptRoot 'ChildSessionProbe.cs')
+    (Join-Path $PSScriptRoot 'ChildSessionSafety.cs')
+)
 $records = @()
 $code = 1
 $stage = 'compile'
 try {
-    Add-Type -Path $source -ReferencedAssemblies 'System', 'System.Drawing', 'System.Windows.Forms' `
+    Add-Type -Path $sources -ReferencedAssemblies 'System', 'System.Drawing', 'System.Windows.Forms' `
         -OutputAssembly $executable -OutputType ConsoleApplication
     if ($CompileOnly) {
         $records = @('{"event":"compile_ok"}')
         $code = 0
     } else {
         $stage = 'run_probe'
-        $records = @(& $executable $Mode)
+        $records = @(& $executable $Mode @pinArguments)
         $code = $LASTEXITCODE
     }
 } catch {

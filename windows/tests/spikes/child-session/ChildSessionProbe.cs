@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
 using System.IO;
+using System.Net.NetworkInformation;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -13,15 +14,16 @@ using Microsoft.Win32;
 
 internal static class ChildSessionProbe
 {
-    private const uint NoSession = uint.MaxValue;
+    private const uint NoSession = ChildSessionSafety.NoSession;
     private const int ErrorNotFound = 1168;
     private const string ChildIdFile = "owned-child.txt";
     private const string WorkerLogFile = "viewer.jsonl";
     private const string WorkerStageFile = "viewer-stage.txt";
+    private const string GateName = @"Global\Backstage.E0.ChildSessionProbe";
     private const int StartBudgetMs = 45000;
     private const int OverallBudgetMs = 100000;
     private const int WtsActive = 0;
-    private const int WtsListen = 6;
+    private const int WtsListen = ChildSessionSafety.WtsListen;
     private const int WtsSessionInfoClass = 24;
     private const short RdpConnected = 1;
     private const uint InProcessServer = 1;
@@ -33,13 +35,33 @@ internal static class ChildSessionProbe
     public static int Main(string[] args)
     {
         Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture;
-        if (args.Length != 1)
+        if (args.Length == 0)
             return Fail("invalid_arguments", null);
 
         try
         {
             if (args[0] == "--viewer" || args[0] == "--viewer-diagnose")
             {
+                if (args.Length != 1)
+                    return Fail("invalid_arguments", null);
+                bool diagnose = args[0] == "--viewer-diagnose";
+                GuestPins pins = null;
+                string journal = null;
+                if (!diagnose)
+                {
+                    if (!Console.IsInputRedirected || !SupervisorHoldsGate(GateName))
+                        return Fail("viewer_supervisor_required", null);
+                    Guid run;
+                    if (!Guid.TryParseExact(Console.ReadLine(), "N", out run) ||
+                        !SupervisorHoldsGate(GateName + "." + run.ToString("N")))
+                        return Fail("viewer_supervisor_required", null);
+                    pins = GuestPins.Parse(Console.ReadLine(), Console.ReadLine(), Console.ReadLine());
+                    if (pins == null)
+                        return Fail("guest_identity_pins_required", null);
+                    journal = Path.Combine(RecoveryRoot(), run.ToString("N"));
+                    if (!File.Exists(Path.Combine(journal, "attempt.txt")))
+                        return Fail("viewer_supervisor_required", null);
+                }
                 using (var file = new FileStream(WorkerLogFile, FileMode.CreateNew, FileAccess.Write, FileShare.Read))
                 using (var viewerLog = new StreamWriter(file) { AutoFlush = true })
                 {
@@ -47,7 +69,7 @@ internal static class ChildSessionProbe
                     try
                     {
                         Stage("viewer_managed_entry");
-                        return RunViewer(args[0] == "--viewer-diagnose");
+                        return RunViewer(diagnose, pins, journal);
                     }
                     catch (Exception error) { return Fail(viewerStage, error); }
                     finally { log = Console.Out; }
@@ -56,9 +78,21 @@ internal static class ChildSessionProbe
 
             if (args[0] != "Inspect" && args[0] != "Diagnose" && args[0] != "Connect" && args[0] != "EnableTemporarily")
                 return Fail("invalid_arguments", null);
+            bool mutating = args[0] == "Connect" || args[0] == "EnableTemporarily";
+            GuestPins expected = null;
+            if (mutating)
+            {
+                if (args.Length != 4 || (expected = GuestPins.Parse(args[1], args[2], args[3])) == null)
+                    return Fail("guest_identity_pins_required", null);
+                string mismatch = GuestIdentityMismatch(expected);
+                if (mismatch != null)
+                    return Fail(mismatch, null);
+            }
+            else if (args.Length != 1)
+                return Fail("invalid_arguments", null);
 
             // All instances of this probe share the lock, including launches from a task.
-            using (var gate = new Mutex(false, @"Global\Backstage.E0.ChildSessionProbe"))
+            using (var gate = new Mutex(false, GateName))
             {
                 try
                 {
@@ -71,7 +105,7 @@ internal static class ChildSessionProbe
                     return Fail("previous_probe_interrupted", null);
                 }
 
-                try { return RunProbe(args[0]); }
+                try { return RunProbe(args[0], expected); }
                 finally { gate.ReleaseMutex(); }
             }
         }
@@ -81,7 +115,45 @@ internal static class ChildSessionProbe
         }
     }
 
-    private static int RunProbe(string mode)
+    private static string GuestIdentityMismatch(GuestPins pins)
+    {
+        using (var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+        using (var crypto = machine.OpenSubKey(@"SOFTWARE\Microsoft\Cryptography"))
+        {
+            var macs = new List<string>();
+            foreach (var adapter in NetworkInterface.GetAllNetworkInterfaces())
+                macs.Add(adapter.GetPhysicalAddress().ToString());
+            return pins.Mismatch(Environment.MachineName, crypto == null ? null : crypto.GetValue("MachineGuid") as string, macs);
+        }
+    }
+
+    private static bool SupervisorHoldsGate(string name)
+    {
+        Mutex gate;
+        if (!Mutex.TryOpenExisting(name, out gate))
+            return false;
+        using (gate)
+        {
+            try
+            {
+                if (!gate.WaitOne(0))
+                    return true;
+            }
+            catch (AbandonedMutexException) { }
+            gate.ReleaseMutex();
+            return false;
+        }
+    }
+
+    private static string RecoveryRoot()
+    {
+        string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (string.IsNullOrEmpty(local))
+            throw new IOException("The local application data directory is unavailable.");
+        return Path.Combine(local, "BackstageTests", "ChildSessionRecovery");
+    }
+
+    private static int RunProbe(string mode, GuestPins pins)
     {
         uint parent = ParentSession();
         bool wasEnabled = ChildSessionsEnabled();
@@ -109,18 +181,57 @@ internal static class ChildSessionProbe
         if (!wasEnabled && !diagnose && mode != "EnableTemporarily")
             return Fail("child_sessions_disabled", null);
 
-        bool changedSetting = false;
+        bool enabledByProbe = false;
         bool viewerStarted = false;
         bool viewerExited = false;
+        bool cleanupVerified = false;
+        bool settingVerified = false;
         int result = 1;
-        string scratch = Path.Combine(Path.GetTempPath(), "BackstageE0Child-" + Guid.NewGuid().ToString("N"));
+        string runId = Guid.NewGuid().ToString("N");
+        string scratch = Path.Combine(Path.GetTempPath(), "BackstageE0Child-" + runId);
+        string journal = null;
+        Mutex viewerPermit = null;
         try
         {
             Directory.CreateDirectory(scratch);
+            if (!diagnose)
+            {
+                string recoveryRoot = RecoveryRoot();
+                Directory.CreateDirectory(recoveryRoot);
+                if (Directory.GetDirectories(recoveryRoot).Length != 0)
+                    return Fail("pending_child_recovery", null);
+                journal = Path.Combine(recoveryRoot, runId);
+                Directory.CreateDirectory(journal);
+                using (var file = new FileStream(Path.Combine(journal, "attempt.txt"), FileMode.CreateNew, FileAccess.Write))
+                using (var writer = new StreamWriter(file))
+                {
+                    writer.WriteLine("mode=" + mode);
+                    writer.WriteLine("parent_session_id=" + parent);
+                    writer.WriteLine("child_sessions_originally_enabled=" + Boolean(wasEnabled));
+                    writer.Flush();
+                    file.Flush(true);
+                }
+                Trace("child_recovery_armed", "\"run_id\":\"" + runId + "\"");
+                bool created;
+                var permit = new Mutex(true, GateName + "." + runId, out created);
+                if (!created)
+                {
+                    permit.Dispose();
+                    return Fail("viewer_supervisor_permit_unavailable", null);
+                }
+                viewerPermit = permit;
+            }
             if (!wasEnabled && !diagnose)
             {
+                string mismatch = GuestIdentityMismatch(pins);
+                if (mismatch != null)
+                    return Fail(mismatch, null);
+                if (AssessCleanup(parent, baseline, null) != ChildCleanup.Clear)
+                    return Fail("preexisting_child_session", null);
+                if (ChildSessionsEnabled())
+                    return Fail("child_sessions_setting_changed", null);
                 EnableChildSessions(true);
-                changedSetting = true;
+                enabledByProbe = true;
                 Trace("temporarily_enabled", null);
             }
 
@@ -131,13 +242,27 @@ internal static class ChildSessionProbe
             {
                 UseShellExecute = false,
                 CreateNoWindow = true,
-                WorkingDirectory = scratch
+                WorkingDirectory = scratch,
+                RedirectStandardInput = !diagnose
             };
             Trace("viewer_launch", null);
             using (Process viewer = Process.Start(start))
             {
                 viewerStarted = true;
-                try { result = WatchViewer(viewer, Path.Combine(scratch, WorkerStageFile)); }
+                try
+                {
+                    if (!diagnose)
+                    {
+                        using (StreamWriter input = viewer.StandardInput)
+                        {
+                            input.WriteLine(runId);
+                            input.WriteLine(pins.ComputerName);
+                            input.WriteLine(pins.MachineGuid.ToString("D"));
+                            input.WriteLine(pins.MacAddress);
+                        }
+                    }
+                    result = WatchViewer(viewer, Path.Combine(scratch, WorkerStageFile));
+                }
                 finally
                 {
                     if (!viewer.HasExited)
@@ -152,6 +277,11 @@ internal static class ChildSessionProbe
         }
         finally
         {
+            if (viewerPermit != null)
+            {
+                viewerPermit.ReleaseMutex();
+                viewerPermit.Dispose();
+            }
             try
             {
                 try
@@ -164,8 +294,11 @@ internal static class ChildSessionProbe
                 }
                 if (viewerStarted && !viewerExited)
                     result = Fail("viewer_termination_unverified", null);
-                else if (viewerStarted && !diagnose)
-                    VerifyAndCleanChild(parent, baseline, Path.Combine(scratch, ChildIdFile));
+                else if (journal != null)
+                {
+                    VerifyAndCleanChild(parent, baseline, Path.Combine(journal, ChildIdFile));
+                    cleanupVerified = true;
+                }
             }
             catch (Exception error)
             {
@@ -175,16 +308,35 @@ internal static class ChildSessionProbe
             {
                 try
                 {
-                    if (changedSetting)
-                        EnableChildSessions(wasEnabled);
+                    bool restoreNeeded = enabledByProbe && ChildSessionsEnabled();
+                    // Recheck immediately before changing the shared setting.
+                    if (restoreNeeded && cleanupVerified)
+                        cleanupVerified = AssessCleanup(parent, baseline, null) == ChildCleanup.Clear;
+                    if (!ChildSessionSafety.RestoreTemporarySetting(restoreNeeded,
+                            cleanupVerified ? ChildCleanup.Clear : ChildCleanup.Unverified, () => EnableChildSessions(false)))
+                        result = Fail("setting_restore_deferred", null);
                     bool isEnabled = ChildSessionsEnabled();
                     Trace("setting_after", "\"child_sessions_enabled\":" + Boolean(isEnabled));
-                    if (isEnabled != wasEnabled)
+                    settingVerified = isEnabled == wasEnabled;
+                    if (!settingVerified && (!enabledByProbe || cleanupVerified))
                         result = Fail("setting_restore_unverified", null);
                 }
                 catch (Exception error)
                 {
                     result = Fail("setting_restore_failed", error);
+                }
+                if (journal != null)
+                {
+                    if (cleanupVerified && settingVerified)
+                    {
+                        try { Directory.Delete(journal, true); }
+                        catch (Exception error) { result = Fail("recovery_record_cleanup", error); }
+                    }
+                    else
+                    {
+                        RecordUnverifiedObservations(journal, parent);
+                        Trace("child_recovery_retained", "\"run_id\":\"" + runId + "\"");
+                    }
                 }
                 try
                 {
@@ -292,7 +444,7 @@ internal static class ChildSessionProbe
         return stage.Length > 0 && stage.Length <= 64;
     }
 
-    private static int RunViewer(bool diagnose)
+    private static int RunViewer(bool diagnose, GuestPins pins, string journal)
     {
         try
         {
@@ -356,7 +508,7 @@ internal static class ChildSessionProbe
                     uint child = ChildId();
                     if (ownedChild == NoSession && child != NoSession && child != parent && child != 0 &&
                         !baseline.ContainsKey(child) && Convert.ToInt16(ComGet(client, "Connected")) == RdpConnected)
-                        ownedChild = RecordActiveChild(child);
+                        ownedChild = RecordActiveChild(child, Path.Combine(journal, ChildIdFile));
                     if (loggedOn && ownedChild != NoSession && child == ownedChild)
                     {
                         Trace("connected", "\"child_session_id\":" + child);
@@ -382,10 +534,21 @@ internal static class ChildSessionProbe
                         }
 
                         Stage("viewer_connection_preflight");
+                        string mismatch = GuestIdentityMismatch(pins);
+                        if (mismatch != null || !SupervisorHoldsGate(GateName + "." + Path.GetFileName(journal)))
+                        {
+                            finish(Fail(mismatch ?? "viewer_supervisor_required", null));
+                            return;
+                        }
                         RequireSingleConsole(parent);
                         if (ChildId() != NoSession)
                         {
                             finish(Fail("preexisting_child_session", null));
+                            return;
+                        }
+                        if (!ChildSessionsEnabled())
+                        {
+                            finish(Fail("child_sessions_disabled", null));
                             return;
                         }
                         Stage("rdp_connect");
@@ -429,7 +592,7 @@ internal static class ChildSessionProbe
         }
     }
 
-    private static uint RecordActiveChild(uint child)
+    private static uint RecordActiveChild(uint child, string ownershipPath)
     {
         int state;
         if (!Sessions().TryGetValue(child, out state) || state != WtsActive)
@@ -438,9 +601,8 @@ internal static class ChildSessionProbe
         if (logonTime <= 0)
             return NoSession;
 
-        // The logon timestamp guards against ID reuse after Disconnect.
-        File.WriteAllLines(ChildIdFile + ".tmp", new[] { child.ToString(), logonTime.ToString() });
-        File.Move(ChildIdFile + ".tmp", ChildIdFile);
+        // Persist the pair before advertising ownership to the supervisor.
+        new ChildOwnership(child, logonTime).Save(ownershipPath);
         Trace("owned_child_observed", "\"child_session_id\":" + child);
         return child;
     }
@@ -562,48 +724,69 @@ internal static class ChildSessionProbe
 
     private static void VerifyAndCleanChild(uint parent, Dictionary<uint, int> baseline, string ownershipPath)
     {
-        uint ownedChild = NoSession;
-        long logonTime = 0;
-        string[] ownership = File.Exists(ownershipPath) ? File.ReadAllLines(ownershipPath) : new string[0];
-        bool hasOwnedChild = ownership.Length == 2 &&
-            uint.TryParse(ownership[0], NumberStyles.None, CultureInfo.InvariantCulture, out ownedChild) &&
-            long.TryParse(ownership[1], NumberStyles.None, CultureInfo.InvariantCulture, out logonTime) && logonTime > 0;
-        uint associated = ChildId();
-        if (!hasOwnedChild)
+        ChildOwnership owner = ChildOwnership.Read(ownershipPath);
+        ChildCleanup decision = AssessCleanup(parent, baseline, owner);
+        if (decision == ChildCleanup.Unverified)
+            throw new InvalidOperationException("A session identity or its ownership could not be verified.");
+        if (decision == ChildCleanup.LogoffOwned)
         {
-            if (associated != NoSession)
-                throw new InvalidOperationException("A child appeared without ownership evidence.");
+            if (!WTSLogoffSession(IntPtr.Zero, owner.SessionId, false))
+                throw new Win32Exception();
+            var clock = Stopwatch.StartNew();
+            while (clock.ElapsedMilliseconds < 10000)
+            {
+                decision = AssessCleanup(parent, baseline, null);
+                if (decision == ChildCleanup.Clear)
+                    break;
+                Thread.Sleep(100);
+            }
+            if (decision != ChildCleanup.Clear)
+                throw new TimeoutException("WTS did not confirm removal of the child and a clear console.");
+        }
+        Trace("child_cleanup", owner == null ? "\"state\":\"no_child\"" :
+            "\"state\":\"logged_off\",\"child_session_id\":" + owner.SessionId);
+    }
+
+    private static ChildCleanup AssessCleanup(uint parent, Dictionary<uint, int> baseline, ChildOwnership owner)
+    {
+        if (WTSGetActiveConsoleSessionId() != parent)
+            return ChildCleanup.Unverified;
+        uint associated = ChildId();
+        Dictionary<uint, int> current = Sessions();
+        long? time = owner != null && current.ContainsKey(owner.SessionId)
+            ? (long?)SessionLogonTime(owner.SessionId) : null;
+        return ChildSessionSafety.Evaluate(parent, baseline, associated, current, owner, time);
+    }
+
+    private static void RecordUnverifiedObservations(string journal, uint parent)
+    {
+        try
+        {
+            var candidates = new List<uint>();
             foreach (var session in Sessions())
             {
-                if (session.Value != WtsListen && !baseline.ContainsKey(session.Key))
-                    throw new InvalidOperationException("A session appeared without ownership evidence.");
+                if (session.Key != 0 && session.Key != parent && session.Value != WtsListen)
+                    candidates.Add(session.Key);
             }
-            Trace("child_cleanup", "\"state\":\"no_child\"");
-            return;
-        }
-
-        if (ownedChild == 0 || ownedChild == parent || ownedChild == NoSession || baseline.ContainsKey(ownedChild))
-            throw new InvalidOperationException("The candidate child was present before the probe.");
-
-        if (Sessions().ContainsKey(ownedChild))
-        {
-            if ((associated != NoSession && associated != ownedChild) || SessionLogonTime(ownedChild) != logonTime)
-                throw new InvalidOperationException("The candidate session identity changed before cleanup.");
-            if (!WTSLogoffSession(IntPtr.Zero, ownedChild, false))
-                throw new Win32Exception();
-        }
-
-        var clock = Stopwatch.StartNew();
-        while (clock.ElapsedMilliseconds < 10000)
-        {
-            if (ChildId() == NoSession && !Sessions().ContainsKey(ownedChild))
+            uint associated = ChildId();
+            if (associated != NoSession && !candidates.Contains(associated))
+                candidates.Add(associated);
+            var records = new List<string>();
+            foreach (uint id in candidates)
             {
-                Trace("child_cleanup", "\"state\":\"logged_off\",\"child_session_id\":" + ownedChild);
-                return;
+                string time = "unavailable";
+                try { time = SessionLogonTime(id).ToString(); }
+                catch (Win32Exception) { }
+                catch (InvalidOperationException) { }
+                records.Add(id + " " + time);
             }
-            Thread.Sleep(100);
+            if (records.Count != 0)
+                File.WriteAllLines(Path.Combine(journal, "unverified-candidates.txt"), records);
         }
-        throw new TimeoutException("The logged-off child is still visible.");
+        catch (Exception error)
+        {
+            Fail("child_recovery_observation_failed", error);
+        }
     }
 
     private static uint ParentSession()

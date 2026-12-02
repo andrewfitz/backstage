@@ -11,29 +11,50 @@ powershell.exe -NoProfile -File $probe -ScheduleInteractive
 
 Use `-Mode Diagnose` to test the viewer in the same console while leaving the WTS setting untouched. It checks ActiveX registration, class-factory and license status, control creation, its STA message loop, the child-session properties, and the event subscription. The standalone executable accepts the same `Diagnose` argument.
 
-When the inspection shows child sessions are enabled, use the limited interactive task.
+For a connection, supply the computer name and MachineGuid recorded for the dedicated guest and the distinct NIC MAC assigned in its UTM configuration. A disk clone can have the original machine name and MachineGuid. The executable reads the local machine name and registry and requires exactly one interface with the expected MAC before it can connect or enable WTS. The operator pins all three values before dispatch.
 
 ```powershell
-powershell.exe -NoProfile -File $probe -ScheduleInteractive -Mode Connect
+$guest = @{
+    ExpectedComputerName = 'GUEST-NAME'
+    ExpectedMachineGuid = 'GUEST-GUID'
+    ExpectedMacAddress = 'GUEST-MAC'
+}
+
+# When child sessions are already enabled
+& $probe -ScheduleInteractive -Mode Connect @guest
 ```
 
 When the setting is disabled, run the temporary-enable mode from the dedicated VM's signed-in administrator PowerShell, or from an administrator SSH session for that same account.
 
 ```powershell
 # From the signed-in administrative desktop
-powershell.exe -NoProfile -File $probe -Mode EnableTemporarily
+& $probe -Mode EnableTemporarily @guest
 
 # From administrator SSH
-powershell.exe -NoProfile -File $probe -ScheduleInteractive -Mode EnableTemporarily
+& $probe -ScheduleInteractive -Mode EnableTemporarily @guest
 ```
 
 Add `-OutputPath <path>` to keep the JSON Lines output. Add `-CompileOnly` to check compilation using inbox Windows PowerShell and .NET Framework. A scheduled run uses the caller's existing interactive logon and unregisters its task after the run.
 
-For a prebuilt run, compile `ChildSessionProbe.cs` with the C# compiler against the .NET Framework 4.8.1 reference assemblies. Use `/target:exe`, the guest's platform, and references to `mscorlib.dll`, `System.dll`, `System.Drawing.dll`, and `System.Windows.Forms.dll`. Invoke the executable with `Inspect`, `Diagnose`, `Connect`, or `EnableTemporarily` from the console account's interactive task or desktop, and capture stdout and the process exit code. Each run uses a fresh temporary directory for its viewer checkpoints and session ownership evidence. [Microsoft .NET Framework reference assemblies](https://www.nuget.org/packages/Microsoft.NETFramework.ReferenceAssemblies.net481/)
+For a prebuilt run, compile `ChildSessionProbe.cs` and `ChildSessionSafety.cs` together against the .NET Framework 4.8.1 reference assemblies. Use `/target:exe`, the guest's platform, and references to `mscorlib.dll`, `System.dll`, `System.Drawing.dll`, and `System.Windows.Forms.dll`. Invoke the executable from the console account's interactive task or desktop and capture stdout and its exit code. `Inspect` and `Diagnose` take no pins. Pass the same three pins as positional arguments to the connection modes. [Microsoft .NET Framework reference assemblies](https://www.nuget.org/packages/Microsoft.NETFramework.ReferenceAssemblies.net481/)
+
+```powershell
+.\ChildSessionProbe.exe Connect GUEST-NAME GUEST-GUID GUEST-MAC
+.\ChildSessionProbe.exe EnableTemporarily GUEST-NAME GUEST-GUID GUEST-MAC
+```
 
 A passing connection has matching child IDs in `owned_child_observed`, `connected`, and `child_cleanup`, a `setting_after` value matching `preflight`, and exit code 0. The `process_machine` and `native_machine` fields identify the actual viewer supervisor and guest architecture (`0xAA64` is ARM64, `0x8664` is x64). The log contains WTS IDs, booleans, and numeric connection or failure codes. [WTS child ID](https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/nf-wtsapi32-wtsgetchildsessionid), [ActiveX events](https://learn.microsoft.com/en-us/windows/win32/termserv/imstscaxevents-interface), [Windows machine codes](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#machine-types)
 
-The probe refuses to connect if a child is already associated with its parent or another user session is present. The supervisor watches the viewer process, checks that any candidate for logoff was created by that connection, verifies the candidate ID disappeared, and restores the prior machine setting. If the session changed without ownership evidence, the probe reports `child_cleanup_unverified` and leaves that session untouched. Use the serial VM slot for the entire connection and cleanup. [WTS setting](https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/nf-wtsapi32-wtsenablechildsessions), [WTS logoff](https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/nf-wtsapi32-wtslogoffsession)
+The probe refuses to connect if a child is already associated with its parent or another user session is present. The supervisor waits for the viewer to exit and verifies the recorded child ID and WTS logon timestamp before logging it off. It checks for an empty child association and other sessions again immediately before disabling a temporary setting. Use the serial VM slot for the entire connection and cleanup. [WTS setting](https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/nf-wtsapi32-wtsenablechildsessions), [WTS logoff](https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/nf-wtsapi32-wtslogoffsession)
+
+An uncertain cleanup returns a structured error and retains the recovery record outside the viewer's temporary directory. `child_recovery_retained` supplies the run ID under `%LOCALAPPDATA%\BackstageTests\ChildSessionRecovery`. The record includes the original setting and parent session, the owned child ID and logon timestamp when established, and separate observations of any unverified candidates. `setting_restore_deferred` means the shared setting stayed enabled pending verified cleanup. The recovery record blocks another connection from that console profile until the retained attempt is resolved. Inspection and diagnosis remain available.
+
+Run the deterministic safety checks from this directory with PowerShell. They use simulated identities and session inventories and a temporary filesystem directory.
+
+```powershell
+Add-Type -Path ./ChildSessionSafety.cs, ./ChildSessionSafety.Tests.cs
+[ChildSessionSafetyTests]::Run()
+```
 
 E5 can reuse the connection evidence to test viewer visibility, rendering, stage startup, capture, input, and audio. E0 uses a visible, nonactivating viewer to reduce the variables in the connection test.
 
