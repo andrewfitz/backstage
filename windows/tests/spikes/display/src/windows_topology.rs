@@ -373,13 +373,26 @@ pub fn window_dpi(path: &Path) -> Result<u32> {
     Ok(dpi)
 }
 
-pub fn save_smallest_edge(before: &Snapshot, instance: &str) -> Result<(u32, (i32, i32))> {
+pub struct Placement {
+    pub shared: u32,
+    pub position: (i32, i32),
+    pub persisted: bool,
+    pub saved_before_write: Snapshot,
+}
+
+pub fn place_smallest_edge(
+    before: &Snapshot,
+    saved_baseline: &Snapshot,
+    instance: &str,
+) -> Result<Placement> {
     Session::read()?.require_console()?;
     let mut config = Config::active()?;
     ensure!(
         config.snapshot()? == *before,
         "CCD topology changed before validating placement"
     );
+    let saved_initial = Config::saved()?.snapshot()?;
+    let can_persist = before.can_persist(&saved_initial, saved_baseline, instance);
     let hidden = before.layout_target(instance)?;
     let originals = before.originals(instance);
     let max = hidden.bounds.width.max(hidden.bounds.height);
@@ -395,12 +408,29 @@ pub fn save_smallest_edge(before: &Snapshot, instance: &str) -> Result<(u32, (i3
             let mut fresh = Config::active()?;
             ensure!(
                 fresh.snapshot()? == *before,
-                "CCD topology changed before saving placement"
+                "CCD topology changed before applying placement"
             );
             fresh.move_source(hidden, position)?;
-            status(fresh.set(SDC_APPLY | SDC_SAVE_TO_DATABASE))
-                .context("SetDisplayConfig SDC_APPLY | SDC_SAVE_TO_DATABASE")?;
-            return Ok((shared, position));
+            ensure!(
+                Config::active()?.snapshot()? == *before,
+                "CCD topology changed before applying placement"
+            );
+            let saved_before_write = Config::saved()?.snapshot()?;
+            let persisted =
+                can_persist && before.can_persist(&saved_before_write, saved_baseline, instance);
+            Session::read()?.require_console()?;
+            let flags = if persisted {
+                SDC_APPLY | SDC_SAVE_TO_DATABASE
+            } else {
+                SDC_APPLY
+            };
+            status(fresh.set(flags)).context("SetDisplayConfig placement")?;
+            return Ok(Placement {
+                shared,
+                position,
+                persisted,
+                saved_before_write,
+            });
         }
     }
     bail!("CCD rejected every nonoverlapping edge candidate");
