@@ -5,6 +5,22 @@ static bool timedOut;
 static const wchar_t* runNonce;
 static long long ended;
 static bool timestampFailed;
+static bool invalidStream;
+
+static bool is_e8_key(WPARAM key) {
+    switch (key) {
+    case 'A':
+    case 'S':
+    case 'D':
+    case 'F':
+    case 'J':
+    case 'K':
+    case 'L':
+        return true;
+    default:
+        return false;
+    }
+}
 
 static void boundary(const char* event, HWND window, unsigned long long birth, long long counter) {
     std::printf("{\"event\":\"%s\",\"window\":\"%p\",\"run_nonce\":\"%ls\",\"qpc\":%lld,"
@@ -29,6 +45,11 @@ static LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wparam
     case WM_KEYUP:
     case WM_SYSKEYUP:
         if (GetForegroundWindow() == window && GetFocus() == window) {
+            if (runNonce && !is_e8_key(wparam)) {
+                invalidStream = true;
+                DestroyWindow(window);
+                return 0;
+            }
             const auto counter = runNonce ? query_qpc() : 0;
             timestampFailed |= counter < 0;
             const bool down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
@@ -109,6 +130,9 @@ int wmain(int argc, wchar_t** argv) {
         BOOL status;
         while ((status = GetMessageW(&message, nullptr, 0, 0)) > 0) {
             DispatchMessageW(&message);
+        }
+        if (invalidStream) {
+            throw std::runtime_error("invalid key stream");
         }
         if (status < 0 || !timedOut) {
             throw std::runtime_error("key sink closed before the recording interval ended");

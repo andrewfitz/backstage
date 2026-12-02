@@ -50,6 +50,10 @@ time and window handle at their boundaries.
 The key sink adds `run_nonce`, `qpc`, `sink_pid` and `sink_birth_100ns`
 to both boundaries and reports the same `window` in each. Key rows add a
 QPC timestamp sampled inside the focused test window's message handler.
+This mode accepts only the E8 test keys `A`, `S`, `D`, `F`, `J`, `K`
+and `L`. Any other focused key ends the recording with a generic stream
+error. The recorder omits that key from the stream.
+
 The event recorder holds both process handles, finds the sole
 `BackstageTestKeySink` window owned by the sink process, and fails if either
 process or the sink window goes away during acquisition. Its boundary rows
