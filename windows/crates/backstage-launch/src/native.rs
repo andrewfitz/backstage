@@ -475,9 +475,7 @@ pub fn launch_display_guarded(
         return Err(system("resume launch process"));
     }
     let hook_ready = if let Some(hook) = hooked.as_mut() {
-        let ready = hook.wait_ready(verify);
-        verify()?;
-        ready.is_ok()
+        wait_for_hook(hook.as_mut(), verify)?
     } else {
         false
     };
@@ -527,6 +525,23 @@ pub fn launch_display_guarded(
         hooked,
         hook_ready,
     })
+}
+
+fn wait_for_hook(
+    hook: &mut dyn HookSession,
+    verify: &dyn Fn() -> Result<(), LaunchError>,
+) -> Result<bool, LaunchError> {
+    let ready = hook.wait_ready(verify);
+    verify()?;
+    match ready {
+        Ok(()) => Ok(true),
+        Err(LaunchError::System { source, .. }) if source.kind() == io::ErrorKind::TimedOut => {
+            // The same process and channel remain owned. A later release still needs its
+            // correlated acknowledgement and cannot infer anything from this timeout.
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn prepare_hook(
@@ -956,6 +971,46 @@ mod tests {
         let environment = environment(&BTreeMap::new(), Some([0x51, 0x71])).unwrap();
         let text = String::from_utf16(&environment).unwrap();
         assert_eq!(text, "BACKSTAGE_FIXTURE_HOOK_V1=51:71\0\0");
+    }
+
+    #[test]
+    fn only_a_timeout_preserves_an_unacknowledged_launch_after_resume() {
+        struct Ready(Option<LaunchError>);
+
+        impl HookSession for Ready {
+            fn wait_ready(
+                &mut self,
+                _: &dyn Fn() -> Result<(), LaunchError>,
+            ) -> Result<(), LaunchError> {
+                self.0.take().map_or(Ok(()), Err)
+            }
+
+            fn release(&mut self) -> Result<(), LaunchError> {
+                unreachable!()
+            }
+        }
+
+        let timeout = || LaunchError::System {
+            operation: "wait for Ready",
+            source: io::ErrorKind::TimedOut.into(),
+        };
+        assert!(matches!(
+            wait_for_hook(&mut Ready(Some(timeout())), &|| Ok(())),
+            Ok(false)
+        ));
+        assert!(matches!(
+            wait_for_hook(
+                &mut Ready(Some(LaunchError::Refused("invalid Ready"))),
+                &|| Ok(())
+            ),
+            Err(LaunchError::Refused("invalid Ready"))
+        ));
+        assert!(matches!(
+            wait_for_hook(&mut Ready(Some(timeout())), &|| Err(LaunchError::Refused(
+                "stale placement"
+            ))),
+            Err(LaunchError::Refused("stale placement"))
+        ));
     }
 
     #[test]
