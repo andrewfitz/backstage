@@ -87,8 +87,18 @@ def window_events(rows, observation):
 
 
 def output_measurement(rows, before, limit, frequency):
-    window = [row for row in rows if before <= row["present_qpc"] < limit]
-    gaps = [row["present_qpc"] for row in window if not valid_frame(row)]
+    window = []
+    gaps = []
+    for row in rows:
+        present = row["present_qpc"]
+        # A suspect acquisition can hide updates since the previous present.
+        # The first present at or after the limit may still span this stage.
+        if present >= before and not valid_frame(row):
+            gaps.append(present)
+        if present >= limit:
+            break
+        if present >= before:
+            window.append(row)
     positives = [row for row in window if marked_frame(row)]
     intervals = []
     first = last = None
