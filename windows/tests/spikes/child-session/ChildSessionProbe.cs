@@ -13,6 +13,7 @@ using System.Windows.Forms;
 internal static class ChildSessionProbe
 {
     private const uint NoSession = uint.MaxValue;
+    private const int ErrorNotFound = 1168;
     private const string ChildIdFile = "owned-child.txt";
     private const string WorkerLogFile = "viewer.jsonl";
     private const int WtsActive = 0;
@@ -407,7 +408,13 @@ internal static class ChildSessionProbe
     {
         uint id;
         if (!WTSGetChildSessionId(out id))
-            throw new Win32Exception();
+        {
+            int error = Marshal.GetLastWin32Error();
+            // Windows 11 can report ERROR_NOT_FOUND for a parent without a child.
+            if (error == ErrorNotFound)
+                return NoSession;
+            throw new Win32Exception(error);
+        }
         return id;
     }
 
