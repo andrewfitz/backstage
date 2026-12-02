@@ -193,8 +193,11 @@ namespace BackstageE0
             [FieldOffset(0)] public uint InfoType;
             [FieldOffset(16)] public uint Width;
             [FieldOffset(20)] public uint Height;
+            [FieldOffset(24)] public uint PixelFormat;
             [FieldOffset(28)] public int X;
             [FieldOffset(32)] public int Y;
+            [FieldOffset(40)] public uint TargetWidth;
+            [FieldOffset(44)] public uint TargetHeight;
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -236,9 +239,19 @@ namespace BackstageE0
         {
             public ulong AdapterLuid { get; internal set; }
             public string AdapterPath { get; internal set; }
+            public ulong SourceAdapterLuid { get; internal set; }
+            public uint SourceId { get; internal set; }
             public uint TargetId { get; internal set; }
             public uint BaseTechnology { get; internal set; }
             public Rectangle Bounds { get; internal set; }
+            public uint PixelFormat { get; internal set; }
+            public uint TargetWidth { get; internal set; }
+            public uint TargetHeight { get; internal set; }
+            public uint RefreshNumerator { get; internal set; }
+            public uint RefreshDenominator { get; internal set; }
+            public uint Rotation { get; internal set; }
+            public uint Scaling { get; internal set; }
+            public uint ScanlineOrder { get; internal set; }
             public bool IsCloned { get; internal set; }
         }
 
@@ -271,6 +284,7 @@ namespace BackstageE0
         {
             const uint onlyActivePaths = 2;
             const uint sourceMode = 1;
+            const uint targetMode = 2;
             const int insufficientBuffer = 122;
             for (int attempt = 0; attempt < 5; attempt++)
             {
@@ -293,6 +307,8 @@ namespace BackstageE0
                     if (path.Source.ModeIndex >= modeCount || modes[path.Source.ModeIndex].InfoType != sourceMode)
                         throw new InvalidOperationException("Active path has no source mode.");
                     DisplayMode mode = modes[path.Source.ModeIndex];
+                    DisplayMode signal = path.Target.ModeIndex < modeCount && modes[path.Target.ModeIndex].InfoType == targetMode
+                        ? modes[path.Target.ModeIndex] : new DisplayMode();
                     bool cloned = false;
                     for (int j = 0; j < pathCount; j++)
                     {
@@ -307,9 +323,19 @@ namespace BackstageE0
                     {
                         AdapterLuid = path.Target.Adapter.Value,
                         AdapterPath = GetAdapterPath(path.Target.Adapter),
+                        SourceAdapterLuid = path.Source.Adapter.Value,
+                        SourceId = path.Source.Id,
                         TargetId = path.Target.Id,
                         BaseTechnology = GetBaseTechnology(path.Target),
                         Bounds = new Rectangle(mode.X, mode.Y, checked((int)mode.Width), checked((int)mode.Height)),
+                        PixelFormat = mode.PixelFormat,
+                        TargetWidth = signal.TargetWidth,
+                        TargetHeight = signal.TargetHeight,
+                        RefreshNumerator = path.Target.RateNumerator,
+                        RefreshDenominator = path.Target.RateDenominator,
+                        Rotation = path.Target.Rotation,
+                        Scaling = path.Target.Scaling,
+                        ScanlineOrder = path.Target.ScanlineOrder,
                         IsCloned = cloned
                     });
                 }
