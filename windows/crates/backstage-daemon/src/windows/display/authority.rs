@@ -1,0 +1,498 @@
+//! Revalidate the daemon's display scope around native provider calls.
+
+use std::{
+    sync::{
+        Arc, Mutex, MutexGuard, TryLockError, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
+
+use backstage_backend::{
+    AppTarget, BackendError, BackendResult, CommandRequest, DisplayBounds, OperationAuthority,
+    ProcessAuthority, WindowIdentity,
+};
+use backstage_core::{args::Args, registry::AppOwner, session::ProcessIdentity};
+use backstage_launch::{AppOwnership, Monitor, Window, order_windows};
+
+use super::{DisplayApp, DisplayHost, State, launch_error, suspended};
+use crate::{error, lock_error};
+
+pub(super) struct DisplayOperation {
+    state: Weak<Mutex<State>>,
+    host: Arc<dyn DisplayHost>,
+    session: String,
+    targets: Vec<TargetSnapshot>,
+    slot: u32,
+    topology_epoch: u64,
+    bounds: Monitor,
+    requires_display: bool,
+    full_capture: bool,
+    revoked: AtomicBool,
+}
+
+struct TargetSnapshot {
+    target: AppTarget,
+    registered: Instant,
+}
+
+impl DisplayOperation {
+    pub(super) fn new(
+        state: &Arc<Mutex<State>>,
+        host: Arc<dyn DisplayHost>,
+        request: &CommandRequest,
+        requires_display: bool,
+    ) -> BackendResult<Self> {
+        let first = request.targets.first().ok_or_else(stale_scope)?;
+        let session = request.context.session.clone();
+        let full_capture = request.command == "screenshot"
+            && Args::parse(&request.argv).map_err(error)?.has("full");
+        let scope = {
+            let current = current_state(state)?;
+            let slot = current
+                .apps
+                .get(&identity(first))
+                .ok_or_else(stale_scope)?
+                .slot;
+            if request.display.is_some_and(|requested| requested != slot) {
+                return Err(stale_scope());
+            }
+            let bounds = slot_bounds(&current, slot, requires_display)?;
+            let targets = request
+                .targets
+                .iter()
+                .map(|target| {
+                    let app = scoped_app(&current, target, &session, slot, full_capture)?;
+                    Ok(TargetSnapshot {
+                        target: target.clone(),
+                        registered: app.registered,
+                    })
+                })
+                .collect::<BackendResult<Vec<_>>>()?;
+            Self {
+                state: Arc::downgrade(state),
+                host,
+                session,
+                targets,
+                slot,
+                topology_epoch: current.topology_epoch,
+                bounds,
+                requires_display,
+                full_capture,
+                revoked: AtomicBool::new(false),
+            }
+        };
+        scope.check_snapshot()?;
+        Ok(scope)
+    }
+
+    pub(super) fn revoke(&self) {
+        self.revoked.store(true, Ordering::Release);
+    }
+
+    pub(super) fn bounds(&self) -> DisplayBounds {
+        DisplayBounds {
+            left: self.bounds.left,
+            top: self.bounds.top,
+            right: self.bounds.right,
+            bottom: self.bounds.bottom,
+        }
+    }
+
+    pub(super) fn refresh_windows(&self) -> BackendResult<Vec<Window>> {
+        self.with_ownership(self.requires_display, |apps| {
+            let mut windows = Vec::new();
+            for app in apps {
+                windows.extend(app.windows().map_err(launch_error)?);
+            }
+            order_windows(&mut windows).map_err(launch_error)?;
+            Ok(windows)
+        })
+    }
+
+    fn check_state<T>(
+        &self,
+        requires_display: bool,
+        app_value: impl Fn(&DisplayApp) -> T,
+    ) -> BackendResult<Vec<T>> {
+        if self.revoked.load(Ordering::Acquire) {
+            return Err(stale_scope());
+        }
+        let state = self.state.upgrade().ok_or_else(stale_scope)?;
+        let current = current_state(&state)?;
+        if current.topology_epoch != self.topology_epoch
+            || slot_bounds(&current, self.slot, requires_display)? != self.bounds
+        {
+            return Err(stale_scope());
+        }
+        let apps = self
+            .targets
+            .iter()
+            .map(|entry| {
+                let app = scoped_app(
+                    &current,
+                    &entry.target,
+                    &self.session,
+                    self.slot,
+                    self.full_capture,
+                )?;
+                if app.registered != entry.registered {
+                    return Err(stale_scope());
+                }
+                Ok(app_value(app))
+            })
+            .collect::<BackendResult<Vec<_>>>()?;
+        if self.revoked.load(Ordering::Acquire) {
+            return Err(stale_scope());
+        }
+        Ok(apps)
+    }
+
+    fn check_host(&self) -> BackendResult<()> {
+        if !self.host.health()?.allows_pixels() {
+            return Err(suspended());
+        }
+        if self.host.monitor(self.slot)? != self.bounds {
+            return Err(stale_scope());
+        }
+        Ok(())
+    }
+
+    fn with_ownership<T>(
+        &self,
+        requires_display: bool,
+        inspect: impl FnOnce(&[AppOwnership]) -> BackendResult<T>,
+    ) -> BackendResult<T> {
+        // These handles do not keep an app managed. Do the native queries with the
+        // daemon mutex released and check the registry again before returning.
+        let apps = self.check_state(requires_display, |app| app.native.ownership())?;
+        if requires_display {
+            self.check_host()?;
+        }
+        for app in &apps {
+            if app.members().map_err(launch_error)?.is_empty() {
+                return Err(stale_scope());
+            }
+        }
+        let result = inspect(&apps)?;
+        if requires_display {
+            self.check_host()?;
+        }
+        self.check_state(requires_display, |_| ())?;
+        Ok(result)
+    }
+}
+
+impl ProcessAuthority for DisplayOperation {
+    fn check_process(&self, process: ProcessIdentity) -> BackendResult<()> {
+        self.with_ownership(self.requires_display, |apps| {
+            let process = native_identity(process);
+            for app in apps {
+                if app.owns_process(process).map_err(launch_error)? {
+                    return Ok(());
+                }
+            }
+            Err(BackendError::new(
+                "process is outside the managed operation scope",
+            ))
+        })
+    }
+}
+
+impl OperationAuthority for DisplayOperation {
+    fn check_window(&self, window: WindowIdentity) -> BackendResult<()> {
+        let hwnd = usize::try_from(window.hwnd)
+            .map_err(|_| BackendError::new("invalid window identity"))?;
+        self.with_ownership(self.requires_display, |apps| {
+            let process = native_identity(window.process);
+            for app in apps {
+                if app.owns_window(hwnd, process).map_err(launch_error)? {
+                    return Ok(());
+                }
+            }
+            Err(BackendError::new(
+                "window is outside the managed operation scope",
+            ))
+        })
+    }
+
+    fn check_display(&self) -> BackendResult<DisplayBounds> {
+        self.with_ownership(true, |_| Ok(self.bounds()))
+    }
+
+    fn check_snapshot(&self) -> BackendResult<()> {
+        self.with_ownership(self.requires_display, |_| Ok(()))
+    }
+}
+
+fn scoped_app<'a>(
+    state: &'a State,
+    target: &AppTarget,
+    session: &str,
+    slot: u32,
+    full_capture: bool,
+) -> BackendResult<&'a DisplayApp> {
+    state
+        .apps
+        .get(&identity(target))
+        .filter(|app| {
+            app.slot == slot
+                && target.display == Some(slot)
+                && owner_matches(&app.owner, session, target.user_owned, full_capture)
+        })
+        .ok_or_else(stale_scope)
+}
+
+fn owner_matches(owner: &AppOwner, session: &str, user_owned: bool, full_capture: bool) -> bool {
+    match owner {
+        AppOwner::Agent(owner_session) => !user_owned && owner_session == session,
+        AppOwner::User => user_owned && !full_capture,
+        AppOwner::Legacy => false,
+    }
+}
+
+fn slot_bounds(state: &State, slot: u32, requires_display: bool) -> BackendResult<Monitor> {
+    if requires_display && !state.suspension.pixels_available() {
+        return Err(suspended());
+    }
+    let display = state.slots.get(&slot).ok_or_else(stale_scope)?;
+    if requires_display && !display.plugged {
+        return Err(suspended());
+    }
+    Ok(display.bounds)
+}
+
+fn current_state(state: &Mutex<State>) -> BackendResult<MutexGuard<'_, State>> {
+    state.try_lock().map_err(|error| match error {
+        TryLockError::Poisoned(error) => lock_error(error),
+        TryLockError::WouldBlock => BackendError::new("display state is changing"),
+    })
+}
+
+fn stale_scope() -> BackendError {
+    BackendError::new("managed display scope changed")
+}
+
+fn identity(target: &AppTarget) -> ProcessIdentity {
+    ProcessIdentity {
+        pid: target.pid,
+        birth: target.birth,
+    }
+}
+
+fn native_identity(process: ProcessIdentity) -> backstage_launch::ProcessIdentity {
+    backstage_launch::ProcessIdentity {
+        pid: process.pid,
+        created_at: process.birth,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::windows::display::{AudioScope, DisplayBackend, DisplayScene, ManagedAudio};
+    use backstage_backend::{Cancellation, OperationContext};
+    use backstage_core::placement::DisplayHealth;
+    use serde_json::Value;
+
+    const BOUNDS: Monitor = Monitor {
+        left: -1920,
+        top: 0,
+        right: 0,
+        bottom: 1080,
+    };
+
+    struct Host {
+        bounds: Mutex<Monitor>,
+        console: AtomicBool,
+    }
+
+    impl DisplayHost for Host {
+        fn health(&self) -> BackendResult<DisplayHealth> {
+            Ok(DisplayHealth {
+                on_console: self.console.load(Ordering::Relaxed),
+                real_display_on: true,
+                adapter_ready: true,
+                conflicting_layout: false,
+            })
+        }
+
+        fn available_slots(&self) -> BackendResult<Vec<u32>> {
+            Ok(vec![1])
+        }
+
+        fn primary_slot(&self) -> u32 {
+            1
+        }
+
+        fn monitor(&self, _: u32) -> BackendResult<Monitor> {
+            Ok(*self.bounds.lock().unwrap())
+        }
+
+        fn user_monitor(&self) -> BackendResult<Monitor> {
+            unreachable!()
+        }
+
+        fn physical_monitor_of(&self, _: &Window) -> BackendResult<Option<Monitor>> {
+            unreachable!()
+        }
+
+        fn plug(&self, slot: u32, _: &OperationContext) -> BackendResult<Monitor> {
+            self.monitor(slot)
+        }
+
+        fn unplug(&self, _: u32) -> BackendResult<()> {
+            unreachable!()
+        }
+
+        fn diagnostics(&self) -> BackendResult<Value> {
+            unreachable!()
+        }
+
+        fn execute(
+            &self,
+            _: &CommandRequest,
+            _: &DisplayScene,
+            _: &dyn Cancellation,
+        ) -> BackendResult<Value> {
+            unreachable!()
+        }
+
+        fn audio_available(&self) -> bool {
+            false
+        }
+
+        fn audio_measurement_available(&self) -> bool {
+            false
+        }
+
+        fn mute(&self, _: AudioScope) -> BackendResult<Box<dyn ManagedAudio>> {
+            unreachable!()
+        }
+    }
+
+    fn test_scope(
+        host: Arc<Host>,
+        requires_display: bool,
+    ) -> (tempfile::TempDir, DisplayBackend, DisplayOperation) {
+        let home = tempfile::tempdir().unwrap();
+        let backend = DisplayBackend::new(home.path().into(), host.clone(), None).unwrap();
+        let context = OperationContext {
+            session: "agent-a".into(),
+            ..Default::default()
+        };
+        let owner = AppOwner::Agent(context.session.clone());
+        let mut state = backend.state().unwrap();
+        let (slot, bounds) = backend.reserve(&mut state, None, &context, &owner).unwrap();
+        // The fixture exercises the slot and lifecycle checks without launching an app.
+        let scope = DisplayOperation {
+            state: Arc::downgrade(&backend.state),
+            host,
+            session: context.session,
+            targets: Vec::new(),
+            slot,
+            topology_epoch: state.topology_epoch,
+            bounds,
+            requires_display,
+            full_capture: false,
+            revoked: AtomicBool::new(false),
+        };
+        drop(state);
+        (home, backend, scope)
+    }
+
+    #[test]
+    fn foreign_session_cannot_use_or_claim_an_agent_app() {
+        let owner = AppOwner::Agent("agent-a".into());
+        assert!(owner_matches(&owner, "agent-a", false, true));
+        assert!(!owner_matches(&owner, "agent-b", false, false));
+        assert!(!owner_matches(&owner, "agent-a", true, false));
+    }
+
+    #[test]
+    fn explicitly_selected_user_app_is_excluded_from_session_capture() {
+        assert!(owner_matches(&AppOwner::User, "agent-a", true, false));
+        assert!(!owner_matches(&AppOwner::User, "agent-a", false, false));
+        assert!(!owner_matches(&AppOwner::User, "agent-a", true, true));
+    }
+
+    #[test]
+    fn contended_state_returns_an_error_without_waiting() {
+        let state = Mutex::new(State::default());
+        let _held = state.lock().unwrap();
+        assert_eq!(
+            current_state(&state).err().unwrap().error,
+            "display state is changing"
+        );
+    }
+
+    #[test]
+    fn pixel_scope_rejects_monitor_change_before_daemon_reconciliation() {
+        let host = Arc::new(Host {
+            bounds: Mutex::new(BOUNDS),
+            console: AtomicBool::new(true),
+        });
+        let (_home, _backend, scope) = test_scope(host.clone(), true);
+        assert_eq!(scope.check_display().unwrap(), scope.bounds());
+        host.bounds.lock().unwrap().left += 1;
+        assert!(scope.check_snapshot().is_err());
+    }
+
+    #[test]
+    fn uia_scope_uses_prior_bounds_while_display_is_suspended() {
+        let host = Arc::new(Host {
+            bounds: Mutex::new(BOUNDS),
+            console: AtomicBool::new(true),
+        });
+        let (_home, backend, scope) = test_scope(host, false);
+        {
+            let mut state = backend.state().unwrap();
+            state.suspension.resume_failed();
+            state.slots.get_mut(&scope.slot).unwrap().plugged = false;
+        }
+        assert_eq!(scope.bounds().left, BOUNDS.left);
+        assert!(scope.check_snapshot().is_ok());
+        assert!(scope.check_display().is_err());
+    }
+
+    #[test]
+    fn scope_rechecks_topology_after_native_work() {
+        let host = Arc::new(Host {
+            bounds: Mutex::new(BOUNDS),
+            console: AtomicBool::new(true),
+        });
+        let (_home, backend, scope) = test_scope(host, true);
+        assert!(
+            scope
+                .with_ownership(true, |_| {
+                    backend.state().unwrap().topology_epoch += 1;
+                    Ok(())
+                })
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn revoked_scope_rejects_already_queued_provider_calls() {
+        let host = Arc::new(Host {
+            bounds: Mutex::new(BOUNDS),
+            console: AtomicBool::new(true),
+        });
+        let (_home, _backend, scope) = test_scope(host, true);
+        assert!(
+            scope
+                .with_ownership(true, |_| {
+                    scope.revoke();
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert!(
+            scope
+                .with_ownership(true, |_| -> BackendResult<()> {
+                    panic!("revoked scope reached native work")
+                })
+                .is_err()
+        );
+    }
+}
