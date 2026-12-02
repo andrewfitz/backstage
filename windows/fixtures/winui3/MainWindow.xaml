@@ -17,7 +17,7 @@
                 <StackPanel Orientation="Horizontal" Spacing="12">
                     <Button Content="Increment" Click="Increment" />
                     <TextBlock x:Name="Counter" Text="Counter: 0" VerticalAlignment="Center"
-                               AutomationProperties.Name="Counter"
+                               AutomationProperties.AutomationId="Counter"
                                AutomationProperties.LiveSetting="Polite" />
                 </StackPanel>
                 <TextBox Header="Text" AutomationProperties.Name="Text"

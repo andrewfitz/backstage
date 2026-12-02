@@ -156,9 +156,8 @@ class _FixtureHomeState extends State<FixtureHome> {
                     ),
                   ),
                   Semantics(
-                    label: 'Counter',
-                    value: '$_count',
-                    tooltip: 'Counter: $_count',
+                    identifier: 'Counter',
+                    label: 'Counter: $_count',
                     excludeSemantics: true,
                     child: Text('Counter: $_count'),
                   ),

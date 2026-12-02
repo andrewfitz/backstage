@@ -34,9 +34,9 @@ ApplicationWindow {
         }
 
         Label {
+            objectName: "Counter"
             text: "Counter: " + fixture.count
-            Accessible.name: "Counter"
-            Accessible.description: text
+            Accessible.name: text
         }
 
         Button {

@@ -26,7 +26,7 @@ int main(int argc, char* argv[])
     layout->addWidget(marker, 0, Qt::AlignLeft);
 
     auto* counter = new QLabel;
-    counter->setAccessibleName("Counter");
+    counter->setObjectName("Counter");
     layout->addWidget(counter);
     auto* increment = new QPushButton("Increment");
     layout->addWidget(increment);
@@ -34,7 +34,7 @@ int main(int argc, char* argv[])
     int count = 0;
     const auto updateCounter = [&] {
         counter->setText(QString("Counter: %1").arg(count));
-        counter->setAccessibleDescription(counter->text());
+        counter->setAccessibleName(counter->text());
 
         const char* color = count % 2 == 0 ? "#EA34B9" : "#24C78F";
         marker->setStyleSheet(QString("background-color: %1;").arg(color));

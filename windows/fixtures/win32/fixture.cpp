@@ -1,5 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <dwmapi.h>
 #include <initguid.h>
 #include <oleacc.h>
 #include <mmsystem.h>
@@ -29,6 +30,7 @@ enum Control : int {
 
 struct Options {
     bool earlySplash = false;
+    bool singleFrame = false;
     bool lateSecondWindow = false;
     bool childFixture = false;
     bool isChild = false;
@@ -55,6 +57,8 @@ bool ParseOptions(Options& options) {
         std::wstring argument(argv[i]);
         if (argument == L"--early-splash") {
             options.earlySplash = true;
+        } else if (argument == L"--one-frame-flash" && argc == 2) {
+            options.singleFrame = true;
         } else if (argument == L"--late-second-window") {
             options.lateSecondWindow = true;
         } else if (argument == L"--child-fixture") {
@@ -346,6 +350,17 @@ int RunFixture(HINSTANCE instance, int show, const Options& options, IAccPropSer
         || !RegisterFixtureClass(instance, markerClass, MarkerProc)
         || !RegisterFixtureClass(instance, auxiliaryClass, AuxiliaryProc)) {
         return 1;
+    }
+    if (options.singleFrame) {
+        HWND flash = OpenAuxiliaryWindow(nullptr, L"Fixture Flash", nullptr, false);
+        if (!flash) {
+            return 1;
+        }
+        GdiFlush();
+        const HRESULT shown = DwmFlush();
+        DestroyWindow(flash);
+        const HRESULT hidden = DwmFlush();
+        return SUCCEEDED(shown) && SUCCEEDED(hidden) ? 0 : 1;
     }
     if (options.earlySplash) {
         HWND splash = OpenAuxiliaryWindow(nullptr, L"Fixture Splash", nullptr, false);

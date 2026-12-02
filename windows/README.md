@@ -26,3 +26,5 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\Test-Bac
 For offline conformance, install `../conformance/requirements.txt` into a Python environment and add `-Conformance`. Use `-Python` with that environment's Python executable if it differs from the one on `PATH`. See the [shared conformance guide](../conformance/README.md) for live suites.
 
 Use [E0](docs/spikes/E0.md) for the signed-in desktop probe and [E14](docs/spikes/E14.md) for the local environment inventory.
+
+The [fixture and recorder guide](fixtures/README.md) covers the apps used by the live suites and independent checks on the guest's user outputs.

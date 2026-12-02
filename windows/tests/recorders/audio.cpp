@@ -175,9 +175,6 @@ int wmain(int argc, wchar_t** argv) {
         }
         const auto duration = number(argv[1], 1, 600) * 1000;
         const auto frequency = number(argv[2], 300, 8000);
-        if (frequency % 50) {
-            throw std::runtime_error("fixture tone must be a multiple of 50 Hz");
-        }
         Apartment apartment;
         ComPtr<IMMDeviceEnumerator> enumerator;
         check(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,

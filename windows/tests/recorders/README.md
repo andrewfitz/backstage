@@ -11,8 +11,7 @@ capture failures go to standard error and produce a nonzero exit code.
 From an EWDK developer command prompt configured for the guest's target architecture,
 run `windows\tests\recorders\build.cmd`. It uses the EWDK's C++ compiler and Windows
 SDK libraries. The four executables are in `windows\tests\recorders\build`.
-Run the recorder executables on the signed-in desktop, for example through the
-desktop harness if controlling the guest over SSH.
+Run the recorder executables in the Windows guest's signed-in desktop session.
 
 ## Record
 
@@ -26,7 +25,7 @@ Require exit code zero and a final `done` record before accepting evidence.
 | Pixels | `.\build\pixels.exe --list`, then `.\build\pixels.exe 20 DISPLAY1 DISPLAY2 > pixels.jsonl` | Enumerate attached outputs and supply every user output explicitly. Use the pre-test desktop inventory to identify user outputs after Backstage adds its own display. Each desktop image update reports exact BGRA-derived counts for `#EA34B9` and `#24C78F`, the output, dimensions, presentation QPC and DXGI frame metadata. Pixel data stays in memory. |
 | Events | `.\build\events.exe 20 $fixturePid > events.jsonl` | Window create, destroy, show, hide and location events from the selected fixture process. Foreground events reveal whether the new foreground window belongs to that fixture. Cursor observations report whether position, shape or visibility changed without recording coordinates or shape data. |
 | Keys | `.\build\keys.exe 20 > keys.jsonl` | Visible test window. Focus it manually before the test interval of interest. Its message handler records virtual key, scan code, key direction, repeat count and extended-key flag from key messages delivered while the test window is focused. |
-| Audio | `.\build\audio.exe 20 1000 > audio.jsonl` | WASAPI loopback attempts every active render endpoint present at startup. Output contains per-endpoint sample and detection counts, discontinuities and peak amplitude at the selected frequency. Endpoint indexes are local to the run. Audio samples are analyzed in memory and discarded. |
+| Audio | `.\build\audio.exe 20 440 > audio.jsonl` | WASAPI loopback attempts every active render endpoint present at startup. Output contains per-endpoint sample and detection counts, discontinuities and peak amplitude at the selected frequency. Endpoint indexes are local to the run. Audio samples are analyzed in memory and discarded. |
 
 The event recorder requires the fixture PID. For launch-time window evidence,
 register it using the PID before the fixture starts creating windows, if the
@@ -38,8 +37,10 @@ missed.
 
 1. Confirm the display names and desktop rectangles with `pixels --list`. Record
    the selected outputs and wait for an initial `frame` on each before the flash
-   check. Trigger a visible fixture flash on each selected output and verify an
+   check. Trigger a visible fixture flash and verify an
    expected reserved-color count on at least one recorded frame for that output.
+   The [Win32 fixture](../../fixtures/win32/README.md) has an isolated
+   `--one-frame-flash` positive control that displays only the reserved marker.
    Use the fixture's known occupied pixel area to distinguish a flash from
    incidental pixels. Repeat with Backstage's hidden run. Multi-frame
    accumulation (`accumulated > 1`) can conceal a brief flash, and `masked: true`
@@ -54,9 +55,9 @@ missed.
    release. Then move focus to another fixture and press the same test key.
    Verify the sink records only the pair it received while focused.
 4. With `audio`, play a known fixture tone at the chosen frequency and confirm
-   `tone_windows > 0` on its routed endpoint. Use the fixture's configured tone
-   frequency in place of the example's 1000 Hz. The detector accepts multiples
-   of 50 Hz from 300 through 8000 Hz. It checks approximately 20 ms of signal
+   `tone_windows > 0` on its routed endpoint. The shared fixtures use 440 Hz.
+   The detector accepts integer frequencies from 300 through 8000 Hz.
+   It checks approximately 20 ms of signal
    per window and requires at least 0.02 full-scale tone amplitude and four
    times the amplitude at both neighboring frequencies (±100 Hz). Use a stable
    tone and keep all other render activity off in the guest. Then repeat in the

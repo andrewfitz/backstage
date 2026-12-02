@@ -7,6 +7,7 @@ let toneEnd = 0;
 document.getElementById('increment').addEventListener('click', () => {
   count += 1;
   counter.value = 'Counter: ' + count;
+  counter.setAttribute('aria-label', counter.value);
   marker.classList.toggle('alternate', count % 2 === 1);
 });
 
