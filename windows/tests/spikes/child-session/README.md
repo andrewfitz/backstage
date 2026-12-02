@@ -74,3 +74,13 @@ All three used the native ARM64 console with STA OLE and `mstscax.dll` loaded. M
 The class 11 E0 probe records the licensed factory as optional diagnostic evidence and creates the unlicensed control through in-process `CoCreateInstance`, which uses the standard factory. [Class 11 control](https://learn.microsoft.com/en-us/windows/win32/termserv/msrdpclient11notsafeforscripting), [standard instance creation](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-cocreateinstance)
 
 Live class 11 `Diagnose` reached the STA message loop and AxHost handle creation on ARM64. Standard `CoCreateInstance` returned `S_OK`. The last checkpoint was `axhost_com_instance_ready` inside the host's handle creation. The stage watchdog stopped the worker before `axhost_handle_ready` or `viewer_diagnosed`. The task skipped the connection. An independent postflight confirmed that the WTS setting was still disabled and the child ID remained empty. Task Scheduler confirmed removal of the temporary task. The child connection and x64 runtime matrix remain unverified.
+
+### Native OLE containment diagnostic
+
+`RdpNativeHost.cpp` hosts class 11 in a fixed-size, nonactivating Win32 window from the signed-in console. It emits a marker before and after each OLE call, including client-site attachment, persistence initialization, in-place display and detachment. `native_host_ready` requires a valid control window beneath the host. A successful process exit also requires teardown to finish.
+
+```bat
+cl /nologo /std:c++17 /EHsc /W4 /WX /MT RdpNativeHost.cpp /link ole32.lib oleaut32.lib user32.lib uuid.lib
+```
+
+Run it in a bounded interactive task and capture stdout. The executable exercises local containment only. The E0 supervisor retains responsibility for any later connection, machine setting restoration and child-session ownership. [Client-site attachment](https://learn.microsoft.com/en-us/windows/win32/api/oleidl/nf-oleidl-ioleobject-setclientsite), [persistence initialization](https://learn.microsoft.com/en-us/windows/win32/api/ocidl/nf-ocidl-ipersiststreaminit-initnew), [OLE activation](https://learn.microsoft.com/en-us/windows/win32/api/oleidl/nf-oleidl-ioleobject-doverb)
