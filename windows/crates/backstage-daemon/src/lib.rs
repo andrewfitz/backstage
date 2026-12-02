@@ -3,6 +3,8 @@
 mod commands;
 pub mod parity;
 mod settings;
+#[cfg(test)]
+mod tests;
 
 #[cfg(windows)]
 pub mod windows;
@@ -18,8 +20,8 @@ use std::{
 
 use backstage_backend::{
     AppTarget, Availability, Backend, BackendError, BackendMode, BackendResult, Cancellation,
-    CommandRequest, OperationContext,
-    tray::{TrayAction, TrayApp, TrayController, TraySnapshot},
+    CommandRequest,
+    tray::{TrayAction, TrayApp, TrayController, TraySnapshot, TrayWindow},
 };
 use backstage_core::{
     args::Args,
@@ -51,8 +53,10 @@ pub struct Daemon {
     backends: [Option<Arc<dyn Backend>>; 2],
     platform: Arc<dyn Platform>,
     lifecycle: RwLock<()>,
+    mutation: Mutex<()>,
     draining: AtomicBool,
     stopping: AtomicBool,
+    tray_enabled: AtomicBool,
     shutdown: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -78,8 +82,12 @@ impl Daemon {
             backends: [display, isolated],
             platform,
             lifecycle: RwLock::new(()),
+            mutation: Mutex::new(()),
             draining: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
+            tray_enabled: AtomicBool::new(
+                std::env::var("BACKSTAGE_TRAY").ok().as_deref() != Some("off"),
+            ),
             shutdown: Box::new(shutdown),
         })
     }
@@ -95,6 +103,11 @@ impl Daemon {
         }
         let args = Args::parse(&request.argv).map_err(error)?;
         cancellation.check()?;
+        if matches!(args.command.as_str(), "start" | "launch")
+            && request.settings.get("BACKSTAGE_TRAY").map(String::as_str) == Some("off")
+        {
+            self.tray_enabled.store(false, Ordering::Release);
+        }
         if args.command == "stop" {
             return self.stop(&request.session, args.has("all"), cancellation);
         }
@@ -112,6 +125,14 @@ impl Daemon {
         for backend in self.backends.iter().flatten() {
             if let Err(failure) = backend.maintain() {
                 first_error.get_or_insert(failure);
+            }
+        }
+        let _mutation = self.mutation.lock().map_err(lock_error)?;
+        for backend in self.backends.iter().flatten() {
+            for adoption in backend.drain_adoptions()? {
+                if let Err(failure) = self.record_adoption(backend.mode(), adoption) {
+                    first_error.get_or_insert(failure);
+                }
             }
         }
         self.prune()?;
@@ -207,23 +228,10 @@ impl Daemon {
     fn execute(
         &self,
         mode: BackendMode,
-        context: OperationContext,
-        command: &str,
-        argv: Vec<String>,
-        targets: Vec<AppTarget>,
-        display: Option<u32>,
+        request: CommandRequest,
         cancellation: &dyn Cancellation,
     ) -> BackendResult<Value> {
-        self.backend_required(mode)?.execute(
-            &CommandRequest {
-                context,
-                command: command.into(),
-                argv,
-                targets,
-                display,
-            },
-            cancellation,
-        )
+        self.backend_required(mode)?.execute(&request, cancellation)
     }
 }
 
@@ -240,7 +248,8 @@ impl TrayController for Daemon {
             })
             .collect();
         let settings = self.load_settings()?;
-        let keep_in_tray = settings.keep_in_tray(self.default_home);
+        let tray_enabled = self.tray_enabled.load(Ordering::Acquire);
+        let keep_in_tray = tray_enabled && settings.keep_in_tray(self.default_home);
         Ok(TraySnapshot {
             apps,
             settings,
@@ -249,11 +258,23 @@ impl TrayController for Daemon {
             keep_in_tray,
             can_install_display_driver: self.platform.can_install_driver(),
             default_home: self.default_home,
+            tray_enabled,
         })
     }
 
     fn perform(&self, action: TrayAction) -> BackendResult<Value> {
         self.tray_action(action)
+    }
+
+    fn preview_windows(&self, pid: u32, birth: u64) -> BackendResult<Vec<TrayWindow>> {
+        let app = self
+            .registry()?
+            .list("", true)
+            .find(|app| app.identity == (ProcessIdentity { pid, birth }))
+            .cloned()
+            .ok_or_else(|| BackendError::new("the selected app is no longer managed"))?;
+        self.backend_required(app.mode)?
+            .preview_windows(&target(&app))
     }
 
     fn should_exit(&self) -> bool {

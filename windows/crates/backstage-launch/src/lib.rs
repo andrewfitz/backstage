@@ -81,6 +81,7 @@ pub struct ProcessIdentity {
 pub struct Window {
     pub hwnd: usize,
     pub pid: u32,
+    pub birth: u64,
     pub title: String,
     pub bounds: Monitor,
     pub visible: bool,

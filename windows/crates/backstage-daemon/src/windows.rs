@@ -37,6 +37,17 @@ pub fn run_with(
     isolated: Option<Arc<dyn Backend>>,
     tray: Option<impl FnOnce(Arc<dyn TrayController>) -> io::Result<()>>,
 ) -> io::Result<()> {
+    run_configured(move |_, _| Ok((display, isolated)), tray)
+}
+
+pub type ConfiguredBackends = (Option<Arc<dyn Backend>>, Option<Arc<dyn Backend>>);
+
+/// Backend construction may recover journals, so it runs only after startup
+/// verifies the desktop and wins the daemon lock.
+pub fn run_configured(
+    create_backends: impl FnOnce(&Path, bool) -> io::Result<ConfiguredBackends>,
+    tray: Option<impl FnOnce(Arc<dyn TrayController>) -> io::Result<()>>,
+) -> io::Result<()> {
     let (home, default_home, scheduled) = home()?;
     let unprivileged = !process_is_elevated()? && platform::medium_integrity()?;
     let interactive = platform::interactive()?;
@@ -77,6 +88,7 @@ pub fn run_with(
         Err(error) => return Err(error),
     };
     let _ = fs::remove_file(home.join("startup-error.json"));
+    let (display, isolated) = create_backends(&home, default_home)?;
     let shutdown = server.shutdown_handle();
     let daemon_shutdown = shutdown.clone();
     let platform = Arc::new(WindowsPlatform::new(env::current_exe()?));

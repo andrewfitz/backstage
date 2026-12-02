@@ -567,6 +567,15 @@ pub struct ManagedProcess {
     hooked: Option<Box<dyn HookSession>>,
 }
 
+impl Drop for ManagedProcess {
+    fn drop(&mut self) {
+        if let Some(job) = self.job.as_ref() {
+            // Detaching a stalled tracker must not leave its job running.
+            unsafe { TerminateJobObject(job.raw(), 1) };
+        }
+    }
+}
+
 impl ManagedProcess {
     pub fn pid(&self) -> u32 {
         self.identity.pid

@@ -1,0 +1,212 @@
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use backstage_backend::{
+    AppTarget, Audio, Availability, Backend, BackendError, BackendMode, BackendResult,
+    Cancellation, CommandRequest, Containment, LaunchOutcome, LaunchProfile, LaunchRequest,
+    LaunchTier,
+};
+use backstage_core::settings::AutoSendTarget;
+use backstage_ipc::{PROTOCOL_VERSION, Request};
+use serde_json::{Value, json};
+
+use crate::{Daemon, Output, Platform};
+
+struct TestPlatform;
+
+impl Platform for TestPlatform {
+    fn build(&self) -> Option<u32> {
+        Some(26_100)
+    }
+    fn open_visible(&self, _: &str, _: &Path) -> BackendResult<()> {
+        Ok(())
+    }
+    fn set_start_at_login(&self, _: bool) -> BackendResult<()> {
+        Ok(())
+    }
+    fn install_driver(&self) -> BackendResult<()> {
+        Ok(())
+    }
+    fn can_install_driver(&self) -> bool {
+        false
+    }
+    fn auto_send_target(&self, input: &str, _: &Path, _: bool) -> BackendResult<AutoSendTarget> {
+        Ok(AutoSendTarget::Exe(input.into()))
+    }
+}
+
+struct Fixture {
+    mode: BackendMode,
+    launches: AtomicUsize,
+    waiting: Option<mpsc::Sender<()>>,
+}
+
+impl Fixture {
+    fn new(mode: BackendMode, waiting: Option<mpsc::Sender<()>>) -> Arc<Self> {
+        Arc::new(Self {
+            mode,
+            launches: AtomicUsize::new(0),
+            waiting,
+        })
+    }
+}
+
+impl Backend for Fixture {
+    fn mode(&self) -> BackendMode {
+        self.mode
+    }
+    fn health(&self) -> Availability {
+        Availability::ready()
+    }
+
+    fn assess_launch(&self, request: &LaunchRequest) -> BackendResult<LaunchProfile> {
+        if self.mode == BackendMode::Display && request.target == "forwarder.exe" {
+            return Err(BackendError::new("this application is known to forward").needs("isolated"));
+        }
+        Ok(match self.mode {
+            BackendMode::Display => LaunchProfile {
+                tier: LaunchTier::BestEffort,
+                containment: Containment::BestEffort,
+                audio: Audio::MutedAfterStart,
+                audio_measurement: false,
+                requires_real_input: false,
+            },
+            BackendMode::Isolated => LaunchProfile {
+                tier: LaunchTier::Isolated,
+                containment: Containment::Full,
+                audio: Audio::Silent,
+                audio_measurement: true,
+                requires_real_input: false,
+            },
+        })
+    }
+
+    fn launch(
+        &self,
+        request: &LaunchRequest,
+        _: &LaunchProfile,
+        _: &dyn Cancellation,
+    ) -> BackendResult<LaunchOutcome> {
+        let ordinal = self.launches.fetch_add(1, Ordering::AcqRel);
+        Ok(LaunchOutcome {
+            app: AppTarget {
+                pid: 100 + ordinal as u32,
+                birth: 200 + ordinal as u64,
+                name: request.target.clone(),
+                app_id: None,
+                executable: request.context.cwd.join(&request.target),
+                display: (self.mode == BackendMode::Display).then_some(1),
+                user_owned: false,
+            },
+            result: json!({"windows": [], "log": "", "dpiAwareness": "system"}),
+        })
+    }
+
+    fn execute(
+        &self,
+        request: &CommandRequest,
+        cancellation: &dyn Cancellation,
+    ) -> BackendResult<Value> {
+        if request.command == "wait" {
+            self.waiting.as_ref().unwrap().send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                cancellation.check()?;
+                thread::sleep(Duration::from_millis(5));
+            }
+            panic!("wait did not receive shutdown cancellation");
+        }
+        Ok(json!({"ok": true, "windows": []}))
+    }
+
+    fn is_live(&self, _: &AppTarget) -> bool {
+        true
+    }
+}
+
+fn request(home: &Path, args: &[&str]) -> Request {
+    Request {
+        protocol: PROTOCOL_VERSION,
+        argv: args.iter().map(|arg| (*arg).into()).collect(),
+        cwd: home.into(),
+        settings: Default::default(),
+        session: "agent-a".into(),
+        session_source: "BACKSTAGE_SESSION".into(),
+        client_pid: std::process::id(),
+        launch_env: Default::default(),
+    }
+}
+
+fn dispatch(daemon: &Daemon, home: &Path, args: &[&str]) -> BackendResult<Value> {
+    match daemon.dispatch(&request(home, args), &|| false)? {
+        Output::Json(value) => Ok(value),
+        Output::Log { .. } => panic!("unexpected log result"),
+    }
+}
+
+#[test]
+fn a_known_forwarder_starts_once_in_isolated_and_display_mode_never_starts_it() {
+    let home = tempfile::tempdir().unwrap();
+    let display = Fixture::new(BackendMode::Display, None);
+    let isolated = Fixture::new(BackendMode::Isolated, None);
+    let daemon = Daemon::new(
+        home.path().into(),
+        false,
+        Some(display.clone()),
+        Some(isolated.clone()),
+        Arc::new(TestPlatform),
+        || {},
+    )
+    .unwrap();
+    let result = dispatch(&daemon, home.path(), &["launch", "forwarder.exe"]).unwrap();
+    assert_eq!(result["mode"], "isolated");
+    assert_eq!(result["containment"], "full");
+    let refused = dispatch(
+        &daemon,
+        home.path(),
+        &["launch", "forwarder.exe", "--mode", "display"],
+    )
+    .unwrap_err();
+    assert_eq!(refused.as_json()["needs"], "isolated");
+    assert_eq!(display.launches.load(Ordering::Acquire), 0);
+    assert_eq!(isolated.launches.load(Ordering::Acquire), 1);
+    let mut outsider = request(home.path(), &["windows", "--pid", "100"]);
+    outsider.session = "agent-b".into();
+    assert!(daemon.dispatch(&outsider, &|| false).is_err());
+    outsider.session = "user".into();
+    assert!(daemon.dispatch(&outsider, &|| false).is_err());
+}
+
+#[test]
+fn stop_all_cancels_an_active_wait_and_drains_before_releasing_apps() {
+    let home = tempfile::tempdir().unwrap();
+    let (waiting, ready) = mpsc::channel();
+    let display = Fixture::new(BackendMode::Display, Some(waiting));
+    let daemon = Arc::new(
+        Daemon::new(
+            home.path().into(),
+            false,
+            Some(display),
+            None,
+            Arc::new(TestPlatform),
+            || {},
+        )
+        .unwrap(),
+    );
+    dispatch(&daemon, home.path(), &["launch", "fixture.exe"]).unwrap();
+    let command = request(home.path(), &["wait", "--role", "button"]);
+    let worker_daemon = daemon.clone();
+    let worker = thread::spawn(move || worker_daemon.dispatch(&command, &|| false));
+    ready.recv_timeout(Duration::from_secs(2)).unwrap();
+    let stopped = dispatch(&daemon, home.path(), &["stop", "--all"]).unwrap();
+    assert_eq!(stopped["daemon"], "stopped");
+    assert!(matches!(worker.join().unwrap(), Err(error) if error.error == "command cancelled"));
+}

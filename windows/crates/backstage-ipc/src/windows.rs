@@ -804,8 +804,14 @@ mod tests {
         drop(client);
         assert!(cancel.recv_timeout(Duration::from_secs(3)).unwrap());
 
+        let mut client = Client::connect(&home.0, &exe).unwrap();
+        client.send(&command).unwrap();
+        start.recv_timeout(Duration::from_secs(3)).unwrap();
         shutdown.trigger();
+        assert!(cancel.recv_timeout(Duration::from_secs(3)).unwrap());
+        drop(client);
         serving.join().unwrap().unwrap();
         assert!(!home.0.join("daemon.json").exists());
+        assert!(Server::bind(&home.0).is_ok());
     }
 }

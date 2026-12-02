@@ -146,6 +146,12 @@ pub struct LaunchOutcome {
     pub result: Value,
 }
 
+#[derive(Debug, Clone)]
+pub struct Adoption {
+    pub app: AppTarget,
+    pub audio: Audio,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CommandRequest {
@@ -245,6 +251,18 @@ pub trait Backend: Send + Sync {
     /// Polls topology, guards and launch state without acting on unowned apps.
     fn maintain(&self) -> BackendResult<()> {
         Ok(())
+    }
+
+    fn drain_adoptions(&self) -> BackendResult<Vec<Adoption>> {
+        Ok(Vec::new())
+    }
+
+    fn exempt_visible_launch(&self, _target: &str, _cwd: &std::path::Path) -> BackendResult<()> {
+        Ok(())
+    }
+
+    fn preview_windows(&self, _target: &AppTarget) -> BackendResult<Vec<tray::TrayWindow>> {
+        Ok(Vec::new())
     }
 
     /// Leaves surviving user-owned applications on the user desktop.

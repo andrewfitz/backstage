@@ -7,8 +7,8 @@ use std::{
 };
 
 use backstage_backend::{
-    AppTarget, BackendError, BackendMode, BackendResult, Cancellation, DisplayRequest,
-    LaunchRequest, OperationContext, Strictness, select_backend,
+    Adoption, AppTarget, Audio, BackendError, BackendMode, BackendResult, Cancellation,
+    CommandRequest, DisplayRequest, LaunchRequest, OperationContext, Strictness, select_backend,
     tray::{TrayAction, TrayWindow},
 };
 use backstage_core::{
@@ -43,15 +43,19 @@ impl Daemon {
             "launch" => self.launch(args, request, context, cancellation)?,
             "show" if args.pos(0).is_some() => {
                 let shown = args.pos(0).expect("show target was checked");
+                if let Some(backend) = self.backend(BackendMode::Display) {
+                    backend.exempt_visible_launch(shown, &request.cwd)?;
+                }
                 self.platform.open_visible(shown, &request.cwd)?;
                 json!({"ok": true, "shown": shown})
             }
             "close-display" | "recover" => {
+                let _mutation = self.mutation.lock().map_err(lock_error)?;
                 let mode = BackendMode::Display;
                 let display = (args.command == "close-display")
                     .then(|| args.pos(0).and_then(|slot| slot.parse().ok()))
                     .flatten();
-                let targets = self
+                let targets: Vec<_> = self
                     .registry()?
                     .list(session, true)
                     .filter(|app| {
@@ -59,15 +63,21 @@ impl Daemon {
                     })
                     .map(target)
                     .collect();
-                self.execute(
+                let result = self.execute(
                     mode,
-                    context,
-                    &args.command,
-                    request.argv.clone(),
-                    targets,
-                    display,
+                    CommandRequest {
+                        context,
+                        command: args.command.clone(),
+                        argv: request.argv.clone(),
+                        targets: targets.clone(),
+                        display,
+                    },
                     cancellation,
-                )?
+                )?;
+                if args.command == "close-display" && result_ok(&result) {
+                    self.record_rehomes(&targets, &result)?;
+                }
+                result
             }
             "screenshot" if args.has("full") => {
                 self.full_screenshot(args, request, context, cancellation)?
@@ -172,11 +182,13 @@ impl Daemon {
             let windows = self
                 .execute(
                     app.mode,
-                    context.clone(),
-                    "windows",
-                    vec!["windows".into()],
-                    vec![target(app)],
-                    app.display,
+                    CommandRequest {
+                        context: context.clone(),
+                        command: "windows".into(),
+                        argv: vec!["windows".into()],
+                        targets: vec![target(app)],
+                        display: app.display,
+                    },
                     cancellation,
                 )
                 .ok()
@@ -222,6 +234,7 @@ impl Daemon {
         context: OperationContext,
         cancellation: &dyn Cancellation,
     ) -> BackendResult<Value> {
+        let _mutation = self.mutation.lock().map_err(lock_error)?;
         let settings = self.load_settings()?;
         let mode = settings
             .mode
@@ -310,11 +323,13 @@ impl Daemon {
         if let Err(failure) = cancellation.check().and_then(|()| self.insert(record)) {
             let cleanup = self.execute(
                 selected.mode,
-                request.context,
-                "quit",
-                vec!["quit".into(), "--force".into()],
-                vec![app],
-                None,
+                CommandRequest {
+                    context: request.context,
+                    command: "quit".into(),
+                    argv: vec!["quit".into(), "--force".into()],
+                    targets: vec![app],
+                    display: None,
+                },
                 &|| false,
             );
             return match cleanup {
@@ -360,6 +375,81 @@ impl Daemon {
         Ok(())
     }
 
+    fn record_rehomes(&self, targets: &[AppTarget], result: &Value) -> BackendResult<()> {
+        let Some(moved) = result["rehomed"].as_array().filter(|pids| !pids.is_empty()) else {
+            return Ok(());
+        };
+        let slot = result["movedTo"]
+            .as_u64()
+            .and_then(|slot| u32::try_from(slot).ok())
+            .ok_or_else(|| BackendError::new("backend did not report the destination display"))?;
+        let mut registry = self.registry()?;
+        for app in targets.iter().filter(|target| {
+            moved
+                .iter()
+                .any(|pid| pid.as_u64() == Some(u64::from(target.pid)))
+        }) {
+            registry
+                .set_display(
+                    ProcessIdentity {
+                        pid: app.pid,
+                        birth: app.birth,
+                    },
+                    Some(slot),
+                )
+                .map_err(error)?;
+        }
+        self.store_registry(&registry)
+    }
+
+    pub(crate) fn record_adoption(
+        &self,
+        mode: BackendMode,
+        adoption: Adoption,
+    ) -> BackendResult<()> {
+        let app = adoption.app;
+        let record = ManagedApp {
+            identity: ProcessIdentity {
+                pid: app.pid,
+                birth: app.birth,
+            },
+            owner: AppOwner::User,
+            name: app.name.clone(),
+            app_id: app.app_id.clone(),
+            exe: app.executable.clone(),
+            display: app.display,
+            mode,
+            tier: None,
+            containment: None,
+            audio: Some(str_enum(&adoption.audio)),
+            log: None,
+        };
+        if let Err(failure) = self.insert(record) {
+            let context = OperationContext {
+                session: "user".into(),
+                ..Default::default()
+            };
+            let cleanup = self.execute(
+                mode,
+                CommandRequest {
+                    context,
+                    command: "show".into(),
+                    argv: vec!["show".into()],
+                    targets: vec![app],
+                    display: None,
+                },
+                &|| false,
+            );
+            if cleanup.is_err() {
+                return Err(BackendError::new(format!(
+                    "{failure}. The backend could not restore the adopted window"
+                )));
+            }
+            return Err(failure);
+        }
+        Ok(())
+    }
+
     fn app_command(
         &self,
         app: &ManagedApp,
@@ -369,6 +459,11 @@ impl Daemon {
         cancellation: &dyn Cancellation,
     ) -> BackendResult<Value> {
         let name = &args.command;
+        let _mutation = if matches!(name.as_str(), "quit" | "show" | "move") {
+            Some(self.mutation.lock().map_err(lock_error)?)
+        } else {
+            None
+        };
         if app.owner == AppOwner::User && args.has("force") {
             return Err(BackendError::new(
                 "cannot force-quit an app the user sent backstage",
@@ -376,11 +471,13 @@ impl Daemon {
         }
         let result = self.execute(
             app.mode,
-            context,
-            name,
-            argv,
-            vec![target(app)],
-            app.display,
+            CommandRequest {
+                context,
+                command: name.clone(),
+                argv,
+                targets: vec![target(app)],
+                display: app.display,
+            },
             cancellation,
         )?;
         if result_ok(&result) {
@@ -449,11 +546,13 @@ impl Daemon {
         }
         self.execute(
             mode,
-            context,
-            &args.command,
-            request.argv.clone(),
-            targets,
-            display,
+            CommandRequest {
+                context,
+                command: args.command.clone(),
+                argv: request.argv.clone(),
+                targets,
+                display,
+            },
             cancellation,
         )
     }
@@ -508,11 +607,13 @@ impl Daemon {
                 }
                 self.execute(
                     app.mode,
-                    context.clone(),
-                    "quit",
-                    argv,
-                    vec![target(&app)],
-                    app.display,
+                    CommandRequest {
+                        context: context.clone(),
+                        command: "quit".into(),
+                        argv,
+                        targets: vec![target(&app)],
+                        display: app.display,
+                    },
                     cancellation,
                 )
                 .is_ok_and(|result| result_ok(&result))
@@ -524,7 +625,8 @@ impl Daemon {
                 failures.push(app.identity.pid);
             }
         }
-        let keep = self.load_settings()?.keep_in_tray(self.default_home);
+        let keep = self.tray_enabled.load(Ordering::Acquire)
+            && self.load_settings()?.keep_in_tray(self.default_home);
         let idle = self.registry()?.list("", true).next().is_none();
         let mut stopped = false;
         if failures.is_empty() && (all || (idle && !keep)) {
@@ -584,6 +686,7 @@ impl Daemon {
                 window: TrayWindow { hwnd, pid, birth },
                 confirmed,
             } => {
+                let _mutation = self.mutation.lock().map_err(lock_error)?;
                 let argv = vec![
                     hwnd.to_string(),
                     pid.to_string(),
@@ -592,11 +695,13 @@ impl Daemon {
                 ];
                 let result = self.execute(
                     BackendMode::Display,
-                    context.clone(),
-                    "__tray-send",
-                    argv,
-                    vec![],
-                    None,
+                    CommandRequest {
+                        context,
+                        command: "__tray-send".into(),
+                        argv,
+                        targets: vec![],
+                        display: None,
+                    },
                     &|| false,
                 )?;
                 if !result_ok(&result) {
@@ -604,43 +709,24 @@ impl Daemon {
                 }
                 let app =
                     serde_json::from_value::<AppTarget>(result["app"].clone()).map_err(error)?;
-                let record = ManagedApp {
-                    identity: ProcessIdentity {
-                        pid: app.pid,
-                        birth: app.birth,
+                self.record_adoption(
+                    BackendMode::Display,
+                    Adoption {
+                        app,
+                        audio: Audio::MutedAfterStart,
                     },
-                    owner: AppOwner::User,
-                    name: app.name.clone(),
-                    app_id: app.app_id.clone(),
-                    exe: app.executable.clone(),
-                    display: app.display,
-                    mode: BackendMode::Display,
-                    tier: None,
-                    containment: None,
-                    audio: result["audio"].as_str().map(str::to_owned),
-                    log: None,
-                };
-                if let Err(failure) = self.insert(record) {
-                    let _ = self.execute(
-                        BackendMode::Display,
-                        context,
-                        "show",
-                        vec!["show".into()],
-                        vec![app],
-                        None,
-                        &|| false,
-                    );
-                    return Err(failure);
-                }
+                )?;
                 Ok(result)
             }
             TrayAction::OpenIsolatedDesktop => self.execute(
                 BackendMode::Isolated,
-                context,
-                "__tray-viewer",
-                vec![],
-                vec![],
-                None,
+                CommandRequest {
+                    context,
+                    command: "__tray-viewer".into(),
+                    argv: vec![],
+                    targets: vec![],
+                    display: None,
+                },
                 &|| false,
             ),
             TrayAction::SelectMode(mode) => self.update_settings(|settings| settings.mode = mode),

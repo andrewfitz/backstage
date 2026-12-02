@@ -1,40 +1,105 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString, c_void},
     fs, io,
     os::windows::ffi::OsStringExt,
     path::{Path, PathBuf},
     ptr::null_mut,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use backstage_backend::{AppTarget, BackendError, BackendResult, CommandRequest, LaunchRequest};
+use backstage_backend::{
+    Adoption, AppTarget, Audio, BackendError, BackendResult, CommandRequest, LaunchRequest,
+    OperationContext,
+};
 use backstage_core::{
     registry::AppOwner,
     session::ProcessIdentity,
+    settings::{AutoSendRule, AutoSendTarget, Settings},
     state::{read_json, write_json},
 };
 use backstage_launch::{
-    AdoptedWindow, Monitor, Window, WindowRestore, process_image, process_is_elevated,
+    AdoptedWindow, Monitor, Target, Window, WindowRestore, process_image, process_is_elevated,
+    resolve,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, HANDLE},
+    Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, HWND, LPARAM},
     Security::{TOKEN_DUPLICATE, TOKEN_QUERY},
+    Storage::Packaging::Appx::GetApplicationUserModelId,
     System::{
         Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock},
         Threading::{
             GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
         },
     },
-    UI::HiDpi::{GetProcessDpiAwareness, PROCESS_DPI_AWARENESS},
+    UI::{
+        HiDpi::{GetProcessDpiAwareness, PROCESS_DPI_AWARENESS},
+        WindowsAndMessaging::{EnumWindows, GW_OWNER, GetWindow, IsWindowVisible},
+    },
 };
 
 use super::{DisplayApp, DisplayBackend, NativeApp, launch_error};
 use crate::{
     error,
-    parity::{AppFacts, SendDecision, SendFacts, Windows, assess_send},
+    parity::{
+        AppFacts, AutoSendDecision, AutoSendFacts, AutoSendTrigger, SendDecision, SendFacts,
+        Windows, assess_send, decide_auto_send,
+    },
 };
+
+const AUTO_SEND_POLL: Duration = Duration::from_millis(500);
+const VISIBLE_LAUNCH_EXEMPTION: Duration = Duration::from_secs(20);
+
+#[derive(Default)]
+pub(super) struct AutoSendState {
+    scan_after: Option<Instant>,
+    visible_launches: Vec<(Option<AutoSendTarget>, Instant)>,
+    released: BTreeSet<ProcessIdentity>,
+    pending: Vec<Adoption>,
+}
+
+impl AutoSendState {
+    pub(super) fn exempt_process(&mut self, id: ProcessIdentity) {
+        self.released.insert(id);
+    }
+
+    pub(super) fn drain(&mut self) -> Vec<Adoption> {
+        std::mem::take(&mut self.pending)
+    }
+
+    fn exempt(&mut self, id: ProcessIdentity, app: &AppFacts<'_>) -> bool {
+        if self.released.contains(&id) {
+            return true;
+        }
+        if self
+            .visible_launches
+            .iter()
+            .any(|(target, _)| match target {
+                Some(AutoSendTarget::Exe(exe)) => {
+                    exe.as_os_str().eq_ignore_ascii_case(app.exe.as_os_str())
+                }
+                Some(AutoSendTarget::Aumid(aumid)) => app.aumid == Some(aumid),
+                None => false,
+            })
+        {
+            self.released.insert(id);
+            return true;
+        }
+        self.visible_launches
+            .iter()
+            .any(|(target, _)| target.is_none())
+    }
+}
+
+enum SendPolicy<'a> {
+    Explicit {
+        expected: ProcessIdentity,
+        confirmed: bool,
+    },
+    Automatic(&'a [AutoSendRule]),
+}
 
 impl DisplayBackend {
     pub(super) fn send_user(&self, request: &CommandRequest) -> BackendResult<Value> {
@@ -47,33 +112,49 @@ impl DisplayBackend {
             birth: birth.parse().map_err(error)?,
         };
         let confirmed = confirmed.parse().map_err(error)?;
-        let app = self.adopt_user(hwnd, id, confirmed, request)?;
+        let app = self
+            .adopt_user(
+                hwnd,
+                SendPolicy::Explicit {
+                    expected: id,
+                    confirmed,
+                },
+                &request.context,
+            )?
+            .ok_or_else(|| BackendError::new("the selected window could not be sent backstage"))?;
         Ok(json!({"ok": true, "pid": id.pid, "app": app, "audio": "muted-after-start"}))
     }
 
     fn adopt_user(
         &self,
         hwnd: usize,
-        id: ProcessIdentity,
-        confirmed: bool,
-        request: &CommandRequest,
-    ) -> BackendResult<AppTarget> {
+        policy: SendPolicy<'_>,
+        context: &OperationContext,
+    ) -> BackendResult<Option<AppTarget>> {
         let mut state = self.state()?;
         let prepared = AdoptedWindow::prepare(hwnd).map_err(launch_error)?;
-        if prepared.identity().pid != id.pid || prepared.identity().created_at != id.birth {
+        let id = ProcessIdentity {
+            pid: prepared.identity().pid,
+            birth: prepared.identity().created_at,
+        };
+        if matches!(policy, SendPolicy::Explicit { expected, .. } if expected != id) {
             return Err(BackendError::new("the selected window has changed"));
         }
+        if matches!(policy, SendPolicy::Automatic(_)) && state.apps.contains_key(&id) {
+            return Ok(None);
+        }
         let executable = process_image(id.pid).map_err(launch_error)?;
+        let aumid = process_aumid(id.pid);
         let windows_directory = super::super::platform::windows_directory()
             .map_err(error)?
             .canonicalize()
             .map_err(error)?;
         let window = prepared.window().map_err(launch_error)?;
-        let user_monitor = self.host.user_monitor()?;
+        let user_monitor = self.host.physical_monitor_of(&window)?;
         let facts = SendFacts {
             app: AppFacts {
                 exe: &executable,
-                aumid: None,
+                aumid: aumid.as_deref(),
                 windows_directory: &windows_directory,
                 shell_host: false,
                 backstage_process: id.pid == std::process::id(),
@@ -85,14 +166,39 @@ impl DisplayBackend {
             audio_available: self.host.audio_available(),
             live: true,
             managed: state.apps.keys().any(|app| app.pid == id.pid),
-            on_other_backstage_display: !overlaps(window.bounds, user_monitor),
-            windows: if covers(window.bounds, user_monitor) {
+            on_other_backstage_display: user_monitor.is_none(),
+            windows: if user_monitor.is_some_and(|monitor| covers(window.bounds, monitor)) {
                 Windows::ExclusiveFullScreen
             } else {
                 Windows::Open
             },
         };
-        match assess_send(&facts, confirmed) {
+        let decision = match policy {
+            SendPolicy::Explicit { confirmed, .. } => assess_send(&facts, confirmed),
+            SendPolicy::Automatic(rules) => {
+                let exempt = state.auto_send.exempt(id, &facts.app);
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let facts = AutoSendFacts {
+                    send: facts,
+                    trigger: AutoSendTrigger::AlreadyRunning,
+                    show_exempt: exempt,
+                    agent_launch_pending: false,
+                    own_relaunch_pending: false,
+                    can_relaunch_safely: false,
+                    send_busy: false,
+                    queued_at: None,
+                    monotonic_now: self.started.elapsed().as_secs(),
+                };
+                if decide_auto_send(&facts, rules, now) != AutoSendDecision::SendAsIs {
+                    return Ok(None);
+                }
+                SendDecision::Send
+            }
+        };
+        match decision {
             SendDecision::Send => {}
             SendDecision::Confirm(_) => {
                 let mut error = BackendError::new(
@@ -112,7 +218,7 @@ impl DisplayBackend {
             }
         }
         let owner = AppOwner::User;
-        let (slot, monitor) = self.reserve(&mut state, None, &request.context, &owner)?;
+        let (slot, monitor) = self.reserve(&mut state, None, context, &owner)?;
         let mut audio = self.host.mute(id, &[id.pid])?;
         let native = match UserWindow::send(&self.home, prepared, monitor) {
             Ok(window) => window,
@@ -130,7 +236,7 @@ impl DisplayBackend {
             pid: id.pid,
             birth: id.birth,
             name,
-            app_id: None,
+            app_id: aumid,
             executable,
             display: Some(slot),
             user_owned: true,
@@ -144,8 +250,99 @@ impl DisplayBackend {
                 audio: Some(audio),
             },
         );
-        Ok(app)
+        Ok(Some(app))
     }
+
+    pub(super) fn auto_send(&self) -> BackendResult<()> {
+        let now = Instant::now();
+        {
+            let mut state = self.state()?;
+            if !state.suspension.pixels_available()
+                || !self.host.audio_available()
+                || state.auto_send.scan_after.is_some_and(|after| now < after)
+            {
+                return Ok(());
+            }
+            state.auto_send.scan_after = Some(now + AUTO_SEND_POLL);
+            state
+                .auto_send
+                .visible_launches
+                .retain(|(_, expiry)| *expiry > now);
+        }
+        let settings = Settings::load(&self.home.join("settings.json")).map_err(error)?;
+        if settings.auto_send.is_empty() {
+            return Ok(());
+        }
+        let context = OperationContext {
+            session: "user".into(),
+            ..Default::default()
+        };
+        for hwnd in user_windows()? {
+            if let Ok(Some(app)) =
+                self.adopt_user(hwnd, SendPolicy::Automatic(&settings.auto_send), &context)
+            {
+                self.state()?.auto_send.pending.push(Adoption {
+                    app,
+                    audio: Audio::MutedAfterStart,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn exempt_target(&self, target: &str, cwd: &Path) -> BackendResult<()> {
+        let path = std::env::var_os("PATH");
+        let app = resolve(OsStr::new(target), cwd, path.as_deref())
+            .ok()
+            .and_then(|target| match target {
+                Target::Executable(exe) => Some(AutoSendTarget::Exe(exe)),
+                Target::Packaged(aumid) => {
+                    Some(AutoSendTarget::Aumid(aumid.to_string_lossy().into_owned()))
+                }
+                Target::Association(_) => None,
+            });
+        self.state()?
+            .auto_send
+            .visible_launches
+            .push((app, Instant::now() + VISIBLE_LAUNCH_EXEMPTION));
+        Ok(())
+    }
+}
+
+unsafe extern "system" fn visit_user_window(hwnd: HWND, state: LPARAM) -> i32 {
+    if unsafe { IsWindowVisible(hwnd) } != 0 && unsafe { GetWindow(hwnd, GW_OWNER) }.is_null() {
+        let windows = unsafe { &mut *(state as *mut Vec<usize>) };
+        windows.push(hwnd as usize);
+    }
+    1
+}
+
+fn user_windows() -> BackendResult<Vec<usize>> {
+    let mut windows = Vec::<usize>::new();
+    if unsafe {
+        EnumWindows(
+            Some(visit_user_window),
+            &mut windows as *mut Vec<usize> as LPARAM,
+        )
+    } == 0
+    {
+        return Err(error(io::Error::last_os_error()));
+    }
+    Ok(windows)
+}
+
+fn process_aumid(pid: u32) -> Option<String> {
+    let process = Handle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) });
+    if process.0.is_null() {
+        return None;
+    }
+    let mut name = [0u16; 256];
+    let mut length = name.len() as u32;
+    let status = unsafe { GetApplicationUserModelId(process.0, &mut length, name.as_mut_ptr()) };
+    if status != ERROR_SUCCESS || length <= 1 || length > name.len() as u32 {
+        return None;
+    }
+    String::from_utf16(&name[..length as usize - 1]).ok()
 }
 
 struct Handle(HANDLE);
@@ -242,6 +439,8 @@ pub(super) fn dpi_awareness(pid: u32) -> &'static str {
 struct UserWindowJournal {
     before: WindowRestore,
     written: WindowRestore,
+    #[serde(default)]
+    hidden: bool,
 }
 
 pub(super) struct UserWindow {
@@ -254,7 +453,11 @@ impl UserWindow {
     fn send(home: &Path, window: AdoptedWindow, monitor: Monitor) -> BackendResult<Self> {
         let before = window.journal_record();
         let written = window.planned_send(monitor, false);
-        let current = UserWindowJournal { before, written };
+        let current = UserWindowJournal {
+            before,
+            written,
+            hidden: false,
+        };
         let journal = window_journal_dir(home).join(format!(
             "{}-{}-{}.json",
             before.process.pid, before.process.created_at, before.hwnd,
@@ -306,8 +509,17 @@ impl UserWindow {
         write_json(&self.journal, &self.current).map_err(error)
     }
 
-    pub(super) fn set_visible(&self, visible: bool) -> BackendResult<()> {
-        self.window.set_visible(visible).map_err(launch_error)
+    pub(super) fn set_visible(&mut self, visible: bool) -> BackendResult<()> {
+        if !visible && !self.current.hidden {
+            self.current.hidden = true;
+            write_json(&self.journal, &self.current).map_err(error)?;
+        }
+        self.window.set_visible(visible).map_err(launch_error)?;
+        if visible && self.current.hidden {
+            self.current.hidden = false;
+            write_json(&self.journal, &self.current).map_err(error)?;
+        }
+        Ok(())
     }
 
     pub(super) fn show(&mut self) -> BackendResult<()> {
@@ -354,17 +566,13 @@ pub(super) fn restore_journals(home: &Path) -> BackendResult<()> {
                 .before
                 .restore_if_owned(entry.written)
                 .map_err(launch_error)?;
+            if entry.hidden {
+                entry.before.show_if_hidden().map_err(launch_error)?;
+            }
             remove_file(&path)?;
         }
     }
     Ok(())
-}
-
-fn overlaps(left: Monitor, right: Monitor) -> bool {
-    left.left < right.right
-        && left.right > right.left
-        && left.top < right.bottom
-        && left.bottom > right.top
 }
 
 fn covers(window: Monitor, output: Monitor) -> bool {
