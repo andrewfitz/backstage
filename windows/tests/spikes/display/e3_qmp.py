@@ -121,7 +121,9 @@ def prove_local(args):
             "the QMP socket is outside the private current-user directory")
     name = endpoint.name.removesuffix(".qmp")
     vm_name = "backstage-" + name
-    qemu_args = [entry["String"] for entry in config["QEMU"]["AdditionalArguments"]]
+    qemu_args = config["QEMU"]["AdditionalArguments"]
+    require(type(qemu_args) is list and all(type(entry) is str for entry in qemu_args),
+            "invalid UTM QEMU argument list")
     require(qemu_args[-4:] == ["-name", vm_name, "-qmp",
                              "unix:" + endpoint.name + ",server=on,wait=off"],
             "the pinned bundle does not specify the exact private QMP monitor")
