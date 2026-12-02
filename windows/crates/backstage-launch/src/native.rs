@@ -1,12 +1,17 @@
+mod cooperative;
 mod target;
 mod windows;
 
 use super::*;
+use backstage_fixture_hook::CHANNEL_ENV;
 use std::mem::size_of;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
-use std::sync::{Arc, Weak};
+use std::sync::{
+    Arc, Weak,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Security::*;
@@ -15,6 +20,7 @@ use windows_sys::Win32::System::JobObjects::*;
 use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+pub use cooperative::CooperativeHook;
 pub use target::{classify, resolve};
 pub use windows::{AdoptedWindow, AppOwnership, WindowRestore, foreground_window, order_windows};
 
@@ -85,8 +91,12 @@ fn command_line(executable: &Path, options: &LaunchOptions) -> Result<Vec<u16>, 
     Ok(output)
 }
 
-fn environment(values: &BTreeMap<OsString, OsString>) -> Result<Vec<u16>, LaunchError> {
+fn environment(
+    values: &BTreeMap<OsString, OsString>,
+    hook_ends: Option<[usize; 2]>,
+) -> Result<Vec<u16>, LaunchError> {
     use windows_sys::Win32::Globalization::CompareStringOrdinal;
+    let reserved = wide(OsStr::new(CHANNEL_ENV))?;
     let mut ordered = Vec::new();
     for (key, value) in values {
         let key = wide(key)?;
@@ -95,7 +105,16 @@ fn environment(values: &BTreeMap<OsString, OsString>) -> Result<Vec<u16>, Launch
                 "invalid environment variable name".into(),
             ));
         }
+        if compare(nul_trim(&key), nul_trim(&reserved)) == 2 {
+            return Err(LaunchError::Invalid(
+                "BACKSTAGE_FIXTURE_HOOK_V1 is reserved for the launch controller".into(),
+            ));
+        }
         ordered.push((key, wide(value)?));
+    }
+    if let Some([command_read, acknowledgment_write]) = hook_ends {
+        let channel = format!("{command_read:x}:{acknowledgment_write:x}");
+        ordered.push((reserved, wide(OsStr::new(&channel))?));
     }
     fn compare(left: &[u16], right: &[u16]) -> i32 {
         unsafe {
@@ -238,6 +257,17 @@ pub fn launch_display(
     monitor: Monitor,
     hook: Option<&dyn Hook>,
 ) -> Result<ManagedProcess, LaunchError> {
+    launch_display_guarded(target, options, monitor, hook, &|| Ok(()))
+}
+
+pub fn launch_display_guarded(
+    target: &Target,
+    options: &LaunchOptions,
+    monitor: Monitor,
+    hook: Option<&dyn Hook>,
+    verify: &dyn Fn() -> Result<(), LaunchError>,
+) -> Result<ManagedProcess, LaunchError> {
+    verify()?;
     let Target::Executable(executable) = target else {
         return Err(LaunchError::Refused(
             "only native executables can use display mode",
@@ -296,7 +326,22 @@ pub fn launch_display(
     let image = wide(executable.as_os_str())?;
     let cwd = wide(options.cwd.as_os_str())?;
     let mut command = command_line(&executable, options)?;
-    let env = environment(&options.env)?;
+    let prepared = if eligible == Eligibility::Hooked {
+        Some(prepare_hook(
+            hook.ok_or(LaunchError::Refused("the launch hook is unavailable"))?,
+            &executable,
+            options.project_root.as_deref().ok_or(LaunchError::Refused(
+                "the launch hook requires a project root",
+            ))?,
+            monitor,
+            options.taskbar,
+            verify,
+        )?)
+    } else {
+        None
+    };
+    let hook_ends = prepared.as_deref().map(PreparedHook::inherited_handles);
+    let env = environment(&options.env, hook_ends)?;
     let job = Arc::new(Handle::new(
         unsafe { CreateJobObjectW(null(), null()) },
         "create launch job",
@@ -304,9 +349,30 @@ pub fn launch_display(
     kill_on_close(&job, true)?;
 
     let redirected = options.log.as_deref().map(RedirectedIo::open).transpose()?;
-    let handles = redirected.as_ref().map(|io| [io.stdin.raw(), io.log.raw()]);
+    let standard_handles = redirected.as_ref().map(|io| [io.stdin.raw(), io.log.raw()]);
+    let mut inherited = Vec::new();
+    inherited.extend(standard_handles.into_iter().flatten());
+    if let Some(ends) = hook_ends {
+        for end in ends.map(|handle| handle as HANDLE) {
+            use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
+            let mut flags = 0;
+            if end.is_null()
+                || end == INVALID_HANDLE_VALUE
+                || inherited.contains(&end)
+                || unsafe { GetHandleInformation(end, &mut flags) } == 0
+                || flags & HANDLE_FLAG_INHERIT == 0
+                || unsafe { GetFileType(end) } != FILE_TYPE_PIPE
+            {
+                return Err(LaunchError::Refused(
+                    "invalid inherited cooperative hook endpoint",
+                ));
+            }
+            inherited.push(end);
+        }
+    }
+    let inherit = !inherited.is_empty();
     let job_handles = [job.raw()];
-    let attributes = StartupAttributes::new(1 + u32::from(redirected.is_some()))?;
+    let attributes = StartupAttributes::new(1 + u32::from(inherit))?;
     attributes.set_handles(
         PROC_THREAD_ATTRIBUTE_JOB_LIST,
         &job_handles,
@@ -323,25 +389,28 @@ pub fn launch_display(
         },
         lpAttributeList: attributes.raw,
     };
-    if let Some(handles) = &handles {
+    if inherit {
         attributes.set_handles(
             PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-            handles,
-            "limit inherited standard handles",
+            &inherited,
+            "limit inherited launch handles",
         )?;
+    }
+    if let Some(handles) = standard_handles {
         startup.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
         startup.StartupInfo.hStdInput = handles[0];
         startup.StartupInfo.hStdOutput = handles[1];
         startup.StartupInfo.hStdError = handles[1];
     }
     let mut information = PROCESS_INFORMATION::default();
+    verify()?;
     let created = unsafe {
         CreateProcessW(
             image.as_ptr(),
             command.as_mut_ptr(),
             null(),
             null(),
-            i32::from(redirected.is_some()),
+            i32::from(inherit),
             CREATE_SUSPENDED
                 | CREATE_NO_WINDOW
                 | CREATE_UNICODE_ENVIRONMENT
@@ -382,37 +451,47 @@ pub fn launch_display(
             "packaged or unverified processes require isolated mode",
         ));
     }
-    let hooked = if eligible == Eligibility::Hooked {
-        let hook = hook.ok_or(LaunchError::Refused("the launch hook is unavailable"))?;
-        Some(hook.attach(
-            identity,
-            process.raw() as usize,
-            thread.raw() as usize,
-            monitor,
-            options,
-        )?)
-    } else {
-        None
-    };
+    verify()?;
+    let mut hooked = prepared
+        .map(|hook| hook.bind(identity, process.raw() as usize))
+        .transpose()?;
+    verify()?;
+    let permit_reveal = Arc::new(AtomicBool::new(false));
     let tracker = windows::Tracker::start(
         job.clone(),
         monitor,
         monitor_identity,
-        eligible == Eligibility::BestEffort,
+        true,
         options.taskbar,
+        Arc::clone(&permit_reveal),
     )?;
     if windows::validate_monitor(monitor, false)? != monitor_identity {
         return Err(LaunchError::Refused(
             "the hidden monitor changed before launch",
         ));
     }
+    verify()?;
     if unsafe { ResumeThread(thread.raw()) } != 1 {
         return Err(system("resume launch process"));
     }
+    let hook_ready = if let Some(hook) = hooked.as_mut() {
+        let ready = hook.wait_ready(verify);
+        verify()?;
+        ready.is_ok()
+    } else {
+        false
+    };
+    if windows::validate_monitor(monitor, false)? != monitor_identity {
+        return Err(LaunchError::Refused(
+            "the hidden monitor changed during launch",
+        ));
+    }
+    verify()?;
 
     // Detect early forwarding while allowing a launcher to leave its real app in the job.
     let deadline = Instant::now() + Duration::from_millis(350);
     while Instant::now() < deadline {
+        verify()?;
         if !job_is_running(&job)? {
             if target::same_executable_running(&executable, Some(job.raw()))? {
                 return Err(LaunchError::Forwarded);
@@ -426,11 +505,19 @@ pub fn launch_display(
                 "launch process exited before creating a window (exit code {code})"
             )));
         }
+        tracker.reveal_startup(&job, options.taskbar, verify)?;
         if tracker.has_window()? {
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+    if windows::validate_monitor(monitor, false)? != monitor_identity {
+        return Err(LaunchError::Refused(
+            "the hidden monitor changed before launch completed",
+        ));
+    }
+    verify()?;
+    permit_reveal.store(true, Ordering::Release);
     Ok(ManagedProcess {
         identity,
         _process: process,
@@ -438,7 +525,22 @@ pub fn launch_display(
         ownership_lifetime: Some(Arc::new(())),
         tracker,
         hooked,
+        hook_ready,
     })
+}
+
+fn prepare_hook(
+    hook: &dyn Hook,
+    executable: &Path,
+    project_root: &Path,
+    monitor: Monitor,
+    taskbar: bool,
+    verify: &dyn Fn() -> Result<(), LaunchError>,
+) -> Result<Box<dyn PreparedHook>, LaunchError> {
+    verify()?;
+    let prepared = hook.prepare(executable, project_root, monitor, taskbar)?;
+    verify()?;
+    Ok(prepared)
 }
 
 fn privileged(process: HANDLE) -> Result<bool, LaunchError> {
@@ -640,6 +742,7 @@ pub struct ManagedProcess {
     ownership_lifetime: Option<Arc<()>>,
     tracker: windows::Tracker,
     hooked: Option<Box<dyn HookSession>>,
+    hook_ready: bool,
 }
 
 impl Drop for ManagedProcess {
@@ -655,6 +758,11 @@ impl Drop for ManagedProcess {
 impl ManagedProcess {
     pub fn pid(&self) -> u32 {
         self.identity.pid
+    }
+
+    /// Whether the cooperative application acknowledged setup before returning to its caller.
+    pub fn hook_ready(&self) -> bool {
+        self.hook_ready
     }
     pub fn identity(&self) -> ProcessIdentity {
         self.identity
@@ -768,24 +876,33 @@ impl ManagedProcess {
         destination: Monitor,
         mut effects: Option<&mut dyn ReleaseEffects>,
     ) -> Result<(), LaunchError> {
-        windows::validate_monitor(destination, true)?;
+        let destination_identity = windows::validate_monitor(destination, true)?;
         let job = self
             .job
             .as_ref()
             .ok_or(LaunchError::Refused("the app has already been released"))?;
         let mut tracking = self.tracker.lock()?;
-        let mut hook_released = false;
         let mut effects_released = false;
-        kill_on_close(job, false)?;
+        let mut kill_limit_cleared = false;
         let result = (|| {
-            if let Some(hook) = self.hooked.as_mut() {
-                hook_released = true;
-                hook.release()?;
-            }
             if let Some(effects) = effects.as_deref_mut() {
                 effects_released = true;
                 effects.release()?;
             }
+            if let Some(hook) = self.hooked.as_mut() {
+                // The fixture protocol cannot reattach. Until a definitive acknowledgment,
+                // retain the channel and job so a retry can await the same release.
+                self.hook_ready = false;
+                hook.release()?;
+                self.hooked = None;
+            }
+            if windows::validate_monitor(destination, true)? != destination_identity {
+                return Err(LaunchError::Refused(
+                    "the user's monitor changed before showing the app",
+                ));
+            }
+            kill_on_close(job, false)?;
+            kill_limit_cleared = true;
             tracking.release(job, destination)
         })();
         if let Err(original) = result {
@@ -796,13 +913,7 @@ impl ManagedProcess {
             {
                 error = rollback_error(error, rollback);
             }
-            if hook_released
-                && let Some(hook) = self.hooked.as_mut()
-                && let Err(rollback) = hook.restore()
-            {
-                error = rollback_error(error, rollback);
-            }
-            if let Err(rollback) = kill_on_close(job, true) {
+            if kill_limit_cleared && let Err(rollback) = kill_on_close(job, true) {
                 error = rollback_error(error, rollback);
             }
             return Err(error);
@@ -826,5 +937,95 @@ fn rollback_error(original: LaunchError, rollback: LaunchError) -> LaunchError {
     LaunchError::Rollback {
         original: Box::new(original),
         rollback: Box::new(rollback),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn rejects_any_caller_spelling_of_the_reserved_hook_environment_key() {
+        let caller = BTreeMap::from([(
+            OsString::from("backstage_fixture_HOOK_v1"),
+            OsString::from("41:61"),
+        )]);
+        assert!(environment(&caller, None).is_err());
+        assert!(environment(&caller, Some([0x51, 0x71])).is_err());
+        let environment = environment(&BTreeMap::new(), Some([0x51, 0x71])).unwrap();
+        let text = String::from_utf16(&environment).unwrap();
+        assert_eq!(text, "BACKSTAGE_FIXTURE_HOOK_V1=51:71\0\0");
+    }
+
+    #[test]
+    fn stale_placement_after_preparation_drops_the_unbound_channel() {
+        struct Preparing(Arc<AtomicUsize>);
+        struct Unbound(Arc<AtomicUsize>);
+
+        impl Hook for Preparing {
+            fn eligible(&self, _: &Path, _: &Path) -> Result<bool, LaunchError> {
+                Ok(true)
+            }
+
+            fn prepare(
+                &self,
+                _: &Path,
+                _: &Path,
+                _: Monitor,
+                _: bool,
+            ) -> Result<Box<dyn PreparedHook>, LaunchError> {
+                self.0.store(1, Ordering::Relaxed);
+                Ok(Box::new(Unbound(self.0.clone())))
+            }
+        }
+
+        impl PreparedHook for Unbound {
+            fn inherited_handles(&self) -> [usize; 2] {
+                panic!("stale channel was handed to process creation")
+            }
+
+            fn bind(
+                self: Box<Self>,
+                _: ProcessIdentity,
+                _: usize,
+            ) -> Result<Box<dyn HookSession>, LaunchError> {
+                panic!("stale channel was bound to a process");
+            }
+        }
+
+        impl Drop for Unbound {
+            fn drop(&mut self) {
+                self.0.store(2, Ordering::Relaxed);
+            }
+        }
+
+        let state = Arc::new(AtomicUsize::new(0));
+        let verify = || {
+            if state.load(Ordering::Relaxed) == 0 {
+                Ok(())
+            } else {
+                Err(LaunchError::Refused("stale placement"))
+            }
+        };
+        let monitor = Monitor {
+            left: 100,
+            top: 0,
+            right: 200,
+            bottom: 100,
+        };
+        let result = prepare_hook(
+            &Preparing(state.clone()),
+            Path::new("app.exe"),
+            Path::new("."),
+            monitor,
+            false,
+            &verify,
+        );
+        assert!(matches!(
+            result,
+            Err(LaunchError::Refused("stale placement"))
+        ));
+        assert_eq!(state.load(Ordering::Relaxed), 2);
     }
 }
