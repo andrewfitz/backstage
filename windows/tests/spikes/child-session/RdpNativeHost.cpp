@@ -47,6 +47,8 @@ constexpr wchar_t gateName[] = L"Global\\Backstage.E0.ChildSessionProbe";
 constexpr wchar_t scratchPrefix[] = L"BackstageE0Child-";
 constexpr wchar_t loopback[] = L"localhost";
 constexpr char desktopSizeOption[] = "--desktop-1024x768";
+constexpr LONG explicitWidth = 1024;
+constexpr LONG explicitHeight = 768;
 bool supervised = false;
 bool connecting = false;
 bool limitedViewer = false;
@@ -337,10 +339,8 @@ void report_client_geometry(HWND host, HWND control, IDispatch* client) {
 }
 
 bool set_explicit_desktop_size(IDispatch* client) {
-    constexpr LONG width = 1024;
-    constexpr LONG height = 768;
-    static_assert(width >= 200 && width <= 8192 && height >= 200 && height <= 8192);
-    std::printf("{\"event\":\"native_desktop_size_opt_in\",\"width_px\":%ld,\"height_px\":%ld}\n", width, height);
+    static_assert(explicitWidth >= 200 && explicitWidth <= 8192 && explicitHeight >= 200 && explicitHeight <= 8192);
+    std::printf("{\"event\":\"native_desktop_size_opt_in\",\"width_px\":%ld,\"height_px\":%ld}\n", explicitWidth, explicitHeight);
     const auto set = [&](const wchar_t* name, LONG size) {
         Value value;
         value.data.vt = VT_I4;
@@ -352,9 +352,50 @@ bool set_explicit_desktop_size(IDispatch* client) {
         if (FAILED(readHr)) return readHr;
         return observed == size ? S_OK : E_UNEXPECTED;
     };
-    return SUCCEEDED(step("native_set_DesktopWidth", [&] { return set(L"DesktopWidth", width); })) &&
-           SUCCEEDED(step("native_set_DesktopHeight", [&] { return set(L"DesktopHeight", height); }));
+    return SUCCEEDED(step("native_set_DesktopWidth", [&] { return set(L"DesktopWidth", explicitWidth); })) &&
+           SUCCEEDED(step("native_set_DesktopHeight", [&] { return set(L"DesktopHeight", explicitHeight); }));
 }
+
+#ifdef BACKSTAGE_E5_NATIVE_X64_DIAGNOSTIC
+bool user_object_is_named(HANDLE object, const wchar_t* expected) {
+    wchar_t name[64]{};
+    DWORD bytes = 0;
+    return object && GetUserObjectInformationW(object, UOI_NAME, name, sizeof(name), &bytes) &&
+           bytes <= sizeof(name) && name[63] == L'\0' && _wcsicmp(name, expected) == 0;
+}
+
+bool verify_x64_trial(IDispatch* client, const char* stage) {
+    const HRESULT result = step(stage, [&] {
+        USHORT process = 0, native = 0;
+        if (!IsWow64Process2(GetCurrentProcess(), &process, &native)) {
+            const DWORD error = GetLastError();
+            return error ? HRESULT_FROM_WIN32(error) : E_FAIL;
+        }
+        if (process != IMAGE_FILE_MACHINE_UNKNOWN || native != IMAGE_FILE_MACHINE_AMD64 ||
+            !user_object_is_named(GetProcessWindowStation(), L"WinSta0") ||
+            !user_object_is_named(GetThreadDesktop(GetCurrentThreadId()), L"Default"))
+            return E_UNEXPECTED;
+        HDESK input = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+        if (!input) {
+            const DWORD error = GetLastError();
+            return error ? HRESULT_FROM_WIN32(error) : E_FAIL;
+        }
+        const bool unlocked = user_object_is_named(input, L"Default");
+        if (!CloseDesktop(input) || !unlocked) return E_UNEXPECTED;
+        LONG width = 0, height = 0;
+        HRESULT hr = read_integer(client, L"DesktopWidth", width);
+        if (SUCCEEDED(hr)) hr = read_integer(client, L"DesktopHeight", height);
+        if (FAILED(hr)) return hr;
+        if (width != explicitWidth || height != explicitHeight) return E_UNEXPECTED;
+        std::printf("{\"event\":\"native_x64_console_verified\",\"stage\":\"%s\",\"process_machine\":\"0x8664\","
+                    "\"unlocked\":true,\"width_px\":%ld,\"height_px\":%ld}\n", stage, width, height);
+        return S_OK;
+    });
+    if (FAILED(result))
+        std::printf("{\"event\":\"error\",\"stage\":\"%s\",\"hresult\":\"0x%08lX\"}\n", stage, static_cast<unsigned long>(result));
+    return SUCCEEDED(result);
+}
+#endif
 
 bool verify_preconnect(HWND host, HWND control, IDispatch* client) {
     ExtendedSettings* rawSettings = nullptr;
@@ -387,6 +428,9 @@ bool verify_preconnect(HWND host, HWND control, IDispatch* client) {
             const HRESULT hr = get_advanced_settings(client, advanced);
             return FAILED(hr) ? hr : report_credssp(advanced.data.pdispVal, true);
         }))) return false;
+#ifdef BACKSTAGE_E5_NATIVE_X64_DIAGNOSTIC
+    if (!verify_x64_trial(client, "native_x64_console_before_connect")) return false;
+#endif
     return SUCCEEDED(step("native_preconnect_wts", check_wts_before_connect));
 }
 
@@ -723,7 +767,11 @@ bool read_or_connect(HWND window, HWND child, IOleObject* control) {
         return false;
 
     bool passed = false;
-    if (!wait_for_grant(window)) {
+    bool ready = true;
+#ifdef BACKSTAGE_E5_NATIVE_X64_DIAGNOSTIC
+    ready = verify_x64_trial(client.get(), "native_x64_console_before_grant");
+#endif
+    if (!ready || !wait_for_grant(window)) {
         std::puts("{\"event\":\"error\",\"stage\":\"native_connect_authorization_missing\"}");
 #ifdef BACKSTAGE_E5_DIAGNOSTIC_CLOAKED
     } else if (FAILED(step("native_cloak_before_connect", [&] { return verify_cloak(window, true, true); }))) {
@@ -768,6 +816,8 @@ bool diagnose(HWND window) {
     IOleObject* rawControl = nullptr;
 #ifdef BACKSTAGE_E0_DIAGNOSTIC_RDP_CLASS10
     std::puts("{\"event\":\"native_rdp_control_class\",\"value\":10}");
+#elif defined(BACKSTAGE_E5_NATIVE_X64_DIAGNOSTIC)
+    std::puts("{\"event\":\"native_rdp_control_class\",\"value\":11}");
 #endif
     if (FAILED(step("CoCreateInstance", [&] {
             return CoCreateInstance(clientClass, nullptr, CLSCTX_INPROC_SERVER, IID_IOleObject,
@@ -865,6 +915,9 @@ int main(int argc, char** argv) {
     } else if (argc != 1) {
         return EXIT_FAILURE;
     }
+#ifdef BACKSTAGE_E5_NATIVE_X64_DIAGNOSTIC
+    if (!limitedViewer || !explicitDesktopSize) return EXIT_FAILURE;
+#endif
     std::wstring runId;
     if (supervised) {
         const bool ready = limitedViewer ? prepare_limited_scratch(argv[4], runId) : prepare_scratch();

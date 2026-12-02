@@ -119,6 +119,10 @@ internal static class ChildSessionProbe
             if (nativeHost)
                 --argumentCount;
             bool mutating = args[0] == "Connect" || args[0] == "EnableTemporarily";
+#if BACKSTAGE_E5_NATIVE_X64_DIAGNOSTIC
+            if (mutating && !useScheduledWorker)
+                return Fail("e5_x64_requires_scheduled_worker", null);
+#endif
 #if BACKSTAGE_E5_FRESH_SIGN_IN
             const string scheduledMode = "Connect";
 #else
@@ -264,6 +268,10 @@ internal static class ChildSessionProbe
             ",\"previous_child_session_id\":" + (previousChild == NoSession ? "null" : previousChild.ToString()) +
             ",\"child_sessions_enabled\":" + Boolean(wasEnabled));
 
+#if BACKSTAGE_E5_NATIVE_X64_DIAGNOSTIC
+        if (processMachine != 0 || nativeMachine != 0x8664)
+            return Fail("e5_requires_native_amd64", null);
+#endif
         if (mode == "Inspect")
             return 0;
         bool diagnose = mode == "Diagnose";

@@ -74,7 +74,12 @@ internal sealed partial class LimitedNativeViewer : IDisposable
 
     private static string KitPath()
     {
-        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "BackstageTests", "E0ChildSession");
+#if BACKSTAGE_E5_NATIVE_X64_DIAGNOSTIC
+        const string kit = "E5ChildSessionX64";
+#else
+        const string kit = "E0ChildSession";
+#endif
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "BackstageTests", kit);
     }
 
     public static string RecoveryPath()
