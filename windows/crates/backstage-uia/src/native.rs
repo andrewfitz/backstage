@@ -1,14 +1,15 @@
 use super::search::{Fields, Search};
-use super::{Authority, Bounds, Delivery, Error, Node, Press, Request, Response};
-use backstage_launch::Window;
+use super::{Authorities, Bounds, Delivery, Effect, Error, Node, Press, Request, Response};
+use backstage_launch::{Monitor, Window};
 use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
-    CloseHandle, E_NOINTERFACE, E_POINTER, FILETIME, HWND, LPARAM, WPARAM,
+    CloseHandle, E_NOINTERFACE, E_POINTER, FILETIME, HWND, LPARAM, RECT, WPARAM,
 };
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
     SAFEARRAY,
@@ -22,6 +23,9 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::System::Variant::VT_I4;
 use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BSTR, Interface};
 
@@ -36,7 +40,7 @@ struct Job {
 }
 
 enum Event {
-    Authorize(Sender<bool>),
+    Authorize(Effect, Option<Window>, Sender<bool>),
     Complete(Result<Response, Error>),
 }
 
@@ -52,7 +56,7 @@ impl Worker {
     pub(super) fn run(
         &self,
         window: &Window,
-        authority: Authority<'_>,
+        authorities: Authorities<'_>,
         request: Request,
         budget: Duration,
     ) -> Result<Response, Error> {
@@ -74,15 +78,16 @@ impl Worker {
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             match receiver.recv_timeout(remaining) {
-                Ok(Event::Authorize(reply)) if !remaining.is_zero() => {
-                    let _ = reply.send(authority(window) && Instant::now() < deadline);
+                Ok(Event::Authorize(effect, fresh, reply)) if !remaining.is_zero() => {
+                    let allowed = authorities.allows(effect, fresh.as_ref().unwrap_or(window));
+                    let _ = reply.send(allowed && Instant::now() < deadline);
                 }
                 Ok(Event::Complete(result)) => {
                     if Instant::now() >= deadline {
                         return Err(timeout(&mutating));
                     }
                     if result.is_ok() && !mutating.load(Ordering::Acquire) {
-                        if !authority(window) || !live_window(window) {
+                        if !(authorities.uia)(window) || !live_window(window) {
                             return Err(Error::Unauthorized);
                         }
                         if Instant::now() >= deadline {
@@ -153,15 +158,31 @@ impl Client {
             visited: Cell::new(1),
         };
         let hwnd = scope.authorize()?;
-        if let Request::Menu(path) = &job.request {
+        if let Request::Menu {
+            path,
+            allow_classic: true,
+        } = &job.request
+        {
             let parts = menu_parts(path)?;
-            if let Some(command) = classic_menu(hwnd, &parts)? {
-                scope.begin_mutation(None)?;
-                unsafe {
-                    PostMessageW(Some(hwnd), WM_COMMAND, WPARAM(command as usize), LPARAM(0))
-                }
-                .map_err(provider)?;
-                return Ok(Response::Menu(Delivery::Queued));
+            if let Some(command) = classic_menu(hwnd, &parts)?
+                && let Some(delivery) = super::try_classic_post(
+                    || scope.authorize_effect(Effect::ClassicMenuPost),
+                    || {
+                        let hwnd = scope.validate_hwnd()?;
+                        scope.mark_mutating()?;
+                        unsafe {
+                            PostMessageW(
+                                Some(hwnd),
+                                WM_COMMAND,
+                                WPARAM(command as usize),
+                                LPARAM(0),
+                            )
+                        }
+                        .map_err(provider)
+                    },
+                )?
+            {
+                return Ok(Response::Menu(delivery));
             }
         }
         let root = scope.call(|| unsafe { self.automation.ElementFromHandle(hwnd) })?;
@@ -205,7 +226,7 @@ impl Client {
                 }
                 Ok(Response::Unit)
             }
-            Request::Menu(path) => {
+            Request::Menu { path, .. } => {
                 scope.menu(&root, &menu_parts(path)?)?;
                 Ok(Response::Menu(Delivery::Confirmed))
             }
@@ -250,10 +271,21 @@ impl Scope<'_> {
     }
 
     fn authorize(&self) -> Result<HWND, Error> {
+        if !self.authorize_effect(Effect::UiaRead)? {
+            return Err(Error::Unauthorized);
+        }
+        self.validate_hwnd()
+    }
+
+    fn authorize_effect(&self, effect: Effect) -> Result<bool, Error> {
+        let fresh = match effect {
+            Effect::UiaRead => None,
+            Effect::UiaMutation | Effect::ClassicMenuPost => Some(self.mutation_snapshot()?),
+        };
         let (reply, result) = mpsc::channel();
         self.job
             .events
-            .send(Event::Authorize(reply))
+            .send(Event::Authorize(effect, fresh, reply))
             .map_err(|_| timeout(&self.job.mutating))?;
         match result.recv_timeout(self.remaining()?) {
             Ok(true) => {
@@ -261,11 +293,49 @@ impl Scope<'_> {
                 if process_birth(window.pid) != Some(window.birth) {
                     return Err(Error::Unauthorized);
                 }
-                self.validate_hwnd()
+                match effect {
+                    Effect::UiaRead => {
+                        self.validate_hwnd()?;
+                    }
+                    Effect::UiaMutation | Effect::ClassicMenuPost => {
+                        self.mutation_snapshot()?;
+                    }
+                }
+                Ok(true)
             }
-            Ok(false) => Err(Error::Unauthorized),
+            Ok(false) => Ok(false),
             Err(_) => Err(timeout(&self.job.mutating)),
         }
+    }
+
+    fn mutation_snapshot(&self) -> Result<Window, Error> {
+        let hwnd = self.validate_hwnd()?;
+        let _dpi = PhysicalDpi::enter()?;
+        let mut rect = RECT::default();
+        let mut cloaked = 0u32;
+        unsafe {
+            GetWindowRect(hwnd, &mut rect).map_err(|_| Error::Unauthorized)?;
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&mut cloaked as *mut u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+            .map_err(|_| Error::Unauthorized)?;
+        }
+        let selected = &self.job.window;
+        let mut live = selected.clone();
+        live.bounds = Monitor {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+        };
+        live.visible = unsafe { IsWindowVisible(hwnd) }.as_bool() && cloaked == 0;
+        live.minimized = unsafe { IsIconic(hwnd) }.as_bool();
+        super::validate_mutation_window(selected, &live)?;
+        self.validate_hwnd()?;
+        Ok(live)
     }
 
     fn configure_timeout(&self) -> Result<(), Error> {
@@ -302,14 +372,18 @@ impl Scope<'_> {
                 && unsafe { GetAncestor(hwnd, GA_ROOT) }.0 as usize == self.job.window.hwnd))
     }
 
-    fn begin_mutation(&self, element: Option<&IUIAutomationElement>) -> Result<(), Error> {
-        if let Some(element) = element
-            && !self.owns(element)?
-        {
+    fn begin_mutation(&self, element: &IUIAutomationElement) -> Result<(), Error> {
+        if !self.owns(element)? {
             return Err(Error::Unauthorized);
         }
-        self.authorize()?;
         self.configure_timeout()?;
+        if !self.authorize_effect(Effect::UiaMutation)? {
+            return Err(Error::Unauthorized);
+        }
+        self.mark_mutating()
+    }
+
+    fn mark_mutating(&self) -> Result<(), Error> {
         self.job.mutating.store(true, Ordering::Release);
         self.remaining()?;
         Ok(())
@@ -320,7 +394,7 @@ impl Scope<'_> {
         element: &IUIAutomationElement,
         call: impl FnOnce() -> windows::core::Result<()>,
     ) -> Result<(), Error> {
-        self.begin_mutation(Some(element))?;
+        self.begin_mutation(element)?;
         match call().map_err(provider) {
             Err(Error::Timeout) => Err(Error::DeliveryUnknown),
             result => result,
@@ -804,6 +878,25 @@ fn control_role(id: UIA_CONTROLTYPE_ID) -> String {
         UIA_TreeItemControlTypeId => "TreeItem",
         UIA_WindowControlTypeId => "Window",
     )
+}
+
+struct PhysicalDpi(DPI_AWARENESS_CONTEXT);
+
+impl PhysicalDpi {
+    fn enter() -> Result<Self, Error> {
+        let previous =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        if previous.is_invalid() {
+            return Err(Error::Unauthorized);
+        }
+        Ok(Self(previous))
+    }
+}
+
+impl Drop for PhysicalDpi {
+    fn drop(&mut self) {
+        unsafe { SetThreadDpiAwarenessContext(self.0) };
+    }
 }
 
 fn field_text(value: BSTR) -> String {
