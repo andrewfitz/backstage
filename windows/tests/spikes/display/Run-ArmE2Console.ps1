@@ -28,9 +28,11 @@ function Invoke-LoggedProbe([string]$Name, [string]$Program, [string[]]$ProbeArg
     $result.childrenJoined = $false
     $process = Start-Process @launch
     if (-not $process) { throw "No process completion evidence for $Name." }
-    $result.childrenJoined = $true
     try {
-        if ($process.ExitCode -ne 0) { throw "$Name exited with $($process.ExitCode)." }
+        $code = $process.ExitCode
+        if ($code -isnot [int]) { throw "No process exit code evidence for $Name." }
+        $result.childrenJoined = $true
+        if ($code -ne 0) { throw "$Name exited with $code." }
     } finally { $process.Dispose() }
 }
 

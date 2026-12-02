@@ -65,7 +65,7 @@ Write-Output 'ARM E2 stops after a probe, completion or topology failure.'
 $runner = Join-Path $PSScriptRoot 'Invoke-ArmE2.ps1'
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($runner, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
-foreach ($functionName in 'Invoke-ConsolePhase', 'Remove-OwnedTask', 'Invoke-ProtectedTeardown') {
+foreach ($functionName in 'Invoke-ConsolePhase', 'Remove-OwnedTask', 'Invoke-Cleanup', 'Invoke-ProtectedTeardown') {
     $definition = $ast.Find({
         param($node)
         $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $functionName
@@ -107,7 +107,7 @@ $consoleSid = [pscustomobject]@{ Value = 'sid' }
 $TaskWaitSeconds = 1
 $plannedTasks = [Collections.Generic.List[string]]::new()
 $report = @{
-    exerciseProcessExit = 'not-started'; plannedTasks = @(); cleanupErrors = @()
+    exerciseProcessExit = 'not-started'; nativeProcessExit = 'not-started'; plannedTasks = @(); cleanupErrors = @()
     console = @{}; consoleTaskExit = @{}
 }
 $scheduler = @{ reads = 0; lastRun = 0; exitCode = 0 }
@@ -172,3 +172,61 @@ foreach ($case in @(
     }
 }
 Write-Output 'ARM E2 requires the matching scheduler exit code even with a completed result file.'
+
+$report.exerciseProcessExit = 'verified'
+$report.nativeProcessExit = 'verified'
+$report.cleanupErrors = @()
+$calls = [Collections.Generic.List[string]]::new()
+$task | Add-Member -NotePropertyName TaskName -NotePropertyValue 'trial-Baseline'
+$tasks = @{ 'trial-Baseline' = $task }
+function Get-ScheduledTask([string]$TaskName) {
+    $calls.Add("lookup $TaskName")
+    $tasks[$TaskName]
+}
+function Unregister-ScheduledTask($InputObject, [switch]$Confirm) {
+    $calls.Add("remove $($InputObject.TaskName)")
+    $tasks.Remove($InputObject.TaskName)
+}
+foreach ($name in @('trial-Baseline')) {
+    Invoke-Cleanup "Remove scheduled task $name" { Remove-OwnedTask $name }
+}
+if ($tasks.Count -or $report.cleanupErrors.Count -or
+    ($calls -join ',') -ne 'lookup trial-Baseline,remove trial-Baseline,lookup trial-Baseline') {
+    throw 'The cleanup label shadowed the actual owned task name or skipped readback.'
+}
+Write-Output 'ARM E2 verifies removal by the exact scheduled-task name.'
+
+$report.nativeProcessExit = 'unverified'
+$report.cleanupErrors = @()
+$calls.Clear()
+Invoke-Cleanup 'Remove next resource' { $calls.Add('remove') }
+Invoke-ProtectedTeardown { $calls.Add('remove') }
+if ($calls.Count -or $report.cleanupErrors.Count -ne 1) {
+    throw 'Unverified native completion advanced to privileged cleanup.'
+}
+Write-Output 'ARM E2 retains resources after unverified native completion.'
+
+$consoleSource = Join-Path $PSScriptRoot 'Run-ArmE2Console.ps1'
+$consoleAst = [System.Management.Automation.Language.Parser]::ParseFile($consoleSource, [ref]$tokens, [ref]$errors)
+if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
+$launcher = $consoleAst.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-LoggedProbe'
+}, $false)
+if (-not $launcher) { throw 'The console launcher is absent.' }
+. ([scriptblock]::Create($launcher.Extent.Text))
+
+function Start-Process {
+    [pscustomobject]@{ ExitCode = $workerExit } | Add-Member -MemberType ScriptMethod -Name Dispose -Value {} -PassThru
+}
+foreach ($workerExit in @($null, 0, 17)) {
+    $result.childrenJoined = $true
+    $message = $null
+    try { Invoke-LoggedProbe 'fixture' $powerShell @('fixture') }
+    catch { $message = $_.Exception.Message }
+    if ($result.childrenJoined -ne ($null -ne $workerExit) -or
+        ($null -eq $message) -ne (($workerExit -is [int]) -and $workerExit -eq 0)) {
+        throw "Console launcher accepted an unverified or failed exit: $workerExit, $message."
+    }
+}
+Write-Output 'ARM E2 requires a typed console-process exit code after joining its descendants.'
