@@ -57,7 +57,10 @@ pub(super) struct Actor {
 }
 
 impl Actor {
-    pub(super) fn start(scope: GuardScope) -> Result<Self, PauseReason> {
+    pub(super) fn start(
+        scope: GuardScope,
+        #[cfg(feature = "e3-probe")] probe: Option<super::ProbeScope>,
+    ) -> Result<Self, PauseReason> {
         if OCCUPIED.swap(true, Ordering::AcqRel) {
             return Err(PauseReason::HookUnavailable);
         }
@@ -71,7 +74,14 @@ impl Actor {
             .name("backstage-desktop-guard".into())
             .spawn(move || {
                 let _exclusive = exclusive;
-                let terminal = run(scope, thread_running, &thread_status, ready);
+                let terminal = run(
+                    scope,
+                    thread_running,
+                    &thread_status,
+                    ready,
+                    #[cfg(feature = "e3-probe")]
+                    probe,
+                );
                 *thread_status.lock().unwrap() = terminal;
             })
             .map_err(|_| PauseReason::HookUnavailable)?;
@@ -157,6 +167,7 @@ fn run(
     running: Arc<AtomicBool>,
     status: &Mutex<GuardActorStatus>,
     ready: mpsc::SyncSender<Result<(), PauseReason>>,
+    #[cfg(feature = "e3-probe")] probe: Option<super::ProbeScope>,
 ) -> GuardActorStatus {
     let mut session = match Session::new(scope, running) {
         Ok(session) => session,
@@ -165,6 +176,10 @@ fn run(
             return GuardActorStatus::Paused(reason);
         }
     };
+    #[cfg(feature = "e3-probe")]
+    {
+        session.probe = probe;
+    }
     let mut msg = MSG::default();
     unsafe { PeekMessageW(&mut msg, null_mut(), 0, 0, 0) };
     let hooks = match Hooks::install() {
@@ -243,6 +258,8 @@ struct Session {
     known_focus: Option<(WindowIdentity, WindowIdentity)>,
     last_clear: Option<Instant>,
     pending: Option<GuardActorStatus>,
+    #[cfg(feature = "e3-probe")]
+    probe: Option<super::ProbeScope>,
 }
 
 impl Session {
@@ -276,6 +293,8 @@ impl Session {
             known_focus: None,
             last_clear: None,
             pending: None,
+            #[cfg(feature = "e3-probe")]
+            probe: None,
         })
     }
 
@@ -308,6 +327,14 @@ impl Session {
             Ok(observed) => observed,
             Err(reason) => return GuardActorStatus::Paused(reason),
         };
+        #[cfg(feature = "e3-probe")]
+        if self
+            .probe
+            .as_ref()
+            .is_some_and(|probe| observed.foreground != probe.sink || observed.focus != probe.sink)
+        {
+            return GuardActorStatus::Paused(PauseReason::ForegroundChanged);
+        }
         for slot in &self.slots {
             if let Err(reason) = observed.check(&slot.windows, &[slot.bounds]) {
                 return GuardActorStatus::Paused(reason);
@@ -515,13 +542,37 @@ unsafe extern "system" fn cursor_event(code: i32, event: WPARAM, data: LPARAM) -
         && event == WM_MOUSEMOVE as WPARAM
         && data != 0
         && with_session(|session| {
-            suppress_crossing(session, unsafe { &*(data as *const MSLLHOOKSTRUCT) })
+            observe_crossing(session, unsafe { &*(data as *const MSLLHOOKSTRUCT) })
         })
         .unwrap_or(false)
     {
         return 1;
     }
     unsafe { CallNextHookEx(null_mut(), code, event, data) }
+}
+
+fn observe_crossing(session: &mut Session, event: &MSLLHOOKSTRUCT) -> bool {
+    #[cfg(feature = "e3-probe")]
+    let started = session.probe.as_ref().and_then(|probe| {
+        probe
+            .timing
+            .generation()
+            .map(|generation| (generation, Instant::now()))
+    });
+    let suppressed = suppress_crossing(session, event);
+    #[cfg(feature = "e3-probe")]
+    if let (Some((generation, started)), Some(probe)) = (started, &session.probe)
+        && event.flags & LLMHF_INJECTED == 0
+        && session.slots.iter().any(|slot| slot.contains(event.pt))
+    {
+        let elapsed = started.elapsed().as_nanos();
+        probe.timing.record(
+            generation,
+            u64::try_from(elapsed).unwrap_or(u64::MAX),
+            suppressed,
+        );
+    }
+    suppressed
 }
 
 fn suppress_crossing(session: &mut Session, event: &MSLLHOOKSTRUCT) -> bool {

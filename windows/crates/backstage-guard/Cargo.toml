@@ -3,6 +3,9 @@ name = "backstage-guard"
 version.workspace = true
 edition.workspace = true
 
+[features]
+e3-probe = []
+
 [dependencies]
 backstage-launch = { path = "../backstage-launch" }
 

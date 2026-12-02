@@ -36,6 +36,8 @@ mod tests {
     }
 }
 
+#[cfg(all(windows, feature = "e3-probe"))]
+pub(crate) use native::e3_owned;
 #[cfg(windows)]
 pub(crate) use native::execute;
 
@@ -407,6 +409,78 @@ mod native {
         private_home_root: &Path,
         plug: Plug,
     ) -> Result<()> {
+        execute_trial(guest, pin, private_home_root, plug, |trial| {
+            trial.run(guest)
+        })
+    }
+
+    #[cfg(feature = "e3-probe")]
+    pub(crate) fn e3_owned(
+        guest: &GuestPin,
+        pin: &ProbePin,
+        private_home_root: &Path,
+        case: &str,
+        phase: &str,
+    ) -> Result<()> {
+        let case = crate::e3::Case::parse(case, phase)?;
+        let plug = Plug {
+            slot: 1,
+            width: 1920,
+            height: 1080,
+            scale_percent: 100,
+        };
+        execute_trial(guest, pin, private_home_root, plug, |trial| {
+            let driver = trial.inspector.identity();
+            let baseline = trial.topology.capture_baseline(driver)?;
+            trial.check_restored()?;
+            require_console(trial.inspector)?;
+            let primary = trial.primary.as_mut().context("Missing primary handle")?;
+            ensure!(all_free(trial.inspector)?, "Driver slot ownership changed");
+            primary.ensure(1, trial.mode)?;
+            wait_until(DISPLAY_WAIT, || trial.topology.verify(driver, &[1]))?;
+            let placed = trial.topology.place(driver, &[1], Some(&baseline))?;
+            let bounds = placed.bounds(1).context("Missing leased slot bounds")?;
+            let current = snapshot()?;
+            let path = current.layout_target(driver.instance_id())?.clone();
+            ensure!(
+                (
+                    path.bounds.x,
+                    path.bounds.y,
+                    path.bounds.width,
+                    path.bounds.height
+                ) == (bounds.x, bounds.y, bounds.width, bounds.height)
+                    && path.monitor_path.is_ascii()
+                    && !path.monitor_path.is_empty(),
+                "Could not bind the exact leased slot to a CCD monitor interface"
+            );
+            let verify = || {
+                require_console(trial.inspector)?;
+                trial.check_originals()?;
+                ensure!(
+                    trial.topology.verify(driver, &[1])? == placed
+                        && snapshot()?.layout_target(driver.instance_id())? == &path
+                        && trial
+                            .primary
+                            .as_ref()
+                            .context("Missing primary lease")?
+                            .owned_mode(1)?
+                            == Some(trial.mode),
+                    "The E3 slot lease or its display identity changed"
+                );
+                Ok(())
+            };
+            verify()?;
+            crate::e3::run(case, &path, verify)
+        })
+    }
+
+    fn execute_trial(
+        guest: &GuestPin,
+        pin: &ProbePin,
+        private_home_root: &Path,
+        plug: Plug,
+        run: impl FnOnce(&mut Trial<'_>) -> Result<()>,
+    ) -> Result<()> {
         guest.verify()?;
         Session::read()?.require_console()?;
         plug.check()?;
@@ -443,7 +517,7 @@ mod native {
                     .paths
                     .iter()
                     .all(|path| !path.monitor_path.is_empty()),
-            "Production E2 needs identifiable original console outputs and eight free driver slots"
+            "The trial needs identifiable original console outputs and eight free driver slots"
         );
         let workspace = tempfile::Builder::new()
             .prefix("backstage-e2-production-")
@@ -472,9 +546,7 @@ mod native {
             other_slot,
             mode,
         };
-        let result = trial
-            .run(guest)
-            .context("Run display E2 using the production client and CCD provider");
+        let result = run(&mut trial);
         let cleanup = trial.cleanup().map_err(|error| {
             let path = workspace.keep();
             error.context(format!(

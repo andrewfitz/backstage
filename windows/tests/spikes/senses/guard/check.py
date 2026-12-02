@@ -3,7 +3,6 @@
 import argparse
 from dataclasses import dataclass
 import json
-import math
 from pathlib import Path
 import sys
 from typing import Any
@@ -99,40 +98,8 @@ def check_e8(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def check_e3(args: argparse.Namespace) -> dict[str, Any]:
-    expected_integrity = {"ordinary": 0x2000, "elevated": 0x3000}[args.case]
-    baseline = object_log(args.baseline)
-    guarded = object_log(args.guarded)
-    for rows in (baseline, guarded):
-        require(number(rows[0], "front_integrity") == expected_integrity,
-                f"expected a verified {args.case} foreground window")
-        require(number(rows[0], "probe_integrity") == 0x2000,
-                "the observer must run at medium integrity")
-    require(events_saw_challenger(object_log(args.events_baseline)),
-            "the independent recorder did not observe an unguarded focus grab")
-    observed = events_saw_challenger(object_log(args.events_guarded))
-    require(any(boolean(row, "inside_hidden") for row in baseline[1:-1]
-                if row["event"] == "crossing"), "the unguarded cursor never reached the hidden output")
-    crossings = [row for row in guarded[1:-1] if row["event"] == "crossing"]
-    focus = [row for row in guarded[1:-1] if row["event"] == "focus"]
-    for trials in (crossings, focus):
-        require([number(row, "trial", 1) for row in trials] == list(range(1, 10_001)),
-                "expected 10,000 consecutively numbered observations per stimulus")
-    require(not any(boolean(row, "inside_hidden") for row in crossings),
-            "cursor entered the hidden output")
-    require(not any(boolean(row, "challenger_foreground") for row in focus)
-            and all(boolean(row, "front_restored") for row in focus),
-            "focus was not restored to the foreground test window")
-    timing = object_log(args.hook)
-    require(all(row["event"] == "mouse_hook" for row in timing[1:-1]),
-            "hook log includes unknown events")
-    require([number(row, "trial", 1) for row in timing[1:-1]] == list(range(1, 10_001)),
-            "expected one timed hook callback for each tagged cursor crossing")
-    latency = sorted(number(row, "duration_ns") for row in timing[1:-1])
-    p99 = latency[math.ceil(len(latency) * 0.99) - 1]
-    require(p99 < 1_000_000, f"hook callback p99 {p99} ns exceeds the limit")
-    return {"experiment": "E3", "case": args.case, "cursor_crossings": len(crossings),
-            "focus_attempts": len(focus), "recorded_foreground_transitions": observed,
-            "hook_p99_ns": p99}
+    from e3_evidence import verify
+    return verify(args)
 
 
 def main() -> int:
@@ -140,7 +107,8 @@ def main() -> int:
     experiments = parser.add_subparsers(dest="experiment", required=True)
     e3 = experiments.add_parser("e3")
     e3.add_argument("--case", choices=("ordinary", "elevated"), required=True)
-    for name in ("baseline", "guarded", "events-baseline", "events-guarded", "hook"):
+    for name in ("baseline", "guarded", "events-baseline", "events-guarded", "hook",
+                 "stimulus-baseline", "stimulus-guarded", "fixture-baseline", "fixture-guarded"):
         e3.add_argument(f"--{name}", type=Path, required=True)
     e3.set_defaults(check=check_e3)
     e8 = experiments.add_parser("e8")

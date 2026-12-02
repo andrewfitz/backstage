@@ -1,0 +1,816 @@
+//! Private E3 controller. Pointer stimulus is external. Only the owned challenger
+//! can request focus, and only for its own window.
+use crate::device::Handle;
+use crate::topology::Path;
+use anyhow::{Context, Result, bail, ensure};
+use backstage_guard::{
+    CursorTrial, GuardActor, GuardActorStatus, GuardLease, GuardScope, GuardSlot,
+};
+use backstage_launch::{Monitor, ProcessIdentity, Window};
+use serde_json::{Value, json};
+use std::{
+    io::{self, BufRead, Write},
+    os::windows::ffi::OsStrExt,
+    os::windows::fs::MetadataExt,
+    os::windows::process::CommandExt,
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+use windows::Win32::{
+    Foundation::{FILETIME, HLOCAL, HWND, LocalFree, POINT, RECT, WAIT_TIMEOUT},
+    Security::{
+        AccessCheck,
+        Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT},
+        Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom},
+        DACL_SECURITY_INFORMATION, DuplicateToken, GENERIC_MAPPING, GROUP_SECURITY_INFORMATION,
+        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid,
+        OWNER_SECURITY_INFORMATION, PRIVILEGE_SET, PSECURITY_DESCRIPTOR, SecurityImpersonation,
+        TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel,
+    },
+    Storage::FileSystem::{
+        DELETE, FILE_ALL_ACCESS, FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE,
+        FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
+        FILE_WRITE_EA, WRITE_DAC, WRITE_OWNER,
+    },
+    System::{
+        Com::CoTaskMemFree,
+        RemoteDesktop::ProcessIdToSessionId,
+        Threading::{
+            CREATE_NO_WINDOW, GetCurrentProcess, GetCurrentProcessId, GetProcessTimes, OpenProcess,
+            OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject,
+        },
+    },
+    UI::{
+        Shell::{FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath},
+        WindowsAndMessaging::{
+            FindWindowExW, GetClassNameW, GetForegroundWindow, GetPhysicalCursorPos, GetWindowRect,
+            GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+        },
+    },
+};
+use windows::core::{PCWSTR, PWSTR};
+
+const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
+const LIMIT: u32 = 10_000;
+const MEDIUM: u32 = 0x2000;
+const HIGH: u32 = 0x3000;
+
+pub(crate) struct Case {
+    front_integrity: u32,
+    phase: Phase,
+}
+
+#[derive(PartialEq, Eq)]
+enum Phase {
+    Baseline,
+    FocusBaseline,
+    Cursor,
+    Intrusion,
+    Elevation,
+}
+
+impl Case {
+    pub(crate) fn parse(case: &str, phase: &str) -> Result<Self> {
+        let front_integrity = match case {
+            "ordinary" => MEDIUM,
+            "elevated" => HIGH,
+            _ => bail!("Expected ordinary or elevated foreground case"),
+        };
+        let phase = match (front_integrity, phase) {
+            (_, "baseline") => Phase::Baseline,
+            (_, "focus-baseline") => Phase::FocusBaseline,
+            (MEDIUM, "cursor") => Phase::Cursor,
+            (MEDIUM, "intrusion") => Phase::Intrusion,
+            (HIGH, "elevation") => Phase::Elevation,
+            _ => bail!("Unsupported combination of foreground integrity and E3 phase"),
+        };
+        Ok(Self {
+            front_integrity,
+            phase,
+        })
+    }
+}
+
+pub(crate) fn verify_stage() -> Result<()> {
+    let raw = unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None)? };
+    let directory = unsafe { raw.to_string() };
+    unsafe { CoTaskMemFree(Some(raw.0.cast())) };
+    let program_files = std::fs::canonicalize(directory?)?;
+    let image = std::env::current_exe()?;
+    let stage = image.parent().context("Missing probe staging directory")?;
+    let stage_name = stage
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    ensure!(
+        stage_name
+            .strip_prefix("Backstage-E3-")
+            .is_some_and(|suffix| (1..=70).contains(&suffix.len())
+                && suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+            && std::fs::canonicalize(stage)?.parent() == Some(&program_files)
+            && std::fs::symlink_metadata(stage)?.file_attributes() & 0x400 == 0,
+        "Use the administrator-staged Backstage-E3 directory under native Program Files"
+    );
+    let mut primary = Default::default();
+    unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_DUPLICATE | TOKEN_QUERY,
+            &mut primary,
+        )?
+    };
+    let primary = Handle(primary);
+    ensure!(
+        token_integrity(&primary)? == MEDIUM,
+        "E3 controller requires medium integrity"
+    );
+    let mut token = Default::default();
+    unsafe { DuplicateToken(primary.0, SecurityImpersonation, &mut token)? };
+    let token = Handle(token);
+    check_read_only(stage, &token)?;
+    for file in [
+        &image,
+        &stage.join("keys.exe"),
+        &stage.join("e8-launch.exe"),
+        &stage.join("e8-fixture.exe"),
+    ] {
+        let metadata = std::fs::symlink_metadata(file)?;
+        ensure!(
+            metadata.is_file() && metadata.file_attributes() & 0x400 == 0,
+            "Staged E3 image is missing or is a reparse point"
+        );
+        check_read_only(file, &token)?;
+    }
+    Ok(())
+}
+
+struct SecurityDescriptor(PSECURITY_DESCRIPTOR);
+
+impl Drop for SecurityDescriptor {
+    fn drop(&mut self) {
+        unsafe { LocalFree(Some(HLOCAL(self.0.0))) };
+    }
+}
+
+fn check_read_only(path: &std::path::Path, token: &Handle) -> Result<()> {
+    let path: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        GetNamedSecurityInfoW(
+            PCWSTR(path.as_ptr()),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            None,
+            None,
+            &mut descriptor,
+        )
+        .ok()?;
+    }
+    let descriptor = SecurityDescriptor(descriptor);
+    let mapping = GENERIC_MAPPING {
+        GenericRead: FILE_GENERIC_READ.0,
+        GenericWrite: FILE_GENERIC_WRITE.0,
+        GenericExecute: FILE_GENERIC_EXECUTE.0,
+        GenericAll: FILE_ALL_ACCESS.0,
+    };
+    let mut privileges = PRIVILEGE_SET::default();
+    let mut size = size_of::<PRIVILEGE_SET>() as u32;
+    let mut rights = 0;
+    let mut permitted = Default::default();
+    const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+    unsafe {
+        AccessCheck(
+            descriptor.0,
+            token.0,
+            MAXIMUM_ALLOWED,
+            &mapping,
+            Some(&mut privileges),
+            &mut size,
+            &mut rights,
+            &mut permitted,
+        )?
+    };
+    let mutation = FILE_WRITE_DATA
+        | FILE_APPEND_DATA
+        | FILE_WRITE_EA
+        | FILE_WRITE_ATTRIBUTES
+        | FILE_DELETE_CHILD
+        | DELETE
+        | WRITE_DAC
+        | WRITE_OWNER;
+    ensure!(
+        permitted.as_bool() && rights & mutation.0 == 0,
+        "The interactive token can modify the E3 stage or its binaries"
+    );
+    Ok(())
+}
+
+fn emit(record: Value) -> Result<()> {
+    let mut output = io::stdout().lock();
+    writeln!(output, "{record}")?;
+    output.flush()?;
+    Ok(())
+}
+
+struct Commands(mpsc::Receiver<io::Result<String>>);
+
+impl Commands {
+    fn start() -> Result<Self> {
+        let (send, receive) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("e3-operator".into())
+            .spawn(move || {
+                for line in io::stdin().lock().lines() {
+                    if send.send(line).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self(receive))
+    }
+
+    fn next(&self) -> Result<String> {
+        let input = self
+            .0
+            .recv_timeout(ACTION_TIMEOUT)
+            .context("E3 operator command")??;
+        ensure!(input.is_ascii() && input.len() <= 64, "Invalid E3 command");
+        Ok(input)
+    }
+
+    fn expect(&self, command: &str) -> Result<()> {
+        ensure!(self.next()? == command, "Expected {command}");
+        Ok(())
+    }
+}
+
+struct Fixture {
+    hwnd: HWND,
+    pid: u32,
+    thread: u32,
+    process: Handle,
+    birth: u64,
+}
+
+struct Launcher {
+    child: Child,
+    output: mpsc::Receiver<io::Result<String>>,
+    fixture: Option<Handle>,
+}
+
+impl Launcher {
+    fn spawn(slot: Monitor) -> Result<(Self, Value)> {
+        let mut random = [0; 16];
+        unsafe { BCryptGenRandom(None, &mut random, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }.ok()?;
+        let nonce: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+        let exe = std::env::current_exe()?.with_file_name("e8-launch.exe");
+        let child = Command::new(exe)
+            .args([
+                "--run-nonce",
+                &nonce,
+                "--mode",
+                "unguarded",
+                "--x",
+                &(slot.left + 100).to_string(),
+                "--y",
+                &(slot.top + 100).to_string(),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .spawn()?;
+        let (send, receiver) = mpsc::sync_channel(8);
+        let mut launcher = Self {
+            child,
+            output: receiver,
+            fixture: None,
+        };
+        let output = launcher
+            .child
+            .stdout
+            .take()
+            .context("Missing fixture stdout")?;
+        let errors = launcher
+            .child
+            .stderr
+            .take()
+            .context("Missing fixture stderr")?;
+        thread::Builder::new()
+            .name("e3-fixture-errors".into())
+            .spawn(move || {
+                let _ = io::copy(&mut io::BufReader::new(errors), &mut io::stderr());
+            })?;
+        thread::Builder::new()
+            .name("e3-fixture".into())
+            .spawn(move || {
+                for line in io::BufReader::new(output).lines() {
+                    if send.send(line).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        let ready = launcher.receive()?;
+        ensure!(
+            ready["event"] == "ready"
+                && ready["mode"] == "unguarded"
+                && ready["run_nonce"] == nonce,
+            "Challenger failed to start with the exact trial nonce"
+        );
+        let pid = fixture_pid(&ready)?;
+        launcher.fixture = Some(Handle(unsafe {
+            OpenProcess(PROCESS_SYNCHRONIZE, false, pid)?
+        }));
+        Ok((launcher, ready))
+    }
+
+    fn receive(&self) -> Result<Value> {
+        let line = self
+            .output
+            .recv_timeout(ACTION_TIMEOUT)
+            .context("No challenger record")??;
+        Ok(serde_json::from_str(&line)?)
+    }
+
+    fn send(&mut self, command: &str) -> Result<()> {
+        let input = self.child.stdin.as_mut().context("Missing fixture stdin")?;
+        writeln!(input, "{command}")?;
+        input.flush()?;
+        Ok(())
+    }
+
+    fn finish(&mut self, ready: &Value) -> Result<()> {
+        self.send("done")?;
+        let done = self.receive()?;
+        ensure!(
+            done["event"] == "done"
+                && done["run_nonce"] == ready["run_nonce"]
+                && done["fixture_pid"] == ready["fixture_pid"]
+                && done["fixture_birth_100ns"] == ready["fixture_birth_100ns"],
+            "Expected completion from the owned challenger"
+        );
+        let deadline = Instant::now() + ACTION_TIMEOUT;
+        loop {
+            if let Some(exit) = self.child.try_wait()? {
+                ensure!(
+                    exit.success(),
+                    "Owned fixture launcher did not exit successfully"
+                );
+                let process = self
+                    .fixture
+                    .as_ref()
+                    .context("Missing held fixture process")?;
+                ensure!(
+                    unsafe { WaitForSingleObject(process.0, 0) }
+                        == windows::Win32::Foundation::WAIT_OBJECT_0,
+                    "Owned fixture remained live after launcher completion"
+                );
+                return Ok(());
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "Timed out waiting for owned fixture exit"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for Launcher {
+    fn drop(&mut self) {
+        // e8-launch owns a private job with kill-on-close. End the owned
+        // challenger before the surrounding driver trial releases its output.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(process) = &self.fixture {
+            let status =
+                unsafe { WaitForSingleObject(process.0, ACTION_TIMEOUT.as_millis() as u32) };
+            if status != windows::Win32::Foundation::WAIT_OBJECT_0 {
+                eprintln!("E3 launcher teardown could not confirm owned fixture exit");
+            }
+        }
+    }
+}
+
+fn fixture_pid(ready: &Value) -> Result<u32> {
+    let pid = u32::try_from(
+        ready["fixture_pid"]
+            .as_u64()
+            .context("Missing challenger PID")?,
+    )?;
+    ensure!(pid != 0, "Invalid challenger PID");
+    Ok(pid)
+}
+
+fn integrity(process: &Handle) -> Result<u32> {
+    let mut token = Default::default();
+    unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut token)? };
+    let token = Handle(token);
+    token_integrity(&token)
+}
+
+fn token_integrity(token: &Handle) -> Result<u32> {
+    let mut required = 0;
+    let _ = unsafe { GetTokenInformation(token.0, TokenIntegrityLevel, None, 0, &mut required) };
+    ensure!(
+        required as usize >= size_of::<TOKEN_MANDATORY_LABEL>() && required <= 4096,
+        "Unexpected integrity label size"
+    );
+    let mut buffer = vec![0usize; (required as usize).div_ceil(size_of::<usize>())];
+    unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenIntegrityLevel,
+            Some(buffer.as_mut_ptr().cast()),
+            required,
+            &mut required,
+        )?;
+        let label = &*buffer.as_ptr().cast::<TOKEN_MANDATORY_LABEL>();
+        ensure!(
+            IsValidSid(label.Label.Sid).as_bool(),
+            "Invalid integrity SID"
+        );
+        let count = *GetSidSubAuthorityCount(label.Label.Sid);
+        ensure!(count > 0, "Empty integrity SID");
+        Ok(*GetSidSubAuthority(label.Label.Sid, u32::from(count - 1)))
+    }
+}
+
+impl Fixture {
+    fn open(pid: u32, class: PCWSTR, executable: &str, expected: u32) -> Result<Self> {
+        let mut own_session = 0;
+        let mut session = 0;
+        unsafe {
+            ProcessIdToSessionId(GetCurrentProcessId(), &mut own_session)?;
+            ProcessIdToSessionId(pid, &mut session)?;
+        }
+        ensure!(
+            session != 0 && session == own_session,
+            "Fixture is outside the owned console session"
+        );
+        let process = Handle(unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                false,
+                pid,
+            )?
+        });
+        ensure!(
+            integrity(&process)? == expected,
+            "Fixture integrity does not match the specified case"
+        );
+        let mut image = vec![0; 32768];
+        let mut size = image.len() as u32;
+        unsafe {
+            QueryFullProcessImageNameW(
+                process.0,
+                PROCESS_NAME_WIN32,
+                PWSTR(image.as_mut_ptr()),
+                &mut size,
+            )?
+        };
+        let actual = PathBuf::from(String::from_utf16(&image[..size as usize])?);
+        let expected = std::env::current_exe()?.with_file_name(executable);
+        let expected = std::fs::canonicalize(expected)?;
+        ensure!(
+            std::fs::canonicalize(actual)? == expected,
+            "Fixture image did not match the protected sibling executable"
+        );
+
+        let mut previous = None;
+        let mut matched = None;
+        while let Ok(hwnd) = unsafe { FindWindowExW(None, previous, class, PCWSTR::null()) } {
+            previous = Some(hwnd);
+            let mut owner = 0;
+            let thread = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner)) };
+            if owner == pid && thread != 0 {
+                ensure!(
+                    matched.replace((hwnd, thread)).is_none(),
+                    "Fixture class has multiple windows"
+                );
+            }
+        }
+        let (hwnd, thread) = matched.context("Fixture window not found")?;
+        let [mut born, mut exit, mut kernel, mut user] = [FILETIME::default(); 4];
+        unsafe { GetProcessTimes(process.0, &mut born, &mut exit, &mut kernel, &mut user)? };
+        let birth = (u64::from(born.dwHighDateTime) << 32) | u64::from(born.dwLowDateTime);
+        let fixture = Self {
+            hwnd,
+            pid,
+            thread,
+            process,
+            birth,
+        };
+        fixture.check(class)?;
+        Ok(fixture)
+    }
+
+    fn check(&self, class: PCWSTR) -> Result<Monitor> {
+        let mut pid = 0;
+        let mut name = [0; 64];
+        let length = unsafe { GetClassNameW(self.hwnd, &mut name) };
+        ensure!(
+            unsafe { WaitForSingleObject(self.process.0, 0) } == WAIT_TIMEOUT
+                && unsafe { GetWindowThreadProcessId(self.hwnd, Some(&mut pid)) } == self.thread
+                && pid == self.pid
+                && length > 0
+                && &name[..length as usize] == unsafe { class.as_wide() }
+                && unsafe {
+                    IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool()
+                },
+            "Fixture identity or visibility changed"
+        );
+        let mut rect = RECT::default();
+        unsafe { GetWindowRect(self.hwnd, &mut rect)? };
+        Ok(Monitor {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+        })
+    }
+}
+
+fn contains(bounds: Monitor, x: i32, y: i32) -> bool {
+    (bounds.left..bounds.right).contains(&x) && (bounds.top..bounds.bottom).contains(&y)
+}
+
+fn wholly_inside(inner: Monitor, outer: Monitor) -> bool {
+    inner.left >= outer.left
+        && inner.top >= outer.top
+        && inner.right <= outer.right
+        && inner.bottom <= outer.bottom
+}
+
+fn cursor_inside(bounds: Monitor) -> Result<bool> {
+    let mut point = POINT::default();
+    unsafe { GetPhysicalCursorPos(&mut point)? };
+    Ok(contains(bounds, point.x, point.y))
+}
+
+struct Lease(GuardLease);
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.0.revoke();
+    }
+}
+
+pub(crate) fn run(case: Case, path: &Path, verify: impl Fn() -> Result<()>) -> Result<()> {
+    use windows::core::w;
+    let slot = Monitor {
+        left: path.bounds.x,
+        top: path.bounds.y,
+        right: path
+            .bounds
+            .x
+            .checked_add(i32::try_from(path.bounds.width)?)
+            .context("bounds overflow")?,
+        bottom: path
+            .bounds
+            .y
+            .checked_add(i32::try_from(path.bounds.height)?)
+            .context("bounds overflow")?,
+    };
+    let (mut launcher, ready) = Launcher::spawn(slot)?;
+    let challenger = fixture_pid(&ready)?;
+    let commands = Commands::start()?;
+    emit(json!({"event":"slot-ready", "bounds":path.bounds, "fixture_pid":challenger}))?;
+    let bind = commands.next()?;
+    let tokens: Vec<_> = bind.split_ascii_whitespace().collect();
+    let ["bind", front] = tokens.as_slice() else {
+        bail!("Expected bind SINK_PID");
+    };
+    let front = front.parse()?;
+    ensure!(
+        front != 0 && challenger != 0 && front != challenger,
+        "Invalid fixture process IDs"
+    );
+    verify()?;
+    let sink_class = w!("BackstageTestKeySink");
+    let fixture_class = w!("BackstageE8Challenger");
+    let sink = Fixture::open(front, sink_class, "keys.exe", case.front_integrity)?;
+    let fixture = Fixture::open(challenger, fixture_class, "e8-fixture.exe", MEDIUM)?;
+    ensure!(
+        ready["fixture_birth_100ns"] == fixture.birth,
+        "Challenger creation time mismatch"
+    );
+    let check = |require_sink| {
+        verify()?;
+        let sink_bounds = sink.check(sink_class)?;
+        let fixture_bounds = fixture.check(fixture_class)?;
+        ensure!(
+            (sink_bounds.right <= slot.left
+                || sink_bounds.left >= slot.right
+                || sink_bounds.bottom <= slot.top
+                || sink_bounds.top >= slot.bottom)
+                && wholly_inside(fixture_bounds, slot),
+            "Fixture placement changed"
+        );
+        if require_sink {
+            ensure!(
+                unsafe { GetForegroundWindow() } == sink.hwnd,
+                "The owned key sink lost foreground"
+            );
+        }
+        Ok(fixture_bounds)
+    };
+    let bounds = check(true)?;
+    ensure!(
+        !cursor_inside(slot)?,
+        "Start with the pointer outside the leased slot"
+    );
+    let lease = Lease(GuardLease::new());
+    let timing = CursorTrial::default();
+    let monitored = GuardScope {
+        private_session: lease.0.clone(),
+        slots: vec![GuardSlot {
+            bounds: slot,
+            device_interface: path.monitor_path.encode_utf16().collect(),
+            lease: lease.0.clone(),
+            windows: vec![Window {
+                hwnd: fixture.hwnd.0 as usize,
+                pid: fixture.pid,
+                birth: fixture.birth,
+                title: String::new(),
+                bounds,
+                visible: true,
+                minimized: false,
+            }],
+        }],
+    };
+    let actor = if matches!(case.phase, Phase::Baseline | Phase::FocusBaseline) {
+        None
+    } else {
+        let started = GuardActor::start_e3(
+            monitored,
+            sink.hwnd.0 as usize,
+            ProcessIdentity {
+                pid: sink.pid,
+                created_at: sink.birth,
+            },
+            timing.clone(),
+        );
+        if case.phase == Phase::Elevation {
+            let decline = started
+                .err()
+                .context("The actor admitted the elevated foreground")?;
+            ensure!(
+                matches!(
+                    decline,
+                    backstage_guard::PauseReason::ElevatedForeground
+                        | backstage_guard::PauseReason::ForegroundUnavailable
+                ),
+                "Actor stopped for a reason unrelated to elevated foreground: {decline}"
+            );
+            check(true)?;
+            let event = if decline == backstage_guard::PauseReason::ElevatedForeground {
+                "elevated-paused"
+            } else {
+                "elevated-unobservable"
+            };
+            emit(json!({"event":event, "front_integrity":HIGH,
+                "reason":format!("{decline:?}")}))?;
+            launcher.finish(&ready)?;
+            return emit(json!({"event":"done"}));
+        }
+        Some(started.map_err(|error| anyhow::anyhow!(error))?)
+    };
+    emit(
+        json!({"event":"ready", "front_integrity":case.front_integrity, "probe_integrity":MEDIUM}),
+    )?;
+
+    if matches!(case.phase, Phase::Intrusion | Phase::FocusBaseline) {
+        commands.expect("focus")?;
+        check(true)?;
+        ensure!(
+            actor
+                .as_ref()
+                .is_none_or(|actor| actor.status() == GuardActorStatus::Active),
+            "Guard stopped before the owned focus request"
+        );
+        launcher.send("attempt 1")?;
+        let attempt = launcher.receive()?;
+        ensure!(
+            attempt["event"] == "activation_attempt"
+                && attempt["attempt_id"] == 1
+                && attempt["native_dispatch"] == true
+                && attempt["run_nonce"] == ready["run_nonce"]
+                && attempt["fixture_pid"] == fixture.pid
+                && attempt["fixture_birth_100ns"] == fixture.birth,
+            "Expected the correlated native activation request"
+        );
+        ensure!(
+            attempt["fixture_foreground"] == true
+                && unsafe { GetForegroundWindow() } == fixture.hwnd,
+            "The owned foreground request did not acquire foreground"
+        );
+        if let Some(actor) = &actor {
+            let started = Instant::now();
+            let identity = loop {
+                match actor.status() {
+                    GuardActorStatus::Interruption(identity) => break identity,
+                    GuardActorStatus::Active if started.elapsed() <= Duration::from_millis(500) => {
+                        thread::sleep(Duration::from_millis(10))
+                    }
+                    status => {
+                        bail!("No terminal exact-process foreground interruption: {status:?}")
+                    }
+                }
+            };
+            ensure!(
+                identity.hwnd == fixture.hwnd.0 as usize
+                    && identity.process.pid == fixture.pid
+                    && identity.process.created_at == fixture.birth
+                    && identity.thread == fixture.thread,
+                "Actor reported a different window identity"
+            );
+            emit(json!({"event":"intrusion-observed"}))?;
+        } else {
+            emit(json!({"event":"focus-control"}))?;
+        }
+        commands.expect("done")?;
+        check(true)?;
+    } else {
+        let count = if case.phase == Phase::Baseline {
+            1
+        } else {
+            LIMIT
+        };
+        let mut durations = Vec::with_capacity(count as usize);
+        for trial in 1..=count {
+            commands.expect("arm")?;
+            check(true)?;
+            ensure!(
+                !cursor_inside(slot)?,
+                "Pointer was not outside the slot when armed"
+            );
+            if let Some(actor) = &actor {
+                ensure!(
+                    actor.status() == GuardActorStatus::Active,
+                    "Guard is no longer active"
+                );
+                timing
+                    .arm()
+                    .map_err(|error| anyhow::anyhow!("Cursor trial: {error:?}"))?;
+            }
+            emit(json!({"event":"armed", "trial":trial}))?;
+            commands.expect("crossing")?;
+            let inside = cursor_inside(slot)?;
+            let duration = if actor.is_some() {
+                Some(
+                    timing
+                        .finish()
+                        .map_err(|error| anyhow::anyhow!("Cursor trial: {error:?}"))?,
+                )
+            } else {
+                None
+            };
+            check(true)?;
+            ensure!(
+                inside == actor.is_none(),
+                "The cursor did not demonstrate the expected outcome"
+            );
+            if let Some(actor) = &actor {
+                ensure!(
+                    actor.status() == GuardActorStatus::Active,
+                    "Guard is no longer active"
+                );
+            }
+            if let Some(duration) = duration {
+                emit(json!({"event":"mouse_hook", "trial":trial, "duration_ns":duration}))?;
+                durations.push(duration);
+            }
+            emit(json!({"event":"crossing", "trial":trial, "inside_hidden":inside}))?;
+        }
+        commands.expect("done")?;
+        check(true)?;
+        ensure!(
+            !cursor_inside(slot)?,
+            "Move the pointer outside the slot before ending the trial"
+        );
+        if !durations.is_empty() {
+            durations.sort_unstable();
+            let p99 = durations[(durations.len() * 99).div_ceil(100) - 1];
+            ensure!(p99 < 1_000_000, "Cursor hook p99 reached one millisecond");
+            emit(json!({"event":"cursor-measured", "count": count, "p99_ns": p99}))?;
+        }
+    }
+    lease.0.revoke();
+    drop(actor);
+    launcher.finish(&ready)?;
+    ensure!(
+        unsafe { WaitForSingleObject(fixture.process.0, 0) }
+            == windows::Win32::Foundation::WAIT_OBJECT_0,
+        "Owned fixture remained live after launcher completion"
+    );
+    emit(json!({"event":"done"}))
+}

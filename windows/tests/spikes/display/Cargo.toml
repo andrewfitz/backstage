@@ -6,12 +6,17 @@ publish = false
 
 [workspace]
 
+[features]
+e3-probe = ["dep:backstage-guard", "dep:backstage-launch"]
+
 [dependencies]
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [target.'cfg(windows)'.dependencies]
+backstage-guard = { path = "../../../crates/backstage-guard", features = ["e3-probe"], optional = true }
+backstage-launch = { path = "../../../crates/backstage-launch", optional = true }
 tempfile = "3"
 backstage-driver-setup = { path = "../../../driver/setup" }
 backstage-display = { path = "../../../crates/backstage-display" }
@@ -23,7 +28,10 @@ windows = { version = "0.62.2", features = [
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
+    "Win32_System_Com",
     "Win32_System_IO",
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
