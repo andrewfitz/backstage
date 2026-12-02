@@ -1,5 +1,26 @@
 use anyhow::{Result, ensure};
 use serde_json::Value;
+use std::path::Path;
+
+pub fn approved_case_shape(go: &Path, refresh: bool) -> bool {
+    let case = if refresh {
+        "wgc-refresh"
+    } else {
+        "wgc-uncovered"
+    };
+    go.file_name().is_some_and(|name| name == "go")
+        && go
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == case)
+        && go
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("run-"))
+            .is_some_and(|id| id.len() == 32 && id.bytes().all(|ch| ch.is_ascii_hexdigit()))
+}
 
 #[derive(Default)]
 pub struct Transcript {
@@ -36,6 +57,26 @@ impl Transcript {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trace_scope_uses_the_matching_owned_case_and_gate() {
+        let run = Path::new("results").join("run-0123456789abcdef0123456789abcdef");
+        let plain = run.join("wgc-uncovered").join("go");
+        let refresh = run.join("wgc-refresh").join("go");
+        assert!(approved_case_shape(&plain, false));
+        assert!(approved_case_shape(&refresh, true));
+        assert!(!approved_case_shape(&plain, true));
+        assert!(!approved_case_shape(&refresh, false));
+        assert!(!approved_case_shape(&plain.with_file_name("done"), false));
+        assert!(!approved_case_shape(
+            &run.join("uia-invoke").join("go"),
+            false
+        ));
+        assert!(!approved_case_shape(
+            Path::new("results/run-short/wgc-uncovered/go"),
+            false
+        ));
+    }
 
     #[test]
     fn preserves_the_last_complete_stage_on_worker_timeout() {
