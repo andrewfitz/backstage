@@ -35,9 +35,10 @@ if ($env:COMPUTERNAME -ne $ExpectedComputerName -or $mac.Count -ne 1 -or
 }
 
 $nativeSource = Join-Path $PSScriptRoot '..\iddcx-sample\IddSample.Native.cs'
-Add-Type -AssemblyName WindowsBase, PresentationCore
+Add-Type -AssemblyName WindowsBase, PresentationCore, System.Xaml
 $nativeReferences = @('System.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll',
-    [System.Windows.Int32Rect].Assembly.Location, [System.Windows.Media.Imaging.WmpBitmapDecoder].Assembly.Location)
+    [System.Windows.Int32Rect].Assembly.Location, [System.Windows.Media.Imaging.WmpBitmapDecoder].Assembly.Location,
+    [System.Xaml.XamlReader].Assembly.Location)
 Add-Type -Path $nativeSource -ReferencedAssemblies $nativeReferences
 if (-not [BackstageE0.Native]::IsNativeX64()) { throw 'Expected native x64 Windows and native x64 PowerShell.' }
 
