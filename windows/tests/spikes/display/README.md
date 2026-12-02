@@ -74,3 +74,25 @@ layout restoration. Give it a private, writable directory for its test homes.
 & $probe discover $guestName $machineGuid $guestMac
 & $probe production-e2 $guestName $machineGuid $guestMac $devicePath $instanceId $interfaceGuid 1 1920 1080 100 $privateHome
 ```
+
+## ARM64 trial
+
+The host assembles a flat ZIP containing `Invoke-ArmE2.ps1`,
+`Run-ArmE2Console.ps1`, `IddSample.Native.cs`, the native
+`backstage-display-probe.exe` and `control-contract.exe`, and the unsigned
+`BackstageDisplay.inf` and `BackstageDisplay.dll`. Build the executables from
+verified sources and record the ZIP's SHA-256 on the host. Read separate tool
+hashes for `signtool.exe` and `Inf2Cat.exe` from the matching EWDK image.
+
+Supply the host's copy of `Start-ArmE2Verified.ps1` through the pinned guest
+connection with the ZIP path and hash, a fresh `Backstage-E2-<name>` child of
+native Program Files, the read-only EWDK root and version, both tool hashes
+and the guest's three pins. The disposable guest must already have test
+signing enabled and an unlocked, signed-in medium-integrity console.
+
+The bootstrap checks its inputs before staging them in an administrator-owned
+directory. The runner captures the original active and saved display layouts,
+signs and tests the trial package, then checks the restored layouts. A timeout
+with uncertain console-process exit retains the task, device and package.
+Use the protected `result.json` in the run directory to identify outstanding
+resources and the last verified phase.
