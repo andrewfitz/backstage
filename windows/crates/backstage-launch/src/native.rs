@@ -780,7 +780,7 @@ impl ManagedProcess {
         self.identity.pid
     }
 
-    /// Whether the cooperative application acknowledged setup before returning to its caller.
+    /// Whether the cooperative application acknowledged setup and release has not been attempted.
     pub fn hook_ready(&self) -> bool {
         self.hook_ready
     }
