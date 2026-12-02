@@ -9,10 +9,11 @@ cargo fmt --all -- --check
 cargo test --workspace --locked
 ```
 
-In a Windows EWDK shell, select the build target for the matching MSVC tools, then add and build the Rust target with rustup and Cargo.
+Mount Microsoft's [Enterprise WDK](https://learn.microsoft.com/en-us/windows-hardware/drivers/download-the-wdk) and use its `LaunchBuildEnv.cmd` for the target architecture. From each matching environment, run the probe with the corresponding architecture. The probe builds a C DLL and a Rust executable, verifies their PE machine fields, and builds the Rust workspace. `-DriverProject` also builds the selected driver solution or project with MSBuild. The test binaries are under `test-results/toolchain/`.
 
 ```powershell
-rustup target add aarch64-pc-windows-msvc x86_64-pc-windows-msvc
-cargo build --workspace --locked --target aarch64-pc-windows-msvc
-cargo build --workspace --locked --target x86_64-pc-windows-msvc
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\Invoke-EwdkBuild.ps1 -Architecture ARM64
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\Invoke-EwdkBuild.ps1 -Architecture x64
 ```
+
+See [E0](docs/spikes/E0.md) for the signed-in desktop probe, and [E14](docs/spikes/E14.md) for the hosted runner checks.

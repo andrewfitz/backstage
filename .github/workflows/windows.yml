@@ -1,0 +1,58 @@
+name: Windows
+
+on:
+  push:
+    paths:
+      - '.github/workflows/windows*.yml'
+      - 'windows/**'
+      - 'spec/**'
+      - 'conformance/**'
+  pull_request:
+    paths:
+      - '.github/workflows/windows*.yml'
+      - 'windows/**'
+      - 'spec/**'
+      - 'conformance/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+          - arch: ARM64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    env:
+      RUST_TARGET: ${{ matrix.target }}
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: windows
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare and record the toolchain
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          Get-ComputerInfo -Property OsName, OsBuildNumber, OsArchitecture
+          rustup toolchain install stable --profile minimal --component rustfmt --target $env:RUST_TARGET
+          rustup --version
+          rustc +stable --version --verbose
+          cargo +stable --version
+      - name: Check formatting
+        run: cargo +stable fmt --all -- --check
+      - name: Build
+        run: cargo +stable build --workspace --locked --target $env:RUST_TARGET
+      - name: Run unit tests
+        run: cargo +stable test --workspace --locked --target $env:RUST_TARGET
