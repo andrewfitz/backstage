@@ -370,57 +370,108 @@ namespace BackstageE0
         private static extern void SwDeviceClose(IntPtr handle);
 
         private IntPtr handle;
+        private ManualResetEvent callbackArrived;
         private CreationCallback creationCallback;
+        private int callbackResult;
 
+        public const string Enumerator = "BackstageE0Idd";
+        public const string Parent = @"HTREE\ROOT\0";
+        public string RequestedInstance { get; private set; }
         public string InstanceId { get; private set; }
+        public string OpenStage { get; private set; }
+        public string CreateHResult { get; private set; }
+        public string CallbackHResult { get; private set; }
+        public uint CreateInfoSize { get; private set; }
 
         public SampleDevice()
         {
-            using (var created = new ManualResetEvent(false))
-            {
-                int outcome = 0;
-                creationCallback = (device, result, context, instance) =>
-                {
-                    outcome = result;
-                    InstanceId = instance;
-                    created.Set();
-                };
+            RequestedInstance = Guid.NewGuid().ToString("N");
+            OpenStage = "not called";
+        }
 
-                IntPtr hardwareIds = Marshal.StringToHGlobalUni("IddSampleDriver\0");
+        private static string FormatHResult(int result)
+        {
+            return "0x" + unchecked((uint)result).ToString("X8");
+        }
+
+        public void Open()
+        {
+            if (OpenStage != "not called")
+                throw new InvalidOperationException("This software-device instance has already been used.");
+
+            OpenStage = "prepare SW_DEVICE_CREATE_INFO";
+            callbackArrived = new ManualResetEvent(false);
+            creationCallback = (device, result, context, instance) =>
+            {
+                callbackResult = result;
+                CallbackHResult = FormatHResult(result);
+                InstanceId = instance;
+                callbackArrived.Set();
+            };
+
+            IntPtr hardwareIds = Marshal.StringToHGlobalUni("IddSampleDriver\0");
+            try
+            {
+                var info = new CreateInfo();
+                info.Size = (uint)Marshal.SizeOf(typeof(CreateInfo));
+                CreateInfoSize = info.Size;
+                info.Instance = RequestedInstance;
+                info.HardwareIds = hardwareIds;
+                info.CompatibleIds = hardwareIds;
+                info.Capabilities = 1 | 2 | 8; // Removable, SilentInstall, DriverRequired
+                info.Description = "Backstage E0 Microsoft IddCx sample";
+                IntPtr createdHandle;
+                int result;
+                OpenStage = "SwDeviceCreate call";
                 try
                 {
-                    var info = new CreateInfo();
-                    info.Size = (uint)Marshal.SizeOf(typeof(CreateInfo));
-                    info.Instance = Guid.NewGuid().ToString("N");
-                    info.HardwareIds = hardwareIds;
-                    info.CompatibleIds = hardwareIds;
-                    info.Capabilities = 1 | 2 | 8; // Removable, SilentInstall, DriverRequired
-                    info.Description = "Backstage E0 Microsoft IddCx sample";
-                    Marshal.ThrowExceptionForHR(SwDeviceCreate("BackstageE0Idd", @"HTREE\ROOT\0",
-                        ref info, 0, IntPtr.Zero, creationCallback, IntPtr.Zero, out handle));
-                    if (!created.WaitOne(TimeSpan.FromSeconds(20)))
-                        throw new TimeoutException("Windows did not enumerate the IddCx software device.");
-                    Marshal.ThrowExceptionForHR(outcome);
-                    if (String.IsNullOrEmpty(InstanceId))
-                        throw new InvalidOperationException("PnP returned no device instance ID.");
+                    result = SwDeviceCreate(Enumerator, Parent, ref info, 0, IntPtr.Zero,
+                        creationCallback, IntPtr.Zero, out createdHandle);
                 }
-                catch
+                catch (DllNotFoundException error)
                 {
-                    Dispose();
-                    throw;
+                    OpenStage = "load cfgmgr32.dll";
+                    throw new InvalidOperationException("The CLR could not load cfgmgr32.dll for SwDeviceCreate.", error);
                 }
-                finally { Marshal.FreeHGlobal(hardwareIds); }
+                catch (EntryPointNotFoundException error)
+                {
+                    OpenStage = "resolve cfgmgr32.dll!SwDeviceCreate";
+                    throw new InvalidOperationException("The CLR could not resolve SwDeviceCreate in cfgmgr32.dll.", error);
+                }
+                CreateHResult = FormatHResult(result);
+                if (result < 0)
+                    throw new COMException("SwDeviceCreate returned " + CreateHResult + " before callback completion.", result);
+                handle = createdHandle;
+                if (handle == IntPtr.Zero)
+                    throw new InvalidOperationException("SwDeviceCreate returned success without a device handle.");
+
+                OpenStage = "wait for SwDeviceCreate callback";
+                if (!callbackArrived.WaitOne(TimeSpan.FromSeconds(20)))
+                    throw new TimeoutException("SwDeviceCreate did not deliver its callback.");
+                OpenStage = "SwDeviceCreate callback";
+                if (callbackResult < 0)
+                    throw new COMException("SwDeviceCreate callback returned " + CallbackHResult + ".", callbackResult);
+                if (String.IsNullOrEmpty(InstanceId))
+                    throw new InvalidOperationException("The SwDeviceCreate callback returned no device instance ID.");
+                OpenStage = "opened";
             }
+            finally { Marshal.FreeHGlobal(hardwareIds); }
         }
 
         public void Dispose()
         {
-            if (handle == IntPtr.Zero)
-                return;
-            SwDeviceClose(handle);
-            handle = IntPtr.Zero;
+            if (handle != IntPtr.Zero)
+            {
+                SwDeviceClose(handle);
+                handle = IntPtr.Zero;
+            }
             GC.KeepAlive(creationCallback);
             creationCallback = null;
+            if (callbackArrived != null)
+            {
+                callbackArrived.Dispose();
+                callbackArrived = null;
+            }
         }
     }
 

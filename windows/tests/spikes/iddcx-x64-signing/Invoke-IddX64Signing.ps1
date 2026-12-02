@@ -388,8 +388,8 @@ try {
         $debugOn = $true
 
         $device = [BackstageE0.SampleDevice]::new()
-        Assert-NewSamplePnpInstance -InstanceId $device.InstanceId -PreviousInstances $previousInstances
-        $state.deviceInstance = $device.InstanceId
+        $device.Open()
+        $state.deviceInstance = Resolve-NewSamplePnpInstance -Device $device -PreviousInstances $previousInstances
         Save-State
         $result.device = $device.InstanceId
         $deadline = [DateTime]::UtcNow.AddSeconds(20)
@@ -423,6 +423,16 @@ try {
         if ($device) {
             try { $device.Dispose() }
             catch { $result.cleanupErrors += $_.Exception.Message }
+            $result.deviceCreation = Get-SampleDeviceCreation $device
+            if (-not $state.deviceInstance) {
+                try {
+                    $state.deviceInstance = Resolve-NewSamplePnpInstance -Device $device -PreviousInstances $previousInstances
+                    if ($state.deviceInstance) {
+                        $result.device = $state.deviceInstance
+                        Save-State
+                    }
+                } catch { $result.cleanupErrors += $_.Exception.Message }
+            }
         }
         $keepPackageForExpiry = $RetainForExpiry -and $result.ok -and -not $result.cleanupErrors.Count
         $keepTrustForReinstall = $keepTrustForReinstall -and -not $result.cleanupErrors.Count

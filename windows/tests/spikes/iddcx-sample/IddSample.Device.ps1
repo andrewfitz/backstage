@@ -10,6 +10,44 @@ function Assert-NewSamplePnpInstance {
     }
 }
 
+function Get-SampleDeviceCreation {
+    param($Device)
+
+    [ordered]@{
+        module = 'cfgmgr32.dll'
+        enumerator = [BackstageE0.SampleDevice]::Enumerator
+        parent = [BackstageE0.SampleDevice]::Parent
+        requestedInstance = $Device.RequestedInstance
+        createInfoSize = $Device.CreateInfoSize
+        stage = $Device.OpenStage
+        createHResult = $Device.CreateHResult
+        callbackHResult = $Device.CallbackHResult
+        callbackInstance = $Device.InstanceId
+    }
+}
+
+function Resolve-NewSamplePnpInstance {
+    param($Device, [string[]]$PreviousInstances)
+
+    $prefix = "SWD\$([BackstageE0.SampleDevice]::Enumerator)\$($Device.RequestedInstance)"
+    $instance = $Device.InstanceId
+    if (-not $instance) {
+        # If the callback omitted an ID, consider only exact IDs actually returned by PnP.
+        $matchesByToken = @(Get-SamplePnpInstances | Where-Object {
+            $_.InstanceId.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -and
+            $_.InstanceId -notin $PreviousInstances
+        })
+        if ($matchesByToken.Count -gt 1) { throw "Multiple new PnP instances matched $prefix." }
+        if (-not $matchesByToken.Count) { return }
+        $instance = $matchesByToken[0].InstanceId
+    }
+    Assert-NewSamplePnpInstance -InstanceId $instance -PreviousInstances $PreviousInstances
+    if (-not $instance.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "The PnP instance $instance does not match this run's requested instance."
+    }
+    $instance
+}
+
 function Remove-SamplePnpInstance {
     param([string]$InstanceId)
 
