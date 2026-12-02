@@ -296,6 +296,7 @@ EVT_WDF_OBJECT_CONTEXT_CLEANUP SwapChainCleanup;
 EVT_IDD_CX_ADAPTER_INIT_FINISHED AdapterInitFinished;
 EVT_IDD_CX_ADAPTER_COMMIT_MODES AdapterCommitModes;
 EVT_IDD_CX_PARSE_MONITOR_DESCRIPTION ParseMonitorDescription;
+EVT_IDD_CX_MONITOR_GET_DEFAULT_DESCRIPTION_MODES GetDefaultDescriptionModes;
 EVT_IDD_CX_MONITOR_QUERY_TARGET_MODES QueryTargetModes;
 EVT_IDD_CX_MONITOR_ASSIGN_SWAPCHAIN AssignSwapChain;
 EVT_IDD_CX_MONITOR_UNASSIGN_SWAPCHAIN UnassignSwapChain;
@@ -318,6 +319,7 @@ NTSTATUS DeviceAdd(WDFDRIVER, PWDFDEVICE_INIT deviceInit)
     idd.EvtIddCxAdapterInitFinished = AdapterInitFinished;
     idd.EvtIddCxAdapterCommitModes = AdapterCommitModes;
     idd.EvtIddCxParseMonitorDescription = ParseMonitorDescription;
+    idd.EvtIddCxMonitorGetDefaultDescriptionModes = GetDefaultDescriptionModes;
     idd.EvtIddCxMonitorQueryTargetModes = QueryTargetModes;
     idd.EvtIddCxMonitorAssignSwapChain = AssignSwapChain;
     idd.EvtIddCxMonitorUnassignSwapChain = UnassignSwapChain;
@@ -429,6 +431,39 @@ UINT EnumerateModes(Mode preferred, Emit emit)
     return index;
 }
 
+NTSTATUS FillMonitorModes(Mode preferred, IDDCX_MONITOR_MODE_ORIGIN preferredOrigin,
+    UINT capacity, IDDCX_MONITOR_MODE* modes, UINT& count)
+{
+    count = EnumerateModes(preferred, [](UINT, Mode) {});
+    if (capacity == 0 || !modes) {
+        return STATUS_SUCCESS;
+    }
+    if (capacity < count) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    EnumerateModes(preferred, [&](UINT index, Mode mode) {
+        auto& monitorMode = modes[index];
+        monitorMode = {};
+        monitorMode.Size = sizeof(monitorMode);
+        monitorMode.Origin = index == 0 ? preferredOrigin : IDDCX_MONITOR_MODE_ORIGIN_DRIVER;
+        FillSignalInfo(monitorMode.MonitorVideoSignalInfo, mode, true);
+    });
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+NTSTATUS GetDefaultDescriptionModes(IDDCX_MONITOR monitor,
+    const IDARG_IN_GETDEFAULTDESCRIPTIONMODES* input, IDARG_OUT_GETDEFAULTDESCRIPTIONMODES* output)
+{
+    const auto* context = WdfObjectGet_MonitorContext(monitor);
+    const Mode preferred = context && backstage::ValidMode(context->preferred)
+        ? context->preferred : backstage::SdrModes[0];
+    output->PreferredMonitorModeIdx = 0;
+    return FillMonitorModes(preferred, IDDCX_MONITOR_MODE_ORIGIN_DRIVER,
+        input->DefaultMonitorModeBufferInputCount, input->pDefaultMonitorModes,
+        output->DefaultMonitorModeBufferOutputCount);
+}
+
 _Use_decl_annotations_
 NTSTATUS ParseMonitorDescription(const IDARG_IN_PARSEMONITORDESCRIPTION* input,
     IDARG_OUT_PARSEMONITORDESCRIPTION* output)
@@ -447,24 +482,10 @@ NTSTATUS ParseMonitorDescription(const IDARG_IN_PARSEMONITORDESCRIPTION* input,
         return STATUS_INVALID_PARAMETER;
     }
 
-    const UINT count = EnumerateModes(preferred, [](UINT, Mode) {});
-    output->MonitorModeBufferOutputCount = count;
     output->PreferredMonitorModeIdx = 0;
-    if (input->MonitorModeBufferInputCount == 0) {
-        return STATUS_SUCCESS;
-    }
-    if (input->MonitorModeBufferInputCount < count) {
-        return STATUS_BUFFER_TOO_SMALL;
-    }
-    EnumerateModes(preferred, [&](UINT index, Mode mode) {
-        auto& monitorMode = input->pMonitorModes[index];
-        monitorMode = {};
-        monitorMode.Size = sizeof(monitorMode);
-        monitorMode.Origin = index == 0 ? IDDCX_MONITOR_MODE_ORIGIN_MONITORDESCRIPTOR :
-            IDDCX_MONITOR_MODE_ORIGIN_DRIVER;
-        FillSignalInfo(monitorMode.MonitorVideoSignalInfo, mode, true);
-    });
-    return STATUS_SUCCESS;
+    return FillMonitorModes(preferred, IDDCX_MONITOR_MODE_ORIGIN_MONITORDESCRIPTOR,
+        input->MonitorModeBufferInputCount, input->pMonitorModes,
+        output->MonitorModeBufferOutputCount);
 }
 
 _Use_decl_annotations_
