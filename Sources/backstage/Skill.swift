@@ -1,6 +1,4 @@
-// The agent skill shipped with backstage. Single source of truth: `make dist` writes it to
-// dist/skills/backstage/SKILL.md and `backstage install` copies it into each agent's skill dir.
-
+// Generated from spec/skill/SKILL.md.tmpl by spec/skill/generate.py.
 let skillMarkdown = #"""
 ---
 name: backstage

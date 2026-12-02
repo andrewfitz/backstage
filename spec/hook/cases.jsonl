@@ -1,0 +1,262 @@
+{"id":"mac-01","platforms":["macos"],"decision":"deny","command":"open -a Calculator"}
+{"id":"mac-02","platforms":["macos"],"decision":"deny","command":"open build/MyApp.app"}
+{"id":"mac-03","platforms":["macos"],"decision":"deny","command":"open https://example.com"}
+{"id":"mac-04","platforms":["macos"],"decision":"deny","command":"open report.pdf"}
+{"id":"mac-05","platforms":["macos"],"decision":"deny","command":"swift build && open .build/MyApp.app"}
+{"id":"mac-06","platforms":["macos"],"decision":"deny","command":"cd app; ./build.sh && open -n MyApp.app --args --debug"}
+{"id":"mac-07","platforms":["macos"],"decision":"deny","command":"/Applications/Foo.app/Contents/MacOS/Foo --flag"}
+{"id":"mac-08","platforms":["macos"],"decision":"deny","command":"\"build/Debug/My App.app/Contents/MacOS/My App\" --flag"}
+{"id":"mac-09","platforms":["macos"],"decision":"deny","command":"osascript -e \"tell application \\\"Finder\\\" to activate\""}
+{"id":"mac-10","platforms":["macos"],"decision":"deny","command":"sudo open -a Safari"}
+{"id":"mac-11","platforms":["macos"],"decision":"deny","command":"env FOO=1 open x.app"}
+{"id":"mac-12","platforms":["macos"],"decision":"deny","command":"bash -c \"open -a Notes\""}
+{"id":"mac-13","platforms":["macos"],"decision":"deny","command":"echo hi | xargs echo; open -g Foo.app"}
+{"id":"mac-14","platforms":["macos"],"decision":"allow","command":"backstage launch build/MyApp.app"}
+{"id":"mac-15","platforms":["macos"],"decision":"allow","command":"/Applications/Backstage.app/Contents/MacOS/backstage launch build/MyApp.app"}
+{"id":"mac-16","platforms":["macos"],"decision":"allow","command":"backstage show --pid 123"}
+{"id":"mac-17","platforms":["macos"],"decision":"allow","command":"BACKSTAGE_SHOW=1 open -R build/MyApp.app"}
+{"id":"mac-18","platforms":["macos"],"decision":"allow","command":"git commit -m \"open the app on launch\""}
+{"id":"mac-19","platforms":["macos"],"decision":"allow","command":"grep -r \"open -a\" docs/"}
+{"id":"mac-20","platforms":["macos"],"decision":"allow","command":"echo \"osascript activate\""}
+{"id":"mac-21","platforms":["macos"],"decision":"allow","command":"open --help"}
+{"id":"mac-22","platforms":["macos"],"decision":"allow","command":"ls build/MyApp.app/Contents/MacOS/"}
+{"id":"mac-23","platforms":["macos"],"decision":"allow","command":"swift build -c release"}
+{"id":"mac-24","platforms":["macos"],"decision":"allow","command":"xcodebuild -scheme MyApp build"}
+{"id":"mac-25","platforms":["macos"],"decision":"allow","command":"python3 -c \"import os; print(os.open)\""}
+{"id":"mac-26","platforms":["macos"],"decision":"allow","command":"\"{fixture}/Contents/MacOS/faketool\" list","fixture":"mac-app-bundle"}
+{"id":"mac-27","platforms":["macos"],"decision":"deny","command":"\"{fixture}/Contents/MacOS/Fake\" --flag","fixture":"mac-app-bundle"}
+{"id":"mac-28","platforms":["macos"],"decision":"allow","command":"cat >> notes.md <<'EOF'\nRun /Applications/Foo.app/Contents/MacOS/Foo, or:\nopen -a Safari\nEOF"}
+{"id":"mac-29","platforms":["macos"],"decision":"allow","command":"cat > notes.md <<EOF\nopen -a Safari ($HOME)\nEOF"}
+{"id":"mac-30","platforms":["macos"],"decision":"allow","command":"cat > notes.md << \"EOF\"\nosascript -e 'tell application \"Finder\" to activate'\nEOF\necho done"}
+{"id":"mac-31","platforms":["macos"],"decision":"allow","command":"if true; then\n\tcat <<-END\n\topen -a Safari\n\tEND\nfi"}
+{"id":"mac-32","platforms":["macos"],"decision":"allow","command":"python3 - <<'PY' && echo ok\nprint(\"open x.app\")\nPY"}
+{"id":"mac-33","platforms":["macos"],"decision":"allow","command":"grep x <<< \"open -a Safari\""}
+{"id":"mac-34","platforms":["macos"],"decision":"allow","command":"echo $((1<<2)); echo $(( 4 >> 1 ))"}
+{"id":"mac-35","platforms":["macos"],"decision":"deny","command":"cat > notes.md <<'EOF'\ntext\nEOF\nopen -a Safari"}
+{"id":"mac-36","platforms":["macos"],"decision":"deny","command":"cat > notes.md <<EOF\n$(open -a Safari)\nEOF"}
+{"id":"mac-37","platforms":["macos"],"decision":"deny","command":"cat > notes.md <<EOF\n`open -a Safari`\nEOF"}
+{"id":"mac-38","platforms":["macos"],"decision":"deny","command":"cat <<A; cat <<B\none\nA\ntwo\nB\nopen -a Safari"}
+{"id":"mac-39","platforms":["macos"],"decision":"deny","command":"echo $((1<<2)); open -a Safari"}
+{"id":"mac-40","platforms":["macos"],"decision":"deny","command":"echo $(( $(open -a Safari) + 1 ))"}
+{"id":"mac-41","platforms":["macos"],"decision":"deny","command":"echo $((open -a Safari) | cat)"}
+{"id":"mac-42","platforms":["macos"],"decision":"deny","command":"((open -a Safari))"}
+{"id":"mac-43","platforms":["macos"],"decision":"allow","command":"(( n << m ))\necho done"}
+{"id":"mac-44","platforms":["macos"],"decision":"deny","command":"bash <<'EOF'\nopen -a Safari\nEOF"}
+{"id":"mac-45","platforms":["macos"],"decision":"deny","command":"sh <<EOF\nopen -a Safari\nEOF"}
+{"id":"mac-46","platforms":["macos"],"decision":"deny","command":"sudo bash -s <<EOF\necho hi; open -a Safari\nEOF"}
+{"id":"mac-47","platforms":["macos"],"decision":"deny","command":"cat <<'EOF' | sh\nopen -a Safari\nEOF"}
+{"id":"mac-48","platforms":["macos"],"decision":"deny","command":"osascript <<'EOF'\ntell application \"Safari\" to activate\nEOF"}
+{"id":"mac-49","platforms":["macos"],"decision":"allow","command":"bash <<'EOF'\necho \"open -a Safari\"\nEOF"}
+{"id":"empty-command","platforms":["macos","windows"],"decision":"allow","command":""}
+{"id":"space-only","platforms":["macos","windows"],"decision":"allow","command":"    "}
+{"id":"backstage-launch","platforms":["macos","windows"],"decision":"allow","command":"backstage launch fixture"}
+{"id":"backstage-show-app","platforms":["macos","windows"],"decision":"allow","command":"backstage show fixture"}
+{"id":"backstage-show-pid","platforms":["macos","windows"],"decision":"allow","command":"backstage show --pid 123"}
+{"id":"echo-start","platforms":["macos","windows"],"decision":"allow","command":"echo 'start fixture'"}
+{"id":"echo-open","platforms":["macos","windows"],"decision":"allow","command":"echo 'open fixture'"}
+{"id":"echo-invocation","platforms":["macos","windows"],"decision":"allow","command":"echo 'Invoke-Item fixture'"}
+{"id":"echo-explorer","platforms":["macos","windows"],"decision":"allow","command":"echo 'explorer fixture'"}
+{"id":"npm-start","platforms":["macos","windows"],"decision":"allow","command":"npm start"}
+{"id":"docker-start","platforms":["macos","windows"],"decision":"allow","command":"docker start fixture"}
+{"id":"cargo-run","platforms":["macos","windows"],"decision":"allow","command":"cargo run --bin fixture"}
+{"id":"cargo-build","platforms":["macos","windows"],"decision":"allow","command":"cargo build"}
+{"id":"git-log","platforms":["macos","windows"],"decision":"allow","command":"git log --oneline"}
+{"id":"git-message","platforms":["macos","windows"],"decision":"allow","command":"git commit -m 'start the app'"}
+{"id":"build-script","platforms":["macos","windows"],"decision":"allow","command":"./build.sh"}
+{"id":"swift-build","platforms":["macos","windows"],"decision":"allow","command":"swift build"}
+{"id":"test-executable","platforms":["macos","windows"],"decision":"allow","command":"go test ./..."}
+{"id":"build-chain","platforms":["macos","windows"],"decision":"allow","command":"cargo build && cargo test"}
+{"id":"open-identifier","platforms":["macos","windows"],"decision":"allow","command":"python -c 'import os; print(os.open)'"}
+{"id":"printf-example","platforms":["macos","windows"],"decision":"allow","command":"printf '%s' 'backstage show example'"}
+{"id":"tool-with-pdf","platforms":["macos","windows"],"decision":"allow","command":"rg report.pdf"}
+{"id":"program-with-start-arg","platforms":["macos","windows"],"decision":"allow","command":"utility start"}
+{"id":"text-with-pipe","platforms":["macos","windows"],"decision":"allow","command":"echo 'one | open fixture'"}
+{"id":"text-with-semicolon","platforms":["macos","windows"],"decision":"allow","command":"echo 'one; start fixture'"}
+{"id":"malformed-json","platforms":["macos","windows"],"decision":"allow","stdin":"not JSON"}
+{"id":"truncated-json","platforms":["macos","windows"],"decision":"allow","stdin":"{\"tool_name\":"}
+{"id":"empty-input","platforms":["macos","windows"],"decision":"allow","stdin":""}
+{"id":"invalid-json-unicode-text","platforms":["macos","windows"],"decision":"allow","stdin":"�"}
+{"id":"top-level-null","platforms":["macos","windows"],"decision":"allow","payload":null}
+{"id":"top-level-number","platforms":["macos","windows"],"decision":"allow","payload":12}
+{"id":"top-level-array","platforms":["macos","windows"],"decision":"allow","payload":[]}
+{"id":"top-level-string","platforms":["macos","windows"],"decision":"allow","payload":"explorer fixture"}
+{"id":"no-tool","platforms":["macos","windows"],"decision":"allow","payload":{"tool_input":{"command":"open fixture; explorer fixture"}}}
+{"id":"non-shell-tool","platforms":["macos","windows"],"decision":"allow","payload":{"tool_name":"Write","tool_input":{"command":"open fixture; explorer fixture"}}}
+{"id":"missing-input","platforms":["macos","windows"],"decision":"allow","payload":{"tool_name":"Bash"}}
+{"id":"missing-command","platforms":["macos","windows"],"decision":"allow","payload":{"tool_name":"Bash","tool_input":{}}}
+{"id":"null-command","platforms":["macos","windows"],"decision":"allow","payload":{"tool_name":"Bash","tool_input":{"command":null}}}
+{"id":"non-string-command","platforms":["macos","windows"],"decision":"allow","payload":{"tool_name":"Bash","tool_input":{"command":42}}}
+{"id":"mixed-argv","platforms":["macos","windows"],"decision":"allow","payload":{"tool_name":"Bash","tool_input":{"command":[null,"open fixture; explorer fixture"]}}}
+{"id":"empty-argv","platforms":["macos","windows"],"decision":"allow","payload":{"tool_name":"Bash","tool_input":{"command":[]}}}
+{"id":"macos-hook-off","platforms":["macos"],"decision":"allow","command":"open Fixture.app","env":{"BACKSTAGE_HOOK":"off"}}
+{"id":"macos-grok-app-hook-off","platforms":["macos"],"decision":"allow","payload":{"hook_event_name":"beforeShellExecution","command":"open Fixture.app"},"env":{"BACKSTAGE_HOOK":"off"}}
+{"id":"macos-tool-local_shell","platforms":["macos"],"decision":"deny","payload":{"tool_name":"local_shell","tool_input":{"command":"open Fixture.app"}}}
+{"id":"macos-tool-run_terminal_cmd","platforms":["macos"],"decision":"deny","payload":{"tool_name":"run_terminal_cmd","tool_input":{"command":"open Fixture.app"}}}
+{"id":"macos-tool-shell","platforms":["macos"],"decision":"deny","payload":{"tool_name":"Shell","tool_input":{"command":"open Fixture.app"}}}
+{"id":"windows-hook-off","platforms":["windows"],"decision":"allow","command":"explorer fixture","env":{"BACKSTAGE_HOOK":"off"}}
+{"id":"windows-grok-app-hook-off","platforms":["windows"],"decision":"allow","payload":{"hook_event_name":"beforeShellExecution","command":"explorer fixture"},"env":{"BACKSTAGE_HOOK":"off"}}
+{"id":"windows-tool-local_shell","platforms":["windows"],"decision":"deny","payload":{"tool_name":"local_shell","tool_input":{"command":"explorer fixture"}}}
+{"id":"windows-tool-run_terminal_cmd","platforms":["windows"],"decision":"deny","payload":{"tool_name":"run_terminal_cmd","tool_input":{"command":"explorer fixture"}}}
+{"id":"windows-tool-shell","platforms":["windows"],"decision":"deny","payload":{"tool_name":"Shell","tool_input":{"command":"explorer fixture"}}}
+{"id":"cmd-start","platforms":["windows"],"decision":"deny","command":"start fixture"}
+{"id":"cmd-start-case","platforms":["windows"],"decision":"deny","command":"StArT fixture"}
+{"id":"cmd-start-title","platforms":["windows"],"decision":"deny","command":"start \"\" \"Fixture App.exe\""}
+{"id":"cmd-start-url","platforms":["windows"],"decision":"deny","command":"start \"\" \"https://example.invalid\""}
+{"id":"ps-start-process","platforms":["windows"],"decision":"deny","command":"Start-Process Fixture.exe"}
+{"id":"ps-start-process-case","platforms":["windows"],"decision":"deny","command":"sTaRt-PrOcEsS Fixture.exe"}
+{"id":"ps-start-process-filepath","platforms":["windows"],"decision":"deny","command":"Start-Process -FilePath Fixture.exe"}
+{"id":"ps-start-process-quoted","platforms":["windows"],"decision":"deny","command":"Start-Process -FilePath 'Fixture App.exe'"}
+{"id":"ps-saps","platforms":["windows"],"decision":"deny","command":"saps Fixture.exe"}
+{"id":"ps-saps-case","platforms":["windows"],"decision":"deny","command":"SAPS Fixture.exe"}
+{"id":"ps-invoke-item","platforms":["windows"],"decision":"deny","command":"Invoke-Item report.pdf"}
+{"id":"ps-invoke-item-literal","platforms":["windows"],"decision":"deny","command":"Invoke-Item -LiteralPath 'report draft.pdf'"}
+{"id":"ps-ii","platforms":["windows"],"decision":"deny","command":"ii report.pdf"}
+{"id":"ps-ii-case","platforms":["windows"],"decision":"deny","command":"Ii report.pdf"}
+{"id":"explorer-name","platforms":["windows"],"decision":"deny","command":"explorer fixture"}
+{"id":"explorer-exe","platforms":["windows"],"decision":"deny","command":"explorer.exe fixture"}
+{"id":"explorer-case","platforms":["windows"],"decision":"deny","command":"EXPLORER.EXE fixture"}
+{"id":"explorer-absolute","platforms":["windows"],"decision":"deny","command":"\"C:\\Windows\\explorer.exe\" fixture"}
+{"id":"explorer-unc","platforms":["windows"],"decision":"deny","command":"explorer.exe \"\\\\example.invalid\\fixture\""}
+{"id":"mshta-name","platforms":["windows"],"decision":"deny","command":"mshta fixture.hta"}
+{"id":"mshta-exe","platforms":["windows"],"decision":"deny","command":"mshta.exe fixture.hta"}
+{"id":"windows-terminal","platforms":["windows"],"decision":"deny","command":"wt"}
+{"id":"windows-terminal-exe","platforms":["windows"],"decision":"deny","command":"wt.exe -w new"}
+{"id":"control-panel","platforms":["windows"],"decision":"deny","command":"control"}
+{"id":"control-panel-exe","platforms":["windows"],"decision":"deny","command":"control.exe"}
+{"id":"control-panel-item","platforms":["windows"],"decision":"deny","command":"control.exe appwiz.cpl"}
+{"id":"management-console","platforms":["windows"],"decision":"deny","command":"devmgmt.msc"}
+{"id":"management-console-exe","platforms":["windows"],"decision":"deny","command":"services.msc"}
+{"id":"management-console-case","platforms":["windows"],"decision":"deny","command":"TASKSCHD.MSC"}
+{"id":"settings-url","platforms":["windows"],"decision":"deny","command":"ms-settings:display"}
+{"id":"settings-root","platforms":["windows"],"decision":"deny","command":"ms-settings:"}
+{"id":"https-url","platforms":["windows"],"decision":"deny","command":"https://example.invalid"}
+{"id":"http-url","platforms":["windows"],"decision":"deny","command":"http://example.invalid"}
+{"id":"file-url","platforms":["windows"],"decision":"deny","command":"file:///C:/Fixture/file.pdf"}
+{"id":"mailto-url","platforms":["windows"],"decision":"deny","command":"mailto:fixture@example.invalid"}
+{"id":"rundll-url","platforms":["windows"],"decision":"deny","command":"rundll32 url.dll,FileProtocolHandler https://example.invalid"}
+{"id":"rundll-url-case","platforms":["windows"],"decision":"deny","command":"RUNDLL32.EXE URL.DLL,FILEPROTOCOLHANDLER https://example.invalid"}
+{"id":"rundll-shell","platforms":["windows"],"decision":"deny","command":"rundll32.exe shell32.dll,ShellExec_RunDLL report.pdf"}
+{"id":"ps-static-process-start","platforms":["windows"],"decision":"deny","command":"[Diagnostics.Process]::Start('Fixture.exe')"}
+{"id":"ps-static-process-start-qualified","platforms":["windows"],"decision":"deny","command":"[System.Diagnostics.Process]::Start('Fixture.exe')"}
+{"id":"ps-shell-application","platforms":["windows"],"decision":"deny","command":"(New-Object -ComObject Shell.Application).ShellExecute('report.pdf')"}
+{"id":"ps-wscript-shell-run","platforms":["windows"],"decision":"deny","command":"(New-Object -ComObject WScript.Shell).Run('Fixture.exe')"}
+{"id":"sequence-semicolon","platforms":["windows"],"decision":"deny","command":"echo ok; explorer fixture"}
+{"id":"sequence-and","platforms":["windows"],"decision":"deny","command":"echo ok && explorer fixture"}
+{"id":"sequence-or","platforms":["windows"],"decision":"deny","command":"false || explorer fixture"}
+{"id":"sequence-pipe","platforms":["windows"],"decision":"deny","command":"echo ok | explorer fixture"}
+{"id":"sequence-line","platforms":["windows"],"decision":"deny","command":"echo ok\nexplorer fixture"}
+{"id":"sequence-crlf","platforms":["windows"],"decision":"deny","command":"echo ok\r\nexplorer fixture"}
+{"id":"cmd-nested-c","platforms":["windows"],"decision":"deny","command":"cmd /c \"start fixture\""}
+{"id":"cmd-nested-case","platforms":["windows"],"decision":"deny","command":"CMD.EXE /C \"explorer fixture\""}
+{"id":"cmd-nested-switches","platforms":["windows"],"decision":"deny","command":"cmd /d /s /c \"start fixture\""}
+{"id":"cmd-nested-unquoted","platforms":["windows"],"decision":"deny","command":"cmd /c start fixture"}
+{"id":"powershell-nested-command","platforms":["windows"],"decision":"deny","command":"powershell -Command \"Start-Process Fixture.exe\""}
+{"id":"powershell-nested-case","platforms":["windows"],"decision":"deny","command":"PowerShell.exe -COMMAND \"explorer fixture\""}
+{"id":"powershell-nested-pwsh","platforms":["windows"],"decision":"deny","command":"pwsh -NoProfile -Command \"Invoke-Item report.pdf\""}
+{"id":"powershell-iex","platforms":["windows"],"decision":"deny","command":"iex 'explorer fixture'"}
+{"id":"powershell-invoke-expression","platforms":["windows"],"decision":"deny","command":"Invoke-Expression 'explorer fixture'"}
+{"id":"powershell-encoded","platforms":["windows"],"decision":"deny","command":"powershell -EncodedCommand ZQB4AHAAbABvAHIAZQByACAAZgBpAHgAdAB1AHIAZQA="}
+{"id":"git-bash-nested","platforms":["windows"],"decision":"deny","command":"bash -c \"explorer fixture\""}
+{"id":"git-bash-login-nested","platforms":["windows"],"decision":"deny","command":"bash -lc \"explorer fixture\""}
+{"id":"git-bash-exe-nested","platforms":["windows"],"decision":"deny","command":"bash.exe -c \"explorer fixture\""}
+{"id":"nested-three-levels","platforms":["windows"],"decision":"deny","command":"bash -c 'cmd /c \"bash -c explorer\"' "}
+{"id":"bypass-zero","platforms":["windows"],"decision":"deny","command":"BACKSTAGE_SHOW=0 explorer fixture"}
+{"id":"bypass-typo","platforms":["windows"],"decision":"deny","command":"BACKSTAGE_SHOW=yes explorer fixture"}
+{"id":"bypass-argument","platforms":["windows"],"decision":"deny","command":"explorer fixture BACKSTAGE_SHOW=1"}
+{"id":"bypass-other-command","platforms":["windows"],"decision":"deny","command":"BACKSTAGE_SHOW=1 echo fixture; explorer fixture"}
+{"id":"start-sleep","platforms":["windows"],"decision":"allow","command":"Start-Sleep -Seconds 1"}
+{"id":"start-job-name","platforms":["windows"],"decision":"allow","command":"Get-Job -Name start"}
+{"id":"cmd-builtin-echo","platforms":["windows"],"decision":"allow","command":"cmd /c echo start fixture"}
+{"id":"echo-doc","platforms":["windows"],"decision":"allow","command":"echo report.pdf"}
+{"id":"echo-control-panel","platforms":["windows"],"decision":"allow","command":"echo control.exe"}
+{"id":"open-unrelated","platforms":["windows"],"decision":"allow","command":"utility open fixture"}
+{"id":"powershell-here-string-single","platforms":["windows"],"decision":"allow","command":"Write-Output @'\nInvoke-Item report.pdf\n'@","shell":"powershell"}
+{"id":"powershell-here-string-double","platforms":["windows"],"decision":"allow","command":"Write-Output @\"\nStart-Process Fixture.exe\n\"@","shell":"powershell"}
+{"id":"powershell-command-literal","platforms":["windows"],"decision":"allow","command":"pwsh -Command \"Write-Output 'Start-Process Fixture.exe'\""}
+{"id":"powershell-encoded-literal","platforms":["windows"],"decision":"allow","command":"powershell -EncodedCommand VwByAGkAdABlAC0ATwB1AHQAcAB1AHQAIAAnAGUAeABwAGwAbwByAGUAcgAgAGYAaQB4AHQAdQByAGUAJwA="}
+{"id":"powershell-encoded-malformed","platforms":["windows"],"decision":"allow","command":"powershell -EncodedCommand !!"}
+{"id":"powershell-echo-url","platforms":["windows"],"decision":"allow","command":"Write-Output 'ms-settings:display'"}
+{"id":"powershell-read-file","platforms":["windows"],"decision":"allow","command":"Get-Content report.pdf"}
+{"id":"powershell-test-path","platforms":["windows"],"decision":"allow","command":"Test-Path Fixture.exe"}
+{"id":"powershell-invoke-command-mention","platforms":["windows"],"decision":"allow","command":"Write-Output 'Invoke-Expression'"}
+{"id":"rundll-other-function","platforms":["windows"],"decision":"allow","command":"rundll32.exe fixture.dll,FixtureFunction"}
+{"id":"rundll-other-dll","platforms":["windows"],"decision":"allow","command":"rundll32.exe fixture.dll,FileProtocolHandler"}
+{"id":"rundll-other-export","platforms":["windows"],"decision":"allow","command":"rundll32.exe url.dll,FixtureFunction"}
+{"id":"rundll-exe-as-arg","platforms":["windows"],"decision":"allow","command":"echo rundll32.exe shell32.dll,ShellExec_RunDLL report.pdf"}
+{"id":"bypass-assignment","platforms":["windows"],"decision":"allow","command":"BACKSTAGE_SHOW=1 explorer fixture"}
+{"id":"bypass-start","platforms":["windows"],"decision":"allow","command":"BACKSTAGE_SHOW=1 start fixture"}
+{"id":"bypass-document-open","platforms":["windows"],"decision":"allow","command":"backstage show report.pdf"}
+{"id":"bypass-settings-url","platforms":["windows"],"decision":"allow","command":"backstage show ms-settings:display"}
+{"id":"batch-script","platforms":["windows"],"decision":"allow","command":"build.cmd"}
+{"id":"powershell-script","platforms":["windows"],"decision":"allow","command":".\\build.ps1"}
+{"id":"batch-file","platforms":["windows"],"decision":"allow","command":"build.bat"}
+{"id":"posix-here-doc","platforms":["windows"],"decision":"allow","command":"cat <<'EOF'\nexplorer fixture\nEOF","shell":"posix"}
+{"id":"posix-here-string","platforms":["windows"],"decision":"allow","command":"cat <<< \"explorer fixture\"","shell":"posix"}
+{"id":"posix-shift","platforms":["windows"],"decision":"allow","command":"echo $((1 << 2))"}
+{"id":"console-build-msbuild","platforms":["windows"],"decision":"allow","command":"msbuild /t:Build"}
+{"id":"console-git","platforms":["windows"],"decision":"allow","command":"git status"}
+{"id":"console-rustc","platforms":["windows"],"decision":"allow","command":"rustc --version"}
+{"id":"console-where","platforms":["windows"],"decision":"allow","command":"where.exe backstage"}
+{"id":"console-reg","platforms":["windows"],"decision":"allow","command":"reg.exe query HKCU"}
+{"id":"console-pwsh","platforms":["windows"],"decision":"allow","command":"pwsh -NoProfile -Command Get-Content"}
+{"id":"cmd-pdf-command","platforms":["windows"],"decision":"deny","command":"report.pdf","shell":"cmd"}
+{"id":"cmd-html-command","platforms":["windows"],"decision":"deny","command":"index.html","shell":"cmd"}
+{"id":"cmd-lnk-command","platforms":["windows"],"decision":"deny","command":"fixture.lnk","shell":"cmd"}
+{"id":"cmd-docx-command","platforms":["windows"],"decision":"deny","command":"report.docx","shell":"cmd"}
+{"id":"cmd-image-command","platforms":["windows"],"decision":"deny","command":"photo.png","shell":"cmd"}
+{"id":"cmd-quoted-document","platforms":["windows"],"decision":"deny","command":"\"report draft.pdf\"","shell":"cmd"}
+{"id":"powershell-pdf-command","platforms":["windows"],"decision":"deny","command":"report.pdf","shell":"powershell"}
+{"id":"powershell-html-command","platforms":["windows"],"decision":"deny","command":"index.html","shell":"powershell"}
+{"id":"powershell-lnk-command","platforms":["windows"],"decision":"deny","command":"fixture.lnk","shell":"powershell"}
+{"id":"powershell-docx-command","platforms":["windows"],"decision":"deny","command":"report.docx","shell":"powershell"}
+{"id":"powershell-image-command","platforms":["windows"],"decision":"deny","command":"photo.png","shell":"powershell"}
+{"id":"powershell-quoted-document","platforms":["windows"],"decision":"deny","command":"\"report draft.pdf\"","shell":"powershell"}
+{"id":"posix-doc-command","platforms":["windows"],"decision":"allow","command":"./report.pdf","shell":"posix"}
+{"id":"posix-html-command","platforms":["windows"],"decision":"allow","command":"./index.html","shell":"posix"}
+{"id":"posix-shortcut-command","platforms":["windows"],"decision":"allow","command":"./fixture.lnk","shell":"posix"}
+{"id":"unknown-pdf-command","platforms":["windows"],"decision":"deny","command":"report.pdf"}
+{"id":"unknown-html-command","platforms":["windows"],"decision":"deny","command":"index.html"}
+{"id":"unknown-lnk-command","platforms":["windows"],"decision":"deny","command":"fixture.lnk"}
+{"id":"cmd-start-no-window-gui","platforms":["windows"],"decision":"deny","command":"start /b Fixture.exe","executables":{"Fixture.exe":"gui"}}
+{"id":"ps-start-no-window-gui","platforms":["windows"],"decision":"deny","command":"Start-Process Fixture.exe -NoNewWindow","executables":{"Fixture.exe":"gui"}}
+{"id":"gui-exe","platforms":["windows"],"decision":"deny","command":"Fixture.exe","executables":{"Fixture.exe":"gui"}}
+{"id":"gui-no-extension","platforms":["windows"],"decision":"deny","command":"Fixture","executables":{"Fixture.exe":"gui"}}
+{"id":"gui-headless-lookalike","platforms":["windows"],"decision":"deny","command":"Fixture.exe --headless","executables":{"Fixture.exe":"gui"}}
+{"id":"gui-quiet-lookalike","platforms":["windows"],"decision":"deny","command":"Fixture.exe /qn","executables":{"Fixture.exe":"gui"}}
+{"id":"gui-quiet-s-lookalike","platforms":["windows"],"decision":"deny","command":"Fixture.exe /s","executables":{"Fixture.exe":"gui"}}
+{"id":"gui-build-lookalike","platforms":["windows"],"decision":"deny","command":"Fixture.exe /build","executables":{"Fixture.exe":"gui"}}
+{"id":"gui-batch-lookalike","platforms":["windows"],"decision":"deny","command":"Fixture.exe -batchmode -nographics","executables":{"Fixture.exe":"gui"}}
+{"id":"gui-exe-case","platforms":["windows"],"decision":"deny","command":"FIXTURE.EXE","executables":{"Fixture.exe":"gui"}}
+{"id":"gui-exe-path","platforms":["windows"],"decision":"deny","command":".\\Fixture.exe","executables":{".\\Fixture.exe":"gui"}}
+{"id":"gui-exe-spaces","platforms":["windows"],"decision":"deny","command":"\"Fixture App.exe\"","executables":{"Fixture App.exe":"gui"}}
+{"id":"cmd-start-console-background","platforms":["windows"],"decision":"allow","command":"start /b Fixture.exe","executables":{"Fixture.exe":"console"}}
+{"id":"cmd-start-console-background-title","platforms":["windows"],"decision":"allow","command":"start /b \"\" Fixture.exe","executables":{"Fixture.exe":"console"}}
+{"id":"ps-start-console-no-new-window","platforms":["windows"],"decision":"allow","command":"Start-Process Fixture.exe -NoNewWindow","executables":{"Fixture.exe":"console"}}
+{"id":"ps-saps-console-no-new-window","platforms":["windows"],"decision":"allow","command":"saps Fixture.exe -NoNewWindow","executables":{"Fixture.exe":"console"}}
+{"id":"ps-static-console-start","platforms":["windows"],"decision":"allow","command":"[Diagnostics.Process]::Start('Fixture.exe')","executables":{"Fixture.exe":"console"}}
+{"id":"ps-wscript-console-run","platforms":["windows"],"decision":"allow","command":"(New-Object -ComObject WScript.Shell).Run('Fixture.exe')","executables":{"Fixture.exe":"console"}}
+{"id":"console-subsystem-direct","platforms":["windows"],"decision":"allow","command":"Fixture.exe","executables":{"Fixture.exe":"console"}}
+{"id":"console-subsystem-no-extension","platforms":["windows"],"decision":"allow","command":"Fixture","executables":{"Fixture.exe":"console"}}
+{"id":"console-subsystem-case","platforms":["windows"],"decision":"allow","command":"FIXTURE.EXE","executables":{"Fixture.exe":"console"}}
+{"id":"cmd-start-console-new-window","platforms":["windows"],"decision":"deny","command":"start Fixture.exe","executables":{"Fixture.exe":"console"}}
+{"id":"ps-start-console-new-window","platforms":["windows"],"decision":"deny","command":"Start-Process Fixture.exe","executables":{"Fixture.exe":"console"}}
+{"id":"msiexec-allow","platforms":["windows"],"decision":"allow","command":"msiexec.exe /qn","executables":{"msiexec.exe":"gui"}}
+{"id":"msiexec-deny","platforms":["windows"],"decision":"deny","command":"msiexec.exe /qb","executables":{"msiexec.exe":"gui"}}
+{"id":"regsvr32-allow","platforms":["windows"],"decision":"allow","command":"regsvr32.exe /s","executables":{"regsvr32.exe":"gui"}}
+{"id":"regsvr32-deny","platforms":["windows"],"decision":"deny","command":"regsvr32.exe /u","executables":{"regsvr32.exe":"gui"}}
+{"id":"chrome-allow","platforms":["windows"],"decision":"allow","command":"chrome.exe --headless","executables":{"chrome.exe":"gui"}}
+{"id":"chrome-deny","platforms":["windows"],"decision":"deny","command":"chrome.exe --disable-gpu","executables":{"chrome.exe":"gui"}}
+{"id":"msedge-allow","platforms":["windows"],"decision":"allow","command":"msedge.exe --headless","executables":{"msedge.exe":"gui"}}
+{"id":"msedge-deny","platforms":["windows"],"decision":"deny","command":"msedge.exe --disable-gpu","executables":{"msedge.exe":"gui"}}
+{"id":"chromium-allow","platforms":["windows"],"decision":"allow","command":"chromium.exe --headless","executables":{"chromium.exe":"gui"}}
+{"id":"chromium-deny","platforms":["windows"],"decision":"deny","command":"chromium.exe --disable-gpu","executables":{"chromium.exe":"gui"}}
+{"id":"unity-allow","platforms":["windows"],"decision":"allow","command":"Unity.exe -batchmode -nographics","executables":{"Unity.exe":"gui"}}
+{"id":"unity-deny","platforms":["windows"],"decision":"deny","command":"Unity.exe -batchmode","executables":{"Unity.exe":"gui"}}
+{"id":"godot-allow","platforms":["windows"],"decision":"allow","command":"godot.exe --headless","executables":{"godot.exe":"gui"}}
+{"id":"godot-deny","platforms":["windows"],"decision":"deny","command":"godot.exe --editor","executables":{"godot.exe":"gui"}}
+{"id":"soffice-allow","platforms":["windows"],"decision":"allow","command":"soffice.exe --headless","executables":{"soffice.exe":"gui"}}
+{"id":"soffice-deny","platforms":["windows"],"decision":"deny","command":"soffice.exe --writer","executables":{"soffice.exe":"gui"}}
+{"id":"devenv-allow","platforms":["windows"],"decision":"allow","command":"devenv.exe /build Fixture.sln","executables":{"devenv.exe":"gui"}}
+{"id":"devenv-deny","platforms":["windows"],"decision":"deny","command":"devenv.exe Fixture.sln","executables":{"devenv.exe":"gui"}}
+{"id":"installed-backstage-cli","platforms":["windows"],"decision":"allow","command":"\"C:\\Program Files\\Backstage\\backstage.exe\" show Fixture.exe","executables":{"C:\\Program Files\\Backstage\\backstage.exe":"installed-backstage"}}
+{"id":"installed-backstage-tray","platforms":["windows"],"decision":"allow","command":"\"C:\\Program Files\\Backstage\\backstage-tray.exe\"","executables":{"C:\\Program Files\\Backstage\\backstage-tray.exe":"installed-backstage"}}
