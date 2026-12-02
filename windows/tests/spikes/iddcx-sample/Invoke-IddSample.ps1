@@ -12,6 +12,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'IddSample.Device.ps1')
 if ($env:COMPUTERNAME -ne $ExpectedComputerName -or
     [guid](Get-ItemPropertyValue -Path 'HKLM:\SOFTWARE\Microsoft\Cryptography' -Name MachineGuid) -ne $ExpectedMachineGuid) {
     throw 'The active host does not match the intended disposable guest.'
@@ -48,14 +49,6 @@ function Invoke-Native {
     param([string]$Program, [string[]]$Arguments)
     & $Program @Arguments | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "$Program exited with code $LASTEXITCODE." }
-}
-
-function Get-ExtendedTarget($instance) {
-    [BackstageE0.Native]::ActiveTargets() | Where-Object {
-        -not $_.IsCloned -and ($_.Bounds.X -ne 0 -or $_.Bounds.Y -ne 0) -and
-        $_.Bounds.Width -ge 384 -and $_.Bounds.Height -ge 384 -and
-        [BackstageE0.Native]::GetDeviceInstanceId($_.AdapterPath) -eq $instance
-    } | Select-Object -First 1
 }
 
 function Wait-Frame($window, $target, [int]$phase) {
@@ -143,7 +136,7 @@ $report = [ordered]@{
 $runId = [guid]::NewGuid().ToString('N')
 $runDirectory = Join-Path $env:ProgramData "Backstage-E0-IddCx-$runId"
 $reportPath = Join-Path $runDirectory 'result.json'
-$device = $window = $cert = $published = $firstFrame = $null
+$device = $window = $cert = $published = $firstFrame = $ownedInstance = $null
 $captureOn = $debugCtrlOn = $false
 try {
     if (Test-Path -LiteralPath $captureKey) { throw 'Existing IddCx frame capture configuration. Start from a clean test guest.' }
@@ -158,6 +151,7 @@ try {
         $_.HardwareID -icontains 'IddSampleDriver' -or $_.HardwareID -icontains 'ROOT\IddSampleDriver'
     })
     if ($present.Count) { throw 'A previous Microsoft sample device is present.' }
+    $previousInstances = @(Get-SamplePnpInstances | Select-Object -ExpandProperty InstanceId)
 
     $report.baselineTargets = @([BackstageE0.Native]::ActiveTargets())
     if ($report.baselineTargets.Count -ne 1 -or $report.baselineTargets[0].BaseTechnology -in 15, 16, 17) {
@@ -229,15 +223,18 @@ try {
 
     $report.phase = 'enumerate'
     $device = [BackstageE0.SampleDevice]::new()
-    $report.device = $device.InstanceId
-    Write-Host "Enumerated $($device.InstanceId)"
+    Assert-NewSamplePnpInstance -InstanceId $device.InstanceId -PreviousInstances $previousInstances
+    $ownedInstance = $device.InstanceId
+    $report.device = $ownedInstance
+    $report | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $reportPath -Encoding UTF8
+    Write-Host "Enumerated $ownedInstance"
     $deadline = [DateTime]::UtcNow.AddSeconds($DisplayWaitSeconds)
     do {
-        $target = Get-ExtendedTarget $device.InstanceId
+        $report.activeTargets = @([BackstageE0.Native]::ActiveTargets())
+        $target = Get-OnlyExtendedSampleTarget -InstanceId $ownedInstance -Targets $report.activeTargets
         if ($target) { break }
         Start-Sleep -Milliseconds 500
     } while ([DateTime]::UtcNow -lt $deadline)
-    $report.activeTargets = @([BackstageE0.Native]::ActiveTargets())
     $report.pnp = @(Get-PnpDevice -InstanceId $device.InstanceId |
         Select-Object InstanceId, Status, Class, FriendlyName)
     $driverInf = Get-PnpDeviceProperty -InstanceId $device.InstanceId -KeyName DEVPKEY_Device_DriverInfPath
@@ -247,7 +244,7 @@ try {
         throw "Sample devnode did not start with $published. Active INF $($driverInf.Data), problem $($problem.Data)."
     }
     if (-not $target) {
-        throw 'No active, extended, non-primary path matched the sample device. Check Display Settings topology.'
+        throw 'The sample needs exactly one active target, extended and non-primary. Check Display Settings topology.'
     }
     $report.target = $target
     if ($report.activeTargets | Where-Object {
@@ -259,13 +256,11 @@ try {
     $report.phase = 'capture'
     $window = [BackstageE0.PatternWindow]::new($target.Bounds)
     $window.Show()
+    Assert-SampleTargetUnchanged -Target $target -InstanceId $ownedInstance
     $firstFrame = Wait-Frame $window $target 0
-    $currentTarget = Get-ExtendedTarget $device.InstanceId
-    if (-not $currentTarget -or $currentTarget.AdapterLuid -ne $target.AdapterLuid -or
-        $currentTarget.TargetId -ne $target.TargetId -or $currentTarget.Bounds -ne $target.Bounds) {
-        throw 'Sample target changed during the frame check.'
-    }
+    Assert-SampleTargetUnchanged -Target $target -InstanceId $ownedInstance
     $secondFrame = Wait-Frame $window $target 1
+    Assert-SampleTargetUnchanged -Target $target -InstanceId $ownedInstance
     if ($firstFrame.sha256 -eq $secondFrame.sha256) { throw 'The two pattern frames have the same digest.' }
     $frameFiles = (Join-Path $captureDirectory $firstFrame.filename), (Join-Path $captureDirectory $secondFrame.filename)
     Move-Item -LiteralPath $frameFiles -Destination $runDirectory
@@ -290,16 +285,12 @@ try {
         catch { $report.cleanupErrors += $_.Exception.Message }
     }
     if ($device) {
-        try {
-            $device.Dispose()
-            $deadline = [DateTime]::UtcNow.AddSeconds(15)
-            do {
-                $remaining = Get-PnpDevice -PresentOnly -InstanceId $device.InstanceId -ErrorAction SilentlyContinue
-                if (-not $remaining) { break }
-                Start-Sleep -Milliseconds 250
-            } while ([DateTime]::UtcNow -lt $deadline)
-            if ($remaining) { throw "The sample device is still present: $($device.InstanceId)" }
-        } catch { $report.cleanupErrors += $_.Exception.Message }
+        try { $device.Dispose() }
+        catch { $report.cleanupErrors += $_.Exception.Message }
+    }
+    if ($ownedInstance) {
+        try { Remove-SamplePnpInstance -InstanceId $ownedInstance }
+        catch { $report.cleanupErrors += $_.Exception.Message }
     }
     if ($published -match '^oem\d+\.inf$') {
         try {
@@ -321,6 +312,10 @@ try {
                 }
             } catch { $report.cleanupErrors += $_.Exception.Message }
         }
+    }
+    if ($ownedInstance) {
+        try { Wait-RestoredDisplayTopology -Baseline $report.baselineTargets -Report $report }
+        catch { $report.cleanupErrors += $_.Exception.Message }
     }
     if ($report.cleanupErrors.Count) {
         $report.ok = $false
