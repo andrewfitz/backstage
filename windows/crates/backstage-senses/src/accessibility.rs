@@ -16,6 +16,7 @@ pub(super) fn execute(
     scene: &Scene,
     pid: u32,
     cancellation: &dyn Cancellation,
+    may_post_menu: &dyn Fn(&Window) -> bool,
 ) -> BackendResult<Value> {
     cancellation.check()?;
     let authorized = |window: &Window| !cancellation.is_cancelled() && scene.check(window);
@@ -84,8 +85,9 @@ pub(super) fn execute(
         "wait" => wait(uia, args, scene, &authorized, cancellation),
         "menu" => {
             let window = window_by_selector(&scene.windows, "0")?;
+            let post_authorized = |window: &Window| authorized(window) && may_post_menu(window);
             let delivery = uia
-                .menu(window, &authorized, argument(args, 0)?)
+                .menu_with_post_authority(window, &authorized, &post_authorized, argument(args, 0)?)
                 .map_err(ui_error)?;
             Ok(match delivery {
                 Delivery::Confirmed => input(),
