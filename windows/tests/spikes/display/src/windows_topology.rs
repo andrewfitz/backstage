@@ -493,6 +493,46 @@ pub struct Placement {
     pub saved_before_write: Snapshot,
 }
 
+/// Move only the trial's leased source. Windows removes that source when the
+/// protected trial releases the lease, after which both original snapshots are
+/// independently checked by the installer and trial controller.
+#[cfg(feature = "e3-probe")]
+pub(crate) fn temporary_wider_e3_edge(
+    instance: &str,
+    initial: &Snapshot,
+    initial_saved: &Snapshot,
+) -> Result<(Snapshot, Snapshot, Snapshot, Snapshot)> {
+    use crate::topology::{DIAGNOSTIC_LEASE, wider_e3_edge};
+
+    let _lock = crate::run::ExperimentLock::topology_write()?;
+    Session::read()?.require_console()?;
+    let mut config = Config::active()?;
+    let active_before = config.snapshot()?;
+    let saved_before = Config::saved()?.snapshot()?;
+    active_before.check_originals(initial, instance)?;
+    saved_before.check_originals(initial_saved, instance)?;
+    let expected = wider_e3_edge(&active_before, instance)?;
+    let owned = active_before.layout_target(instance)?;
+    config.move_source(owned, (DIAGNOSTIC_LEASE.x, DIAGNOSTIC_LEASE.y))?;
+    status(config.set(SDC_VALIDATE)).context("Validate the temporary E3 diagnostic source")?;
+    Session::read()?.require_console()?;
+    ensure!(
+        Config::active()?.snapshot()? == active_before
+            && Config::saved()?.snapshot()? == saved_before,
+        "Active or saved topology changed before the exact diagnostic write"
+    );
+    status(config.set(SDC_APPLY)).context("Apply only the temporary E3 diagnostic source")?;
+    let active_after = Config::active()?.snapshot()?;
+    let saved_after = Config::saved()?.snapshot()?;
+    ensure!(
+        active_after == expected && saved_after == saved_before,
+        "Diagnostic topology readback changed an unrelated or saved path"
+    );
+    verified_monitor(active_after.layout_target(instance)?)?;
+    Session::read()?.require_console()?;
+    Ok((active_before, active_after, saved_before, saved_after))
+}
+
 pub fn place_smallest_edge(
     before: &Snapshot,
     saved_baseline: &Snapshot,

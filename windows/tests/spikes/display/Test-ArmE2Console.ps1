@@ -23,6 +23,9 @@ function Invoke-LoggedProbe([string]$Name, [string]$Program, [string[]]$ProbeArg
 }
 
 function Get-Content([string]$LiteralPath) {
+    if ((Split-Path -Leaf $LiteralPath) -eq 'result.json' -and $config.e3Cursor) {
+        return ($e3Result | ConvertTo-Json -Compress)
+    }
     if ((Split-Path -Leaf $LiteralPath) -ne 'discover.stdout.txt') {
         throw "Unexpected evidence read: $LiteralPath"
     }
@@ -49,7 +52,7 @@ $contract = 'contract'
 $pins = @('computer', 'guid', 'mac')
 $out = '.'
 $result = @{}
-$config = [pscustomobject]@{ firstPartyE1 = $false }
+$config = [pscustomobject]@{ firstPartyE1 = $false; firstPartyE1Doctor = $false; e3Cursor = $null }
 foreach ($failure in 'probe', 'completion', 'baseline') {
     $calls = [Collections.Generic.List[string]]::new()
     $message = $null
@@ -60,6 +63,46 @@ foreach ($failure in 'probe', 'completion', 'baseline') {
     }
 }
 Write-Output 'ARM E2 stops after a probe, completion or topology failure.'
+
+$calls = [Collections.Generic.List[string]]::new()
+$config.firstPartyE1Doctor = $true
+$config.e3Cursor = [pscustomobject]@{ calibrationMode = 'lease-edge-64-guarded-reset' }
+$message = $null
+try { Invoke-Exercise }
+catch { $message = $_.Exception.Message }
+if ($message -ne 'FirstPartyE1Doctor requires FirstPartyE1.' -or $calls.Count) {
+    throw 'Doctor selection without E1 reached the fixture launcher.'
+}
+$config.firstPartyE1 = $true
+$message = $null
+try { Invoke-Exercise }
+catch { $message = $_.Exception.Message }
+if ($message -ne 'Select only one protected first-party E1 or E3 exercise.' -or $calls.Count) {
+    throw 'Combined E1 and E3 selection reached the fixture launcher.'
+}
+
+function Get-Item([string]$LiteralPath) {
+    if ((Split-Path -Leaf $LiteralPath) -ne 'result.json') { throw 'Unexpected E3 evidence path.' }
+    [pscustomobject]@{ Length = 256; Attributes = [IO.FileAttributes]::Normal }
+}
+$config = [pscustomobject]@{
+    firstPartyE1 = $false; firstPartyE1Doctor = $false; output = '.'
+    e3Cursor = [pscustomobject]@{
+        archiveSha256 = 'worker-pin'; stage = '.'; python = 'python.exe'; config = 'e3.json'
+        calibrationMode = 'lease-edge-64-guarded-reset'
+    }
+}
+$e3Result = @{
+    calibrationMode = 'lease-edge-64-guarded-reset'; diagnosticComplete = $true
+    cursorResetVerified = $true; guardCommissioned = $true; inverseAttempted = $false
+    inverseExact = $null; calibrated = $false; cleanupVerified = $true
+}
+Invoke-Exercise
+if (($calls -join ',') -ne 'discover,control-contract,e3-cursor' -or
+    $result.e3Cursor.archiveSha256 -ne 'worker-pin' -or $result.e3Cursor.measurement.calibrated) {
+    throw 'The optional E3 exercise did not stay distinct from E1, E2 or inverse calibration.'
+}
+Write-Output 'ARM E3 mode is exclusive and emits its own protected exercise result.'
 
 # Exercise the elevated runner's actual task lifecycle and cleanup gate
 # without registering tasks or changing PnP state.

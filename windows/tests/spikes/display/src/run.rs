@@ -37,14 +37,24 @@ pub(crate) fn emit(event: &str, data: Value) -> Result<()> {
     Ok(())
 }
 
-struct ExperimentLock {
+pub(crate) struct ExperimentLock {
     handle: Handle,
 }
 
 impl ExperimentLock {
     fn acquire() -> Result<Self> {
-        let handle =
-            Handle(unsafe { CreateMutexW(None, false, w!("Local\\BackstageDisplayProbeE2"))? });
+        Self::named(w!("Local\\BackstageDisplayProbeE2"))
+    }
+
+    #[cfg(feature = "e3-probe")]
+    pub(crate) fn topology_write() -> Result<Self> {
+        Self::named(w!(
+            r"Local\BackstageDisplay-75af3b33-656e-4d8b-b70a-2b58b93ebb38"
+        ))
+    }
+
+    fn named(name: windows::core::PCWSTR) -> Result<Self> {
+        let handle = Handle(unsafe { CreateMutexW(None, false, name)? });
         let status = unsafe { WaitForSingleObject(handle.0, 0) };
         ensure!(
             status == WAIT_OBJECT_0 || status == WAIT_ABANDONED,

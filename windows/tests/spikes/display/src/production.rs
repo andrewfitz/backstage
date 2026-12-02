@@ -617,7 +617,33 @@ mod native {
             ensure!(all_free(trial.inspector)?, "Driver slot ownership changed");
             primary.ensure(1, trial.mode)?;
             wait_until(DISPLAY_WAIT, || trial.topology.verify(driver, &[1]))?;
-            let placed = trial.topology.place(driver, &[1], Some(&baseline))?;
+            let (placed, diagnostic_saved) = if case.wider_diagnostic() {
+                use crate::topology::{DIAGNOSTIC_CONSOLE, DIAGNOSTIC_LEASE};
+                use crate::windows_topology::temporary_wider_e3_edge;
+                ensure!(
+                    primary.owned_mode(1)? == Some(trial.mode),
+                    "The exact diagnostic slot lease changed before placement"
+                );
+                let (active_before, active_after, saved_before, saved_after) =
+                    temporary_wider_e3_edge(
+                        driver.instance_id(),
+                        trial.initial,
+                        trial.initial_saved,
+                    )?;
+                let layout = trial.topology.verify(driver, &[1])?;
+                emit(
+                    "diagnostic-edge-placement",
+                    json!({
+                        "sharedEdgePixels":64, "persisted":false,
+                        "primaryBounds":DIAGNOSTIC_CONSOLE, "slotBounds":DIAGNOSTIC_LEASE,
+                        "activeBefore":active_before, "activeAfter":active_after,
+                        "savedBefore":saved_before, "savedAfter":saved_after,
+                    }),
+                )?;
+                (layout, Some(saved_after))
+            } else {
+                (trial.topology.place(driver, &[1], Some(&baseline))?, None)
+            };
             let bounds = placed.bounds(1).context("Missing leased slot bounds")?;
             let current = snapshot()?;
             let path = current.layout_target(driver.instance_id())?.clone();
@@ -635,6 +661,12 @@ mod native {
             let verify = || {
                 require_console(trial.inspector)?;
                 trial.check_originals()?;
+                if let Some(saved) = &diagnostic_saved {
+                    ensure!(
+                        Config::saved()?.snapshot()? == *saved,
+                        "Saved topology changed during the temporary wider-edge diagnostic"
+                    );
+                }
                 ensure!(
                     trial.topology.verify(driver, &[1])? == placed
                         && snapshot()?.layout_target(driver.instance_id())? == &path

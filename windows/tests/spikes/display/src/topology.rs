@@ -149,6 +149,49 @@ impl Snapshot {
     }
 }
 
+#[cfg(any(test, all(windows, feature = "e3-probe")))]
+pub(crate) const DIAGNOSTIC_CONSOLE: Rect = Rect {
+    x: 0,
+    y: 0,
+    width: 1024,
+    height: 768,
+};
+
+#[cfg(any(test, all(windows, feature = "e3-probe")))]
+pub(crate) const DIAGNOSTIC_LEASE: Rect = Rect {
+    x: -1920,
+    y: -1016,
+    width: 1920,
+    height: 1080,
+};
+
+#[cfg(any(test, all(windows, feature = "e3-probe")))]
+pub(crate) fn wider_e3_edge(before: &Snapshot, instance: &str) -> Result<Snapshot> {
+    let hidden = before.layout_target(instance)?;
+    let originals = before.originals(instance);
+    ensure!(
+        originals.len() == 1
+            && originals[0].bounds == DIAGNOSTIC_CONSOLE
+            && (hidden.bounds.width, hidden.bounds.height)
+                == (DIAGNOSTIC_LEASE.width, DIAGNOSTIC_LEASE.height)
+            && DIAGNOSTIC_CONSOLE.shared_edge(DIAGNOSTIC_LEASE) == 64
+            && !DIAGNOSTIC_CONSOLE.overlaps(DIAGNOSTIC_LEASE),
+        "The exact one-lease E3 diagnostic geometry is unavailable"
+    );
+    let mut expected = before.clone();
+    let path = expected
+        .paths
+        .iter_mut()
+        .find(|path| **path == *hidden)
+        .ok_or_else(|| anyhow::anyhow!("Selected diagnostic target vanished"))?;
+    path.bounds = DIAGNOSTIC_LEASE;
+    ensure!(
+        expected.layout_target(instance)?.bounds == DIAGNOSTIC_LEASE,
+        "The diagnostic E3 lease is not independently extended"
+    );
+    Ok(expected)
+}
+
 // Try both ends of every original edge at each length. Touching other edges is
 // allowed. The hidden rectangle may never intersect an original desktop area.
 pub fn candidates(hidden: Rect, originals: &[&Path], shared: u32) -> Vec<(i32, i32)> {
@@ -223,6 +266,29 @@ mod tests {
             },
             mode: serde_json::json!({"refresh":[60, 1]}),
         }
+    }
+
+    #[test]
+    fn wider_cursor_diagnostic_moves_only_the_owned_source() {
+        let mut console = path("console", 1, 1, 0, 0);
+        console.bounds = DIAGNOSTIC_CONSOLE;
+        let mut leased = path("pin", 2, 2, 1024, 0);
+        leased.bounds.width = 1920;
+        leased.bounds.height = 1080;
+        let mut before = Snapshot {
+            paths: vec![console.clone(), leased.clone()],
+        };
+        let result = wider_e3_edge(&before, "pin").unwrap();
+        assert_eq!(DIAGNOSTIC_CONSOLE.shared_edge(DIAGNOSTIC_LEASE), 64);
+        assert_eq!(result.paths[0], console);
+        leased.bounds = DIAGNOSTIC_LEASE;
+        assert_eq!(result.paths[1], leased);
+
+        before.paths[0].bounds.width += 1;
+        assert!(wider_e3_edge(&before, "pin").is_err());
+        before.paths[0].bounds = DIAGNOSTIC_CONSOLE;
+        before.paths[1].source = console.source;
+        assert!(wider_e3_edge(&before, "pin").is_err());
     }
 
     #[test]

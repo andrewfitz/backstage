@@ -20,9 +20,13 @@ def require(value, message):
         raise ValueError(message)
 
 
+def canonical(record):
+    return json.dumps(record, sort_keys=True, separators=(",", ":"))
+
+
 def signature(key, domain, record):
     body = {field: value for field, value in record.items() if field != "signature"}
-    payload = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("ascii")
+    payload = canonical(body).encode("ascii")
     return hmac.new(key, domain + b"\0" + payload, hashlib.sha256).hexdigest()
 
 
@@ -47,6 +51,7 @@ def private_path(path, directory):
 def read_request(args, name):
     private_path(args.seal_key, False)
     private_path(args.claims, True)
+    private_path(args.receipts, True)
     key = bytes.fromhex(args.seal_key.read_text().strip())
     require(len(key) == 32, "the commissioning key must be 256 bits")
     with args.request.open("rb") as source:
@@ -64,21 +69,31 @@ def read_request(args, name):
     return key, request
 
 
-def approved_move(request, mice):
-    move = request["approvedMove"]
-    require(isinstance(move, list) and len(move) == 2, "expected one native pointer vector")
-    kind = move[0]["type"]
-    require(kind in ("abs", "rel") and any(device["absolute"] == (kind == "abs") for device in mice),
-            "QEMU has no pointer device matching the requested movement kind")
-    for event, axis in zip(move, ("x", "y"), strict=True):
-        require(set(event) == {"type", "data"} and event["type"] == kind
-                and set(event["data"]) == {"axis", "value"} and event["data"]["axis"] == axis,
-                "invalid authenticated pointer vector")
-        value = event["data"]["value"]
-        require(type(value) is int and (0 <= value <= 0x7FFF if kind == "abs" else -2000 <= value <= 2000),
-                "pointer movement is outside the commissioning bounds")
-    require(kind == "abs" or any(event["data"]["value"] for event in move),
-            "empty relative movement")
+def approved_move(args, name, request, mice):
+    private_path(args.motion_pin, False)
+    with args.motion_pin.open("rb") as source:
+        policy = json.loads(source.read(4097))
+        require(source.tell() <= 4096, "oversized host motion pin")
+    require(set(policy) == {"uuid", "name", "launcherPid", "runNonce", "crossDelta"}
+            and UUID(policy["uuid"]) == args.uuid and policy["name"] == name
+            and type(policy["launcherPid"]) is int and policy["launcherPid"] == args.pid
+            and policy["runNonce"] == request["runNonce"],
+            "host motion policy does not identify the exact launcher and commissioning run")
+    delta = policy["crossDelta"]
+    require(type(delta) is list and len(delta) == 2
+            and all(type(v) is int and -1 <= v <= 1 for v in delta)
+            and sum(abs(v) for v in delta) == 1, "expected a one-unit cardinal host motion pin")
+    if request["action"] == "focus-sink":
+        require("approvedMove" not in request, "focus confirmation must not request pointer motion")
+        return None
+    relative = [device for device in mice if device["absolute"] is False]
+    require(len(relative) == 1 and relative[0]["name"] == "QEMU HID Mouse",
+            "expected exactly one QEMU relative HID mouse")
+    direction = -1 if request["action"] == "return-origin" else 1
+    move = [{"type": "rel", "data": {"axis": axis, "value": direction * value}}
+            for axis, value in zip(("x", "y"), delta, strict=True)]
+    require(canonical(request["approvedMove"]) == canonical(move),
+            "authenticated guest movement differs from the independent host pin")
     return move
 
 
@@ -170,15 +185,17 @@ def main():
     parser.add_argument("--request", type=Path, help="authenticate and claim one live guest request")
     parser.add_argument("--seal-key", type=Path)
     parser.add_argument("--claims", type=Path)
+    parser.add_argument("--motion-pin", type=Path)
+    parser.add_argument("--receipts", type=Path)
     parser.add_argument("--acknowledge-focused-sink", action="store_true",
                         help="acknowledge manual restoration to the exact owned sink without QMP input")
     args = parser.parse_args()
     try:
         name, dev, inode = prove_local(args)
-        require((args.request is None and args.seal_key is None and args.claims is None
-                 and not args.acknowledge_focused_sink)
-                or (args.request is not None and args.seal_key is not None and args.claims is not None),
-                "live request dispatch requires the private key and claims directory")
+        dispatch_options = (args.request, args.seal_key, args.claims, args.motion_pin, args.receipts)
+        require((not any(dispatch_options) and not args.acknowledge_focused_sink)
+                or all(dispatch_options),
+                "live request dispatch requires the private key, motion pin, claims and receipts")
         key, request = read_request(args, name) if args.request is not None else (None, None)
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
             connection.settimeout(3)
@@ -203,20 +220,25 @@ def main():
                     focus = request["action"] == "focus-sink"
                     require(focus == args.acknowledge_focused_sink,
                             "the owned focus confirmation must be explicitly acknowledged")
-                    events = None if focus else approved_move(request, mice)
+                    events = approved_move(args, name, request, mice)
                     require(prove_local(args) == (name, dev, inode), "QMP scope changed")
                     timely(request)
                     claim_request(args.claims, request)
-                    timely(request)
-                    dispatched = time.time_ns()
-                    start = time.monotonic_ns()
-                    reply = None if focus else monitor.request("input-send-event", {"events": events})
-                    result.update(move=events, hostMonotonicNs=[start, time.monotonic_ns()],
-                                  qmpReply=reply, action=request["action"],
-                                  runNonce=request["runNonce"], requestId=request["requestId"],
-                                  requestSignature=request["signature"], dispatchedUnixNs=dispatched,
-                                  success=True)
-                    result["signature"] = signature(key, b"receipt", result)
+                    output_path = args.receipts / f'{request["runNonce"]}-{request["action"]}.json'
+                    with output_path.open("x", encoding="ascii") as receipt:
+                        timely(request)
+                        dispatched = time.time_ns()
+                        start = time.monotonic_ns()
+                        reply = None if focus else monitor.request("input-send-event", {"events": events})
+                        result.update(move=events, hostMonotonicNs=[start, time.monotonic_ns()],
+                                      qmpReply=reply, action=request["action"],
+                                      runNonce=request["runNonce"], requestId=request["requestId"],
+                                      requestSignature=request["signature"], dispatchedUnixNs=dispatched,
+                                      success=True)
+                        result["signature"] = signature(key, b"receipt", result)
+                        receipt.write(json.dumps(result, sort_keys=True) + "\n")
+                        receipt.flush()
+                        os.fsync(receipt.fileno())
         print(json.dumps(result, sort_keys=True))
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"E3 QMP: {error}\n")

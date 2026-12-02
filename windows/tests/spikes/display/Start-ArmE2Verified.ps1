@@ -19,12 +19,29 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^(?:[0-9a-f]{12}|(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2})$')][string]$ExpectedMacAddress,
     [ValidateRange(45, 1200)][int]$TaskWaitSeconds = 420,
     [switch]$FirstPartyE1,
-    [switch]$FirstPartyE1Doctor
+    [switch]$FirstPartyE1Doctor,
+    [switch]$E3Cursor,
+    [string]$E3Archive,
+    [guid]$E3VmUuid,
+    [string]$E3QemuName,
+    [int]$E3LauncherPid,
+    [string]$E3SealKey,
+    [int[]]$E3CrossDelta,
+    [int[]]$E3FocusOrigin,
+    [int[]]$E3PrimaryBounds,
+    [int[]]$E3SlotBounds,
+    [ValidateSet('same-output', 'lease-edge', 'lease-edge-setup', 'lease-edge-guarded-reset', 'lease-edge-64-guarded-reset')][string]$E3CalibrationMode,
+    [int[]]$E3ExpectedDisplacement,
+    [int]$E3MaximumPhysicalDelta
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if ($FirstPartyE1Doctor -and -not $FirstPartyE1) { throw 'FirstPartyE1Doctor requires FirstPartyE1.' }
+if ($FirstPartyE1 -and $E3Cursor) { throw 'Select only one protected first-party E1 or E3 exercise.' }
+if (-not $E3Cursor -and @($PSBoundParameters.Keys | Where-Object { $_ -like 'E3*' -and $_ -ne 'E3Cursor' }).Count) {
+    throw 'E3 pins require the separate E3Cursor exercise.'
+}
 $doctorPins = [ordered]@{
     'backstage.exe' = 'a7721266f6d9b25b1f8f566ef60f5ec0e7e54f84718ff2db3f24decc3a927d35'
     'backstage-tray.exe' = 'ac99b96e444af0534e5edc0a0b940a9060109b4eb9d67f485de3103391bd437f'
@@ -164,36 +181,171 @@ if ((Test-Path -LiteralPath $run.FullName) -or (Test-Path -LiteralPath $bundle))
 $archiveNames = @('Invoke-ArmE2.ps1', 'Run-ArmE2Console.ps1', 'IddSample.Native.cs',
     'backstage-display-probe.exe', 'control-contract.exe', 'BackstageDisplay.inf', 'BackstageDisplay.dll')
 if ($FirstPartyE1Doctor) { $archiveNames += @($doctorPins.Keys) }
-$archivePath = (Resolve-Path -LiteralPath $Archive).ProviderPath
-$zipFile = [IO.File]::OpenRead($archivePath)
-try { $archiveBytes = Read-BoundedBytes $zipFile (96MB) }
-finally { $zipFile.Dispose() }
-if ((Get-Sha256 $archiveBytes) -ine $ArchiveSha256) { throw 'Archive failed the host SHA-256 pin.' }
-
 Add-Type -AssemblyName System.IO.Compression
-$zipStream = [IO.MemoryStream]::new($archiveBytes, $false)
-$zip = [IO.Compression.ZipArchive]::new($zipStream, [IO.Compression.ZipArchiveMode]::Read)
-try {
-    if ($zip.Entries.Count -ne $archiveNames.Count) { throw 'Unexpected number of archive entries.' }
-    $payload = @{}
-    $pins = @{}
-    foreach ($entry in $zip.Entries) {
-        if ($entry.FullName -cnotin $archiveNames -or $payload.ContainsKey($entry.FullName) -or
-            $entry.Length -le 0 -or $entry.Length -gt 32MB) {
-            throw 'Unexpected, duplicate or oversized archive entry.'
+function Read-PinnedArchive([string]$Path, [string]$Hash, [string[]]$Names) {
+    $archivePath = (Resolve-Path -LiteralPath $Path).ProviderPath
+    $zipFile = [IO.File]::OpenRead($archivePath)
+    try { $archiveBytes = Read-BoundedBytes $zipFile (96MB) }
+    finally { $zipFile.Dispose() }
+    if ((Get-Sha256 $archiveBytes) -ine $Hash) { throw 'Archive failed its SHA-256 pin.' }
+    $zipStream = [IO.MemoryStream]::new($archiveBytes, $false)
+    $zip = [IO.Compression.ZipArchive]::new($zipStream, [IO.Compression.ZipArchiveMode]::Read)
+    try {
+        if ($zip.Entries.Count -ne $Names.Count) { throw 'Unexpected number of archive entries.' }
+        $payload = @{}
+        $pins = @{}
+        foreach ($entry in $zip.Entries) {
+            if ($entry.FullName -cnotin $Names -or $payload.ContainsKey($entry.FullName) -or
+                $entry.Length -le 0 -or $entry.Length -gt 32MB) {
+                throw 'Unexpected, duplicate or oversized archive entry.'
+            }
+            $stream = $entry.Open()
+            try { $bytes = Read-BoundedBytes $stream $entry.Length }
+            finally { $stream.Dispose() }
+            if ($bytes.Length -ne $entry.Length) { throw 'Archive entry length mismatch.' }
+            $payload[$entry.FullName] = $bytes
+            $pins[$entry.FullName] = Get-Sha256 $bytes
         }
-        $stream = $entry.Open()
-        try { $bytes = Read-BoundedBytes $stream $entry.Length }
-        finally { $stream.Dispose() }
-        if ($bytes.Length -ne $entry.Length) { throw 'Archive entry length mismatch.' }
-        $payload[$entry.FullName] = $bytes
-        $pins[$entry.FullName] = Get-Sha256 $bytes
-        if ($FirstPartyE1Doctor -and $doctorPins.Contains($entry.FullName) -and
-            $pins[$entry.FullName] -ine $doctorPins[$entry.FullName]) {
-            throw "Doctor executable did not match the sealed 99e0d9b ARM64 pin: $($entry.FullName)."
+        return @{ payload = $payload; pins = $pins }
+    } finally { $zip.Dispose(); $zipStream.Dispose() }
+}
+
+function Assert-PinnedRuntime([string]$Runtime, [string]$ManifestHash) {
+    $root = [IO.DirectoryInfo]::new($Runtime)
+    $directories = [Collections.Generic.Stack[IO.DirectoryInfo]]::new()
+    for ($ancestor = $root; $ancestor; $ancestor = $ancestor.Parent) { $directories.Push($ancestor) }
+    while ($directories.Count) {
+        $ancestor = $directories.Pop()
+        Assert-TrustedDirectory $ancestor ($null -eq $ancestor.Parent)
+    }
+    $manifest = Join-Path $root.FullName 'BUNDLE-SHA256SUMS'
+    Assert-TrustedFile $manifest
+    if ((Get-FileHash -LiteralPath $manifest).Hash -ine $ManifestHash) {
+        throw 'Recovered Python runtime manifest differs from the approved native package.'
+    }
+    $files = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $folders = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($line in (Get-Content -LiteralPath $manifest)) {
+        if ($line -cnotmatch '^([0-9a-f]{64})  ([A-Za-z0-9_-][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*)$') {
+            throw 'Malformed native Python manifest entry.'
+        }
+        $hash = $Matches[1]
+        $relative = $Matches[2]
+        $parts = $relative.Split('/')
+        if ($relative -ieq 'BUNDLE-SHA256SUMS' -or $files.ContainsKey($relative) -or
+            @($parts | Where-Object { $_.EndsWith('.') }).Count) {
+            throw 'Invalid or duplicate native Python manifest entry.'
+        }
+        $files.Add($relative, $hash)
+        for ($index = $relative.LastIndexOf('/'); $index -gt 0; $index = $parent.LastIndexOf('/')) {
+            $parent = $relative.Substring(0, $index)
+            [void]$folders.Add($parent)
         }
     }
-} finally { $zip.Dispose(); $zipStream.Dispose() }
+    if (!$files.ContainsKey('python.exe') -or !$files.ContainsKey('python315._pth')) {
+        throw 'Native Python runtime pins are incomplete.'
+    }
+
+    $directories.Push($root)
+    while ($directories.Count) {
+        foreach ($item in (Get-ChildItem -LiteralPath $directories.Pop().FullName -Force)) {
+            $relative = $item.FullName.Substring($root.FullName.Length + 1).Replace('\', '/')
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw "Native Python runtime contains a reparse point: $relative."
+            }
+            if ($item.PSIsContainer) {
+                if (!$folders.Remove($relative)) { throw "Unexpected native Python directory: $relative." }
+                Assert-TrustedDirectory ([IO.DirectoryInfo]$item) $false
+                $directories.Push($item)
+            } elseif ($relative -ine 'BUNDLE-SHA256SUMS') {
+                if (!$files.ContainsKey($relative)) { throw "Unexpected native Python file: $relative." }
+                Assert-TrustedFile $item.FullName
+                if ((Get-FileHash -LiteralPath $item.FullName).Hash -ine $files[$relative]) {
+                    throw "Native Python file differs from its approved hash: $relative."
+                }
+                [void]$files.Remove($relative)
+            }
+        }
+    }
+    if ($files.Count -or $folders.Count) { throw 'Native Python runtime is missing manifest members.' }
+}
+
+$main = Read-PinnedArchive $Archive $ArchiveSha256 $archiveNames
+if ($FirstPartyE1Doctor) {
+    foreach ($name in $doctorPins.Keys) {
+        if ($main.pins[$name] -ine $doctorPins[$name]) {
+            throw "Doctor executable did not match the sealed 99e0d9b ARM64 pin: $name."
+        }
+    }
+}
+$e3 = $null
+$wideEdge = $E3CalibrationMode -ceq 'lease-edge-64-guarded-reset'
+$ownedSetup = $wideEdge -or $E3CalibrationMode -cin @('lease-edge-setup', 'lease-edge-guarded-reset')
+if (($E3CalibrationMode -and !$E3Cursor) -or
+    ($E3ExpectedDisplacement -and $E3CalibrationMode -cne 'lease-edge') -or
+    ($E3MaximumPhysicalDelta -and !$ownedSetup)) {
+    throw 'A separately pinned E3 calibration exercise is required for these inputs.'
+}
+if ($E3Cursor) {
+    $maxRawStep = if ($E3CalibrationMode) { 16 } else { 1 }
+    if (!$E3Archive -or $E3VmUuid -eq [guid]::Empty -or $E3LauncherPid -le 0 -or
+        $E3QemuName -cnotmatch '^backstage-e3-[0-9a-f]{12}$' -or
+        $E3SealKey -cnotmatch '^[0-9a-f]{64}$' -or $E3SealKey -eq ('0' * 64) -or
+        @($E3CrossDelta).Count -ne 2 -or @($E3CrossDelta | Where-Object { $_ -ne 0 }).Count -ne 1 -or
+        ($E3CrossDelta | Where-Object { [Math]::Abs([long]$_) -gt $maxRawStep }) -or
+        @($E3FocusOrigin).Count -ne 2 -or @($E3PrimaryBounds).Count -ne 4 -or
+        @($E3SlotBounds).Count -ne 4 -or $E3PrimaryBounds[2] -le 0 -or $E3PrimaryBounds[3] -le 0 -or
+        $E3SlotBounds[2] -ne 1920 -or $E3SlotBounds[3] -ne 1080 -or
+        $TaskWaitSeconds -lt 125 -or $TaskWaitSeconds -gt 180) {
+        throw 'Expected exact E3 clone, monitor, topology, secret, and small relative pointer pins.'
+    }
+    $e3Names = @('backstage-display-probe.exe', 'guard-observe.exe', 'events.exe', 'keys.exe',
+        'e8-launch.exe', 'e8-fixture.exe', 'run_e3_cursor.py')
+    $e3ArchiveHash = 'e02cb456462858d90c893ea0bd2c2745a331f56504f6d6c05d789dbe463c75b0'
+    if ($E3CalibrationMode) {
+        if ($E3CalibrationMode -ceq 'lease-edge') {
+            if (@($E3ExpectedDisplacement).Count -ne 2 -or
+                @($E3ExpectedDisplacement | Where-Object { $_ -ne 0 }).Count -ne 1 -or
+                ($E3ExpectedDisplacement | Where-Object { [Math]::Abs([long]$_) -gt 64 }) -or
+                [Math]::Sign($E3ExpectedDisplacement[0]) -ne [Math]::Sign($E3CrossDelta[0]) -or
+                [Math]::Sign($E3ExpectedDisplacement[1]) -ne [Math]::Sign($E3CrossDelta[1])) {
+                throw 'Edge calibration requires the previously measured physical displacement.'
+            }
+        }
+        $e3Names += 'run_e3_calibration.py'
+        $e3ArchiveHash = 'cd9a6e3d69027edad7ca43283e1d07e95f3193e7bdc791fefa7433c41934c808'
+        if ($ownedSetup) {
+            $originY = if ($wideEdge) { 32 } else { 0 }
+            if ($E3FocusOrigin[0] -ne 0 -or $E3FocusOrigin[1] -ne $originY -or
+                $E3CrossDelta[0] -ne -8 -or $E3CrossDelta[1] -ne 0 -or
+                $E3MaximumPhysicalDelta -lt 1 -or $E3MaximumPhysicalDelta -gt 16) {
+                throw 'Owned edge setup requires the exact origin, movement vector and physical bound.'
+            }
+            $e3Names += 'run_e3_setup_trial.py'
+            $e3ArchiveHash = '901e50fb7dce8d1e23163d6220c82096ebccf71bab3d2fa2382d00b4f58a8641'
+            if ($wideEdge) {
+                if (($E3PrimaryBounds -join ',') -cne '0,0,1024,768' -or
+                    ($E3SlotBounds -join ',') -cne '-1920,-1016,1920,1080' -or $E3MaximumPhysicalDelta -ne 16) {
+                    throw 'The 64-pixel diagnostic requires its exact independent topology and motion pins.'
+                }
+                $e3ArchiveHash = '6d7aa5e38254ac1c0485f6264d2d16070a58dce6ec584e6fe0439af5f9ff198b'
+            }
+        }
+    }
+    $e3 = Read-PinnedArchive $E3Archive $e3ArchiveHash $e3Names
+    $e3Stage = Join-Path $programFiles.FullName ($run.Name -ireplace '^Backstage-E2-', 'Backstage-E3-')
+    if (Test-Path -LiteralPath $e3Stage) { throw 'Expected a fresh E3 stage.' }
+    $runtime = Join-Path $programFiles.FullName 'BackstageNative266ea5d\python'
+    Assert-PinnedRuntime $runtime 'b9a797d73f5775ff485160e08ef86bc7d2c9e0543a51220835e17db9ac5d50dd'
+    $e3Pin = @{
+        stage = $e3Stage; python = (Join-Path $runtime 'python.exe'); inputs = $e3.pins
+        archiveSha256 = $e3ArchiveHash; vmUuid = $E3VmUuid.ToString('D'); qemuName = $E3QemuName
+        launcherPid = $E3LauncherPid; sealKey = $E3SealKey; crossDelta = $E3CrossDelta
+        focusOrigin = $E3FocusOrigin; primaryBounds = $E3PrimaryBounds; slotBounds = $E3SlotBounds
+        calibrationMode = $E3CalibrationMode; expectedDisplacement = $E3ExpectedDisplacement
+        maximumPhysicalDelta = $E3MaximumPhysicalDelta
+    }
+}
 
 $acl = [Security.AccessControl.DirectorySecurity]::new()
 $acl.SetOwner([Security.Principal.SecurityIdentifier]::new($trustedOwners[1]))
@@ -207,9 +359,20 @@ foreach ($sid in $trustedOwners[0], $trustedOwners[1], 'S-1-5-32-545') {
 Assert-TrustedDirectory ([IO.DirectoryInfo]::new($bundle)) $false
 foreach ($name in $archiveNames) {
     $destination = Join-Path $bundle $name
-    Save-ProtectedBytes $destination $payload[$name]
-    if ((Get-FileHash -LiteralPath $destination).Hash -ine $pins[$name]) {
+    Save-ProtectedBytes $destination $main.payload[$name]
+    if ((Get-FileHash -LiteralPath $destination).Hash -ine $main.pins[$name]) {
         throw "Protected input did not round-trip: $name."
+    }
+}
+if ($E3Cursor) {
+    [IO.Directory]::CreateDirectory($e3Stage, $acl) | Out-Null
+    Assert-TrustedDirectory ([IO.DirectoryInfo]::new($e3Stage)) $false
+    foreach ($name in $e3Names) {
+        $destination = Join-Path $e3Stage $name
+        Save-ProtectedBytes $destination $e3.payload[$name]
+        if ((Get-FileHash -LiteralPath $destination).Hash -ine $e3.pins[$name]) {
+            throw "E3 protected input did not round-trip: $name."
+        }
     }
 }
 $compileTemp = Join-Path $bundle 'compile-temp'
@@ -218,12 +381,13 @@ $env:TEMP = $compileTemp
 $env:TMP = $compileTemp
 
 $entryArgs = @{
-    TrustedBundle = $bundle; PinnedInputs = $pins; ArchiveSha256 = $ArchiveSha256
+    TrustedBundle = $bundle; PinnedInputs = $main.pins; ArchiveSha256 = $ArchiveSha256
     RunDirectory = $run.FullName; KitRoot = $KitRoot; KitVersion = $KitVersion
     ExpectedSignToolSha256 = $ExpectedSignToolSha256; ExpectedInf2CatSha256 = $ExpectedInf2CatSha256
     ExpectedComputerName = $ExpectedComputerName; ExpectedMachineGuid = $ExpectedMachineGuid
     ExpectedMacAddress = $ExpectedMacAddress; TaskWaitSeconds = $TaskWaitSeconds
     FirstPartyE1 = $FirstPartyE1; FirstPartyE1Doctor = $FirstPartyE1Doctor
 }
+if ($E3Cursor) { $entryArgs.E3CursorPin = $e3Pin }
 $entryScript = Join-Path $bundle 'Invoke-ArmE2.ps1'
 & $entryScript @entryArgs

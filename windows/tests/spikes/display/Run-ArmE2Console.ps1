@@ -325,6 +325,12 @@ function Read-DoctorLog([string]$Path) {
 }
 
 function Invoke-Exercise {
+    if ($config.firstPartyE1Doctor -and -not $config.firstPartyE1) {
+        throw 'FirstPartyE1Doctor requires FirstPartyE1.'
+    }
+    if ($config.firstPartyE1 -and $config.e3Cursor) {
+        throw 'Select only one protected first-party E1 or E3 exercise.'
+    }
     Assert-Baseline 'staging'
     Invoke-LoggedProbe 'discover' $probe (@('discover') + $pins)
     $events = @(Get-Content -LiteralPath (Join-Path $out 'discover.stdout.txt') | ConvertFrom-Json |
@@ -340,6 +346,40 @@ function Invoke-Exercise {
     $result.device = $device
     Invoke-LoggedProbe 'control-contract' $contract @($device.devicePath)
     Assert-Baseline 'control-contract'
+    if ($config.e3Cursor) {
+        $e3 = $config.e3Cursor
+        $runnerName = if ($e3.calibrationMode) { 'run_e3_calibration.py' } else { 'run_e3_cursor.py' }
+        $cursor = Join-Path $e3.stage $runnerName
+        Invoke-LoggedProbe 'e3-cursor' $e3.python @('-I', '-B', $cursor, $e3.config)
+        $path = Join-Path $config.output 'E3Cursor\result.json'
+        $file = Get-Item -LiteralPath $path
+        if (($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $file.Length -gt 64KB) {
+            throw 'Unexpected E3 cursor evidence.'
+        }
+        $measurement = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+        if ($e3.calibrationMode -cin @('lease-edge-setup', 'lease-edge-guarded-reset', 'lease-edge-64-guarded-reset')) {
+            $needsGuard = $e3.calibrationMode -cne 'lease-edge-setup'
+            if ($measurement.calibrationMode -cne $e3.calibrationMode -or
+                $measurement.diagnosticComplete -ne $true -or $measurement.cursorResetVerified -ne $true -or
+                $measurement.guardCommissioned -ne $needsGuard -or $measurement.inverseAttempted -ne $false -or
+                $null -ne $measurement.inverseExact -or $measurement.calibrated -ne $false -or
+                $measurement.cleanupVerified -ne $true) {
+                throw 'The bounded owned edge setup or guarded callback evidence did not verify.'
+            }
+        } elseif ($e3.calibrationMode) {
+            if ($measurement.calibrated -ne $true -or $measurement.cleanupVerified -ne $true -or
+                $measurement.calibrationMode -cne $e3.calibrationMode) {
+                throw 'E3 calibration did not show the exact paired motion and restored topology.'
+            }
+        } elseif ($measurement.commissioned -ne $true -or $measurement.cleanupVerified -ne $true -or
+            $measurement.measurement.event -cne 'cursor-commissioned' -or
+            $measurement.measurement.count -ne 1) {
+            throw 'E3 did not show one commissioned callback and restored topology.'
+        }
+        Assert-Baseline 'e3-cursor'
+        $result.e3Cursor = [ordered]@{ archiveSha256 = $e3.archiveSha256; measurement = $measurement }
+        return
+    }
     $pinnedInterface = $pins + @($device.devicePath, $device.instanceId, $device.interfaceGuid)
     if ($config.firstPartyE1) {
         $name = 'e1-firstparty'

@@ -70,6 +70,10 @@ enum Phase {
     FocusBaseline,
     Cursor,
     CursorCommission,
+    CursorCalibration,
+    CursorSetupCalibration,
+    CursorSetupCommission,
+    CursorWideCommission,
     Intrusion,
     Elevation,
 }
@@ -86,6 +90,10 @@ impl Case {
             (_, "focus-baseline") => Phase::FocusBaseline,
             (MEDIUM, "cursor") => Phase::Cursor,
             (MEDIUM, "cursor-commission") => Phase::CursorCommission,
+            (MEDIUM, "cursor-calibration") => Phase::CursorCalibration,
+            (MEDIUM, "cursor-owned-setup") => Phase::CursorSetupCalibration,
+            (MEDIUM, "cursor-owned-setup-guarded") => Phase::CursorSetupCommission,
+            (MEDIUM, "cursor-owned-setup-64-guarded") => Phase::CursorWideCommission,
             (MEDIUM, "intrusion") => Phase::Intrusion,
             (HIGH, "elevation") => Phase::Elevation,
             _ => bail!("Unsupported combination of foreground integrity and E3 phase"),
@@ -94,6 +102,10 @@ impl Case {
             front_integrity,
             phase,
         })
+    }
+
+    pub(crate) fn wider_diagnostic(&self) -> bool {
+        self.phase == Phase::CursorWideCommission
     }
 }
 
@@ -638,6 +650,27 @@ pub(crate) fn run(case: Case, path: &Path, verify: impl Fn() -> Result<()>) -> R
         !cursor_inside(slot)?,
         "Start with the pointer outside the leased slot"
     );
+    if case.phase == Phase::CursorCalibration {
+        for (command, event) in [
+            ("calibration-arm", "calibration-armed"),
+            ("calibration-forward", "calibration-forward"),
+            ("calibration-return", "calibration-return"),
+        ] {
+            commands.expect(command)?;
+            check(true)?;
+            let point = physical_cursor()?;
+            emit(json!({"event":event, "x":point.x, "y":point.y,
+                "inside_hidden":contains(slot, point.x, point.y)}))?;
+        }
+        commands.expect("done")?;
+        check(true)?;
+        ensure!(
+            !cursor_inside(slot)?,
+            "Calibration ended on the leased slot"
+        );
+        launcher.finish(&ready)?;
+        return emit(json!({"event":"done"}));
+    }
     let lease = Lease(GuardLease::new());
     let timing = CursorTrial::default();
     let monitored = GuardScope {
@@ -657,8 +690,15 @@ pub(crate) fn run(case: Case, path: &Path, verify: impl Fn() -> Result<()>) -> R
             }],
         }],
     };
-    let commission = case.phase == Phase::CursorCommission;
-    let starting_point = if commission {
+    let commission = matches!(
+        case.phase,
+        Phase::CursorCommission | Phase::CursorSetupCommission | Phase::CursorWideCommission
+    );
+    let owned_setup = matches!(
+        case.phase,
+        Phase::CursorSetupCalibration | Phase::CursorSetupCommission | Phase::CursorWideCommission
+    );
+    let starting_point = if commission || owned_setup {
         commands.expect("arm-baseline")?;
         check(true)?;
         let start = physical_cursor()?;
@@ -670,11 +710,34 @@ pub(crate) fn run(case: Case, path: &Path, verify: impl Fn() -> Result<()>) -> R
         commands.expect("crossing")?;
         check(true)?;
         let destination = physical_cursor()?;
+        if case.wider_diagnostic() {
+            emit(
+                json!({"event":"baseline-attempt", "x":destination.x, "y":destination.y,
+                "inside_hidden":contains(slot, destination.x, destination.y)}),
+            )?;
+            commands.expect("confirm-positive")?;
+            check(true)?;
+            ensure!(
+                physical_cursor()? == destination,
+                "The wider-edge baseline sample changed"
+            );
+        }
         ensure!(
             contains(slot, destination.x, destination.y),
             "The unguarded positive control did not cross"
         );
         emit(json!({"event":"baseline-crossing", "x":destination.x, "y":destination.y}))?;
+        if owned_setup {
+            commands.expect("authorize-setup-reset")?;
+            check(true)?;
+            ensure!(
+                physical_cursor()? == destination,
+                "The positive-control position changed before setup"
+            );
+            emit(
+                json!({"event":"setup-reset-ready", "x":destination.x, "y":destination.y, "guardArmed":false}),
+            )?;
+        }
         commands.expect("returned")?;
         check(true)?;
         let restored = physical_cursor()?;
@@ -682,10 +745,25 @@ pub(crate) fn run(case: Case, path: &Path, verify: impl Fn() -> Result<()>) -> R
             restored == start,
             "Return to the exact pointer origin before the guarded attempt"
         );
+        if owned_setup {
+            emit(
+                json!({"event":"setup-reset-observed", "x":restored.x, "y":restored.y, "guardArmed":false}),
+            )?;
+        }
         Some(start)
     } else {
         None
     };
+    if case.phase == Phase::CursorSetupCalibration {
+        commands.expect("done")?;
+        check(true)?;
+        ensure!(
+            Some(physical_cursor()?) == starting_point,
+            "The exact setup origin changed"
+        );
+        launcher.finish(&ready)?;
+        return emit(json!({"event":"done"}));
+    }
     let actor = if matches!(case.phase, Phase::Baseline | Phase::FocusBaseline) {
         None
     } else {

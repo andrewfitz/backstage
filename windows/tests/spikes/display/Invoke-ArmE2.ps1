@@ -15,11 +15,16 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^(?:[0-9a-f]{12}|(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2})$')][string]$ExpectedMacAddress,
     [ValidateRange(45, 1200)][int]$TaskWaitSeconds = 420,
     [switch]$FirstPartyE1,
-    [switch]$FirstPartyE1Doctor
+    [switch]$FirstPartyE1Doctor,
+    [hashtable]$E3CursorPin
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+if ($FirstPartyE1Doctor -and -not $FirstPartyE1) { throw 'FirstPartyE1Doctor requires FirstPartyE1.' }
+if ($FirstPartyE1 -and $PSBoundParameters.ContainsKey('E3CursorPin')) {
+    throw 'Select only one protected first-party E1 or E3 exercise.'
+}
 $entry = Join-Path $TrustedBundle 'Invoke-ArmE2.ps1'
 $run = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RunDirectory)
 if ($TrustedBundle -ine "$run.inputs" -or $PSCommandPath -ine $entry -or
@@ -30,7 +35,6 @@ Assert-TrustedDirectory ([IO.DirectoryInfo]::new($TrustedBundle)) $false
 $inputNames = @('Invoke-ArmE2.ps1', 'Run-ArmE2Console.ps1', 'IddSample.Native.cs',
     'backstage-display-probe.exe', 'control-contract.exe', 'BackstageDisplay.inf', 'BackstageDisplay.dll')
 if ($FirstPartyE1Doctor) {
-    if (-not $FirstPartyE1) { throw 'FirstPartyE1Doctor requires FirstPartyE1.' }
     $inputNames += @($doctorPins.Keys)
     foreach ($name in $doctorPins.Keys) {
         if ($PinnedInputs[$name] -ine $doctorPins[$name]) { throw "Unexpected doctor binary pin: $name." }
@@ -259,9 +263,40 @@ function Save-ConsoleConfig {
         baselineTopology = $topology; firstPartyE1 = $FirstPartyE1.IsPresent
         firstPartyE1Doctor = $FirstPartyE1Doctor.IsPresent
         frameCaptureDirectory = $captureDirectory; frameTriggers = $frameTriggers; frameMailbox = $frameMailbox
+        e3Cursor = if ($E3CursorPin) {
+            @{ stage = $E3CursorPin.stage; python = $E3CursorPin.python; config = $e3Config
+                archiveSha256 = $E3CursorPin.archiveSha256; calibrationMode = $E3CursorPin.calibrationMode }
+        }
     } | ConvertTo-Json -Depth 30 | Set-Content -LiteralPath $pending -Encoding UTF8
     if ([IO.File]::Exists($config)) { [IO.File]::Replace($pending, $config, [NullString]::Value) }
     else { [IO.File]::Move($pending, $config) }
+}
+function Save-E3CursorConfig {
+    $movement = foreach ($index in 0, 1) {
+        @{ type = 'rel'; data = @{ axis = @('x', 'y')[$index]; value = $E3CursorPin.crossDelta[$index] } }
+    }
+    $reverse = foreach ($event in $movement) {
+        @{ type = 'rel'; data = @{ axis = $event.data.axis; value = -$event.data.value } }
+    }
+    $interfaceGuid = '75af3b33-656e-4d8b-b70a-2b58b93ebb38'
+    $primary = $E3CursorPin.primaryBounds
+    $slot = $E3CursorPin.slotBounds
+    [ordered]@{
+        output = (Join-Path $consoleOutput 'E3Cursor')
+        computer = $ExpectedComputerName; machineGuid = $machineGuid; mac = $mac
+        devicePath = '\\?\ROOT#BACKSTAGEDISPLAY#0000#{' + $interfaceGuid + '}'
+        instanceId = $instance; interfaceGuid = $interfaceGuid
+        inputs = $E3CursorPin.inputs; vmUuid = $E3CursorPin.vmUuid; qemuName = $E3CursorPin.qemuName
+        launcherPid = $E3CursorPin.launcherPid; sealKey = $E3CursorPin.sealKey
+        crossMove = @($movement); returnMove = @($reverse)
+        focusOrigin = $E3CursorPin.focusOrigin
+        focusPrimaryBounds = @{ x = $primary[0]; y = $primary[1]; width = $primary[2]; height = $primary[3] }
+        focusSlotBounds = @{ x = $slot[0]; y = $slot[1]; width = $slot[2]; height = $slot[3] }
+        calibrationMode = $E3CursorPin.calibrationMode
+        expectedDisplacement = $E3CursorPin.expectedDisplacement
+        maximumPhysicalDelta = $E3CursorPin.maximumPhysicalDelta
+    } | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $e3Config -Encoding ASCII
+    Assert-TrustedFile $e3Config
 }
 function Invoke-LoggedNative([string]$Name, [string]$Program, [string[]]$NativeArguments) {
     if ($Name -notmatch '^[a-z0-9][a-z0-9-]{0,63}$' -or -not [IO.Path]::IsPathRooted($Program) -or
@@ -513,6 +548,7 @@ if ($FirstPartyE1) {
     $frameTriggers = @($firstTrigger, ($firstTrigger + 1))
     $expectedFrameRequests = "$($frameTriggers[0])`n$($frameTriggers[1])`n"
 }
+$e3Config = Join-Path $inputs 'e3-cursor.json'
 $nodeMarker = Join-Path $protected 'ws2-root-ownership.txt'
 $nodePending = Join-Path $protected 'ws2-root-registration-pending.txt'
 $instance = 'ROOT\BACKSTAGEDISPLAY\0000'
@@ -536,6 +572,22 @@ if ($FirstPartyE1) {
         configuration = 'not-started'; directory = $captureDirectory
         triggers = $frameTriggers; applied = @(); dumpsRemoved = $false
     }
+} elseif ($E3CursorPin) {
+    if ($TaskWaitSeconds -lt 125 -or $TaskWaitSeconds -gt 180) {
+        throw 'Use a 125-180 second console cutoff for the E3 cursor exercise.'
+    }
+    Assert-TrustedDirectory ([IO.DirectoryInfo]::new($E3CursorPin.stage)) $false
+    Assert-Arm64File $E3CursorPin.python
+    foreach ($name in $E3CursorPin.inputs.Keys) {
+        $file = Join-Path $E3CursorPin.stage $name
+        Assert-TrustedFile $file
+        if ($name.EndsWith('.exe')) { Assert-Arm64File $file }
+        if ((Get-FileHash -LiteralPath $file).Hash -ine $E3CursorPin.inputs[$name]) {
+            throw "Protected E3 input failed verification: $name."
+        }
+    }
+    $report.exercise = if ($E3CursorPin.calibrationMode) { 'E3Calibration' } else { 'E3Cursor' }
+    $report.e3ArchiveSha256 = $E3CursorPin.archiveSha256
 }
 $stageAttempted = $false
 $success = $false
@@ -645,6 +697,7 @@ try {
     }
 
     Set-Phase 'exercise'
+    if ($E3CursorPin) { Save-E3CursorConfig }
     Save-ConsoleConfig
     $null = Invoke-ConsolePhase 'Exercise'
     $success = $true
