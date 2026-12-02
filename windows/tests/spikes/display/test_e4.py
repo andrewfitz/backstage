@@ -1,12 +1,15 @@
 import copy
 import unittest
 
-from check_e4 import EvidenceError, verify_bundle
+from check_e4 import CONSOLE_DISPLAY_STATE, CONTROL_CLASS, TEST_INSTANCE, EvidenceError, verify_bundle
+
+NONCE = "1" * 32
+ADAPTER = r"PCI\ADAPTER\0"
 
 
 def sample(at, scenario, phase):
     real = {
-        "adapter_instance": r"PCI\ADAPTER\0",
+        "adapter_instance": ADAPTER,
         "monitor_path": r"\\?\DISPLAY#REAL#0",
         "source": [1, 0],
         "target": [1, 0],
@@ -14,7 +17,7 @@ def sample(at, scenario, phase):
         "mode": {"refresh": [60, 1]},
     }
     hidden = copy.deepcopy(real)
-    hidden["adapter_instance"] = r"ROOT\BACKSTAGE\0"
+    hidden["adapter_instance"] = TEST_INSTANCE
     hidden["monitor_path"] = r"\\?\DISPLAY#HIDDEN#0"
     hidden["bounds"]["x"] = 1920
     attached = phase in ("initial", "resumed")
@@ -32,7 +35,7 @@ def sample(at, scenario, phase):
     return {
         "observe": {"event": "observe", "ms": at, "data": {
             "device": {"path": r"\\?\ROOT#BACKSTAGE#0#{control}",
-                       "instance": r"ROOT\BACKSTAGE\0", "class": "{class}"},
+                       "instance": TEST_INSTANCE, "class": CONTROL_CLASS},
             "session": {"process": 1, "console": console, "elevated": False, "desktop": "Default"},
             "display": display,
             "driver": {"ok": True, "protocol": {
@@ -40,7 +43,7 @@ def sample(at, scenario, phase):
                 "state": {"active_console_session_id": console, "slots": slots},
             }},
         }},
-        "signals": {"console_power": power, "remote_takeover": remote, "adapter_enabled": adapter},
+        "raw_signals": {"console_power": power, "remote_takeover": remote, "adapter_enabled": adapter},
         "backend": "display" if attached else "suspended",
         "fixture": {"pid": 23, "created_ms": 5, "hwnd": 33, "alive": True, "visible": attached,
                     "foreground": False, "activation_events": 0, "console_exposures": 0},
@@ -51,10 +54,40 @@ def sample(at, scenario, phase):
 
 
 def evidence(scenario):
-    return {"schema": 1, "scenario": scenario, "driver_instance": r"ROOT\BACKSTAGE\0", "slot": 1,
-            "samples": [sample(100, scenario, "initial"), sample(600, scenario, "trigger")]
-            + [sample(at, scenario, "recovering") for at in range(1100, 4100, 500)]
-            + [sample(4100, scenario, "resumed")]}
+    samples = [sample(100, scenario, "initial"), sample(600, scenario, "trigger")]
+    samples += [sample(at, scenario, "recovering") for at in range(1100, 4100, 500)]
+    samples += [sample(4100, scenario, "resumed")]
+    independent = []
+    power_notified = 50
+    generation = 1
+    previous_power = "on"
+    for row in samples:
+        at = row["observe"]["ms"]
+        state = row.pop("raw_signals")
+        if state["console_power"] != previous_power:
+            power_notified = at - 10
+            previous_power = state["console_power"]
+            generation += 1
+        adapter = state["adapter_enabled"]
+        remote = state["remote_takeover"]
+        independent.append({
+            "event": "signals", "ms": at - 5, "owner_session": 1, "run_nonce": NONCE,
+            "adapter": {"instance": ADAPTER, "status": 8 if adapter else 0,
+                        "problem": 0 if adapter else 22},
+            "power": {"setting": CONSOLE_DISPLAY_STATE, "notified_ms": power_notified,
+                      "value": int(previous_power == "on"), "generation": generation},
+            "sessions": [{"id": 1, "connect": 4 if remote else 0, "protocol": 0}]
+                        + ([{"id": 2, "connect": 0, "protocol": 2}] if remote else []),
+        })
+        row["ownership"] = {
+            "ms": at - 1, "slot": 1, "run_nonce": NONCE, "owner_session": 1,
+            "device": copy.deepcopy(row["observe"]["data"]["device"]),
+            "owns_slot": row["backend"] == "display",
+            **{key: row["fixture"][key] for key in ("pid", "created_ms", "hwnd")},
+        }
+    return {"schema": 2, "scenario": scenario, "driver_instance": TEST_INSTANCE,
+            "slot": 1, "owner_session": 1, "run_nonce": NONCE,
+            "console_adapter_instance": ADAPTER, "samples": samples, "independent": independent}
 
 
 class SuspendedEvidenceTests(unittest.TestCase):
@@ -65,7 +98,8 @@ class SuspendedEvidenceTests(unittest.TestCase):
 
     def test_rejects_early_resume_and_sample_gaps(self):
         bundle = evidence("adapter-loss")
-        bundle["samples"][-1]["observe"]["ms"] -= 1
+        for field in ("observe", "ownership"):
+            bundle["samples"][-1][field]["ms"] -= 1
         with self.assertRaisesRegex(EvidenceError, "three seconds"):
             verify_bundle(bundle)
         bundle = evidence("adapter-loss")
@@ -95,8 +129,11 @@ class SuspendedEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(EvidenceError, "activation or exposure"):
             verify_bundle(bundle)
         bundle = evidence("display-off")
-        bundle["samples"][1]["signals"]["console_power"] = "on"
-        with self.assertRaisesRegex(EvidenceError, "lacks evidence"):
+        bundle["independent"][1]["power"].update(value=1, generation=1)
+        bundle["independent"][2]["power"]["generation"] = 1
+        for row in bundle["independent"][3:]:
+            row["power"]["generation"] = 1
+        with self.assertRaisesRegex(EvidenceError, "lacks current independent evidence"):
             verify_bundle(bundle)
 
     def test_rejects_unplug_failure_and_rdp_without_session_change(self):
@@ -108,7 +145,7 @@ class SuspendedEvidenceTests(unittest.TestCase):
         bundle = evidence("remote-desktop")
         data = bundle["samples"][1]["observe"]["data"]
         data["session"]["console"] = data["driver"]["protocol"]["state"]["active_console_session_id"] = 1
-        with self.assertRaisesRegex(EvidenceError, "lacks evidence"):
+        with self.assertRaisesRegex(EvidenceError, "only during a verified RDP transition"):
             verify_bundle(bundle)
 
     def test_rejects_uia_or_fixture_continuity_failure(self):
@@ -118,13 +155,85 @@ class SuspendedEvidenceTests(unittest.TestCase):
             verify_bundle(bundle)
         bundle = evidence("display-off")
         bundle["samples"][2]["fixture"]["created_ms"] += 1
+        bundle["samples"][2]["ownership"]["created_ms"] += 1
         with self.assertRaisesRegex(EvidenceError, "fixture was replaced"):
             verify_bundle(bundle)
 
     def test_rejects_changed_control_interface(self):
         bundle = evidence("remote-desktop")
         bundle["samples"][2]["observe"]["data"]["device"]["path"] += "other"
+        bundle["samples"][2]["ownership"]["device"]["path"] += "other"
         with self.assertRaisesRegex(EvidenceError, "Device interface changed"):
+            verify_bundle(bundle)
+
+    def test_rejects_stale_or_unrelated_trigger(self):
+        bundle = evidence("display-off")
+        bundle["independent"][1]["power"].update(notified_ms=50, generation=1)
+        with self.assertRaisesRegex(EvidenceError, "without a new native notification"):
+            verify_bundle(bundle)
+        bundle = evidence("adapter-loss")
+        bundle["independent"][1]["adapter"]["instance"] += "other"
+        with self.assertRaisesRegex(EvidenceError, "used a different adapter"):
+            verify_bundle(bundle)
+        bundle = evidence("remote-desktop")
+        bundle["independent"][1]["sessions"][-1]["connect"] = 4
+        with self.assertRaisesRegex(EvidenceError, "only during a verified RDP transition"):
+            verify_bundle(bundle)
+
+    def test_rejects_stale_or_spliced_observer(self):
+        bundle = evidence("display-off")
+        bundle["independent"][1]["run_nonce"] = "2" * 32
+        with self.assertRaisesRegex(EvidenceError, "trace scope changed"):
+            verify_bundle(bundle)
+        bundle = evidence("display-off")
+        del bundle["independent"][2]
+        with self.assertRaisesRegex(EvidenceError, "signal|sampling gap"):
+            verify_bundle(bundle)
+        bundle = evidence("remote-desktop")
+        bundle["samples"][1]["ownership"]["ms"] = 99
+        with self.assertRaisesRegex(EvidenceError, "observation is stale"):
+            verify_bundle(bundle)
+
+    def test_rejects_an_unattested_fixture_or_slot(self):
+        bundle = evidence("display-off")
+        bundle["samples"][2]["ownership"]["owns_slot"] = True
+        with self.assertRaisesRegex(EvidenceError, "did not attest"):
+            verify_bundle(bundle)
+        bundle = evidence("display-off")
+        bundle["samples"][2]["ownership"]["hwnd"] += 1
+        with self.assertRaisesRegex(EvidenceError, "owned fixture identity disagrees"):
+            verify_bundle(bundle)
+
+    def test_intermediate_off_notification_restarts_healthy_witness(self):
+        bundle = evidence("display-off")
+        off = copy.deepcopy(bundle["independent"][3])
+        off["ms"] += 100
+        off["power"].update(value=0, notified_ms=off["ms"], generation=4)
+        for row in bundle["independent"][4:]:
+            row["power"].update(notified_ms=off["ms"] + 10, generation=5)
+        bundle["independent"].insert(4, off)
+        with self.assertRaisesRegex(EvidenceError, "three seconds"):
+            verify_bundle(bundle)
+
+    def test_coalesced_power_transition_restarts_healthy_witness(self):
+        bundle = evidence("display-off")
+        switched = bundle["independent"][4]
+        for row in bundle["independent"][4:]:
+            row["power"].update(generation=5, notified_ms=switched["ms"] - 10)
+        with self.assertRaisesRegex(EvidenceError, "three seconds"):
+            verify_bundle(bundle)
+
+    def test_past_trigger_cannot_explain_a_later_suspension(self):
+        bundle = evidence("display-off")
+        transient = bundle["samples"][1]
+        transient["backend"] = "display"
+        with self.assertRaisesRegex(EvidenceError, "lacks current independent evidence"):
+            verify_bundle(bundle)
+
+    def test_ccd_failure_only_allowed_during_witnessed_remote_takeover(self):
+        bundle = evidence("display-off")
+        bundle["samples"][1]["observe"]["data"]["display"] = {"ok": False, "error": "CCD unavailable"}
+        with self.assertRaisesRegex(EvidenceError, "only during a verified RDP transition"):
             verify_bundle(bundle)
 
 

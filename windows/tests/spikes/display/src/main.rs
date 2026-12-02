@@ -2,6 +2,8 @@
 mod device;
 #[cfg(all(windows, feature = "e3-probe"))]
 mod e3;
+#[cfg(all(windows, feature = "e4-signals"))]
+mod e4_signals;
 #[cfg(any(windows, test))]
 mod production;
 #[cfg(windows)]

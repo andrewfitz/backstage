@@ -8,6 +8,8 @@ publish = false
 
 [features]
 e3-probe = ["dep:backstage-guard", "dep:backstage-launch"]
+e4-signals = ["windows/Win32_System_LibraryLoader", "windows/Win32_System_Power",
+              "windows/Win32_System_SystemServices"]
 
 [dependencies]
 anyhow = "1"

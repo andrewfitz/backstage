@@ -578,6 +578,26 @@ pub fn execute() -> Result<()> {
             )
         }
         [mode, device @ ..] if mode == "inspect" && device.len() == 3 => inspect(&pin(device)),
+        #[cfg(feature = "e4-signals")]
+        [mode, name, guid, mac, adapter, nonce, seconds] if mode == "e4-signals" => {
+            let guest = GuestPin {
+                name: name.clone(),
+                machine_guid: guid.clone(),
+                mac: mac.clone(),
+            };
+            guest.verify()?;
+            let session = Session::read()?;
+            session.require_console()?;
+            ensure!(
+                !adapter.eq_ignore_ascii_case(backstage_driver_setup::INSTANCE_ID)
+                    && snapshot()?
+                        .paths
+                        .iter()
+                        .any(|path| path.adapter_instance.eq_ignore_ascii_case(adapter)),
+                "The pinned original adapter must be present in the active CCD topology"
+            );
+            crate::e4_signals::run(adapter, nonce, seconds.parse()?, session.process)
+        }
         #[cfg(feature = "e3-probe")]
         [
             mode,
