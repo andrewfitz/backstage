@@ -1,5 +1,7 @@
 #[cfg(windows)]
 mod capture;
+#[cfg(any(windows, test))]
+mod capture_baseline;
 #[cfg(windows)]
 mod desktop;
 #[cfg(windows)]

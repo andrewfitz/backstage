@@ -55,6 +55,24 @@ class InputEvidenceTests(unittest.TestCase):
     def test_matching_trace_covers_action(self):
         self.check()
 
+    def test_exact_foreground_control_at_both_boundaries(self):
+        self.probe_rows[0]["foregroundControl"] = 0xC1234
+        rows = [dict(row, foreground_window="00000000000C1234") for row in self.event_rows]
+        self.check(rows)
+        rows[1]["foreground_window"] = "00000000000C1235"
+        with self.assertRaisesRegex(ValueError, "foreground control at both boundaries"):
+            self.check(rows)
+
+    def test_launch_foreground_failure_survives_missing_ready_and_result(self):
+        self.probe_rows = [
+            {"event": "input-phase", "phase": "fixture-launch-end", "tick64Ms": 30},
+            {"event": "foreground-callback", "eventTick64Ms": 32, "windowPid": 152},
+            {"event": "foreground-violation"},
+            {"event": "input-phase", "phase": "fixture-window-discovery-end", "tick64Ms": 45},
+        ]
+        with self.assertRaisesRegex(ValueError, "between fixture-launch-end and fixture-window-discovery-end"):
+            self.check([])
+
     def test_other_run_or_process_is_rejected(self):
         for field, value in (
             ("fixture_pid", 153),
@@ -92,6 +110,33 @@ class InputEvidenceTests(unittest.TestCase):
             with self.subTest(event=event):
                 with self.assertRaisesRegex(ValueError, "recorder saw a foreground or cursor change"):
                     self.check([self.event_rows[0], {"event": event}, self.event_rows[1]])
+
+    def test_delayed_callback_is_attributed_by_event_epoch(self):
+        self.probe_rows[1:1] = [
+            {"event": "input-phase", "phase": phase, "tick64Ms": ticks}
+            for phase, ticks in [
+                ("fixture-window-ready", 10), ("uia-connect-start", 40),
+                ("uia-connect-end", 60), ("submit-start", 70), ("submit-end", 80),
+            ]
+        ]
+        foreground = {
+            "event": "foreground", "event_tick64_ms": 55, "foreground_pid": 152,
+            "callback_tick64_ms": 90, "qpc": 1790,
+        }
+        with self.assertRaisesRegex(ValueError, "between uia-connect-start and uia-connect-end"):
+            self.check([self.event_rows[0], foreground, self.event_rows[1]])
+
+    def test_timing_boundary_is_reported_without_claiming_causality(self):
+        self.probe_rows[1:1] = [
+            {"event": "input-phase", "phase": phase, "tick64Ms": 70}
+            for phase in ("target-search-end", "submit-start")
+        ]
+        foreground = {
+            "event": "foreground", "event_tick64_ms": 70, "foreground_pid": 152,
+            "callback_tick64_ms": 90, "qpc": 1790,
+        }
+        with self.assertRaisesRegex(ValueError, "shares an uptime tick with target-search-end, submit-start"):
+            self.check([self.event_rows[0], foreground, self.event_rows[1]])
 
 
 if __name__ == "__main__":

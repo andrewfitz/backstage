@@ -38,7 +38,10 @@ and PID. The recorder opens the fixture process, reads its Windows creation
 time and holds the handle for the recording. The `ready` and `done` records
 contain `fixture_pid`, `fixture_birth_100ns`, `run_nonce` and monotonic `qpc`
 bounds for comparison with the caller's action timestamps. The nonce is 32
-lowercase hexadecimal digits. An exited fixture invalidates the recording.
+lowercase hexadecimal digits. An exited fixture invalidates the recording. In
+this mode, both boundary rows include the foreground HWND and PID. Foreground
+callbacks carry the expanded system uptime of the event, the callback's uptime
+and QPC, and the originating thread ID.
 
 For a test that needs to correlate foreground transitions with focused key
 delivery, start `keys SECONDS RUN_NONCE` and wait for its `ready` record. Then
