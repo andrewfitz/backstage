@@ -1,4 +1,4 @@
-use crate::activation_policy::{Receipt, scoped_case};
+use crate::activation_policy::{Receipt, parse_mac, scoped_case};
 use crate::desktop::{self, emit, wait};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -9,7 +9,6 @@ use std::time::Duration;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
-use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_ROW2};
 use windows::Win32::Security::*;
 use windows::Win32::System::Com::CoCreateGuid;
 use windows::Win32::System::Registry::*;
@@ -23,9 +22,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{GUID, PWSTR, w};
 
-const KIT: &str = r"C:\Program Files\BackstageSensesNativeActivation";
+const KIT: &str = r"C:\Program Files\BackstageSensesNativeNicProof";
 const IDENTITY: &str = r"C:\Program Files\BackstageNative266ea5d\identity.json";
-const RESULTS: &str = r"C:\BackstageE0\senses-native-activation-results";
+const RESULTS: &str = r"C:\BackstageE0\senses-native-nic-proof-results";
 
 pub(crate) struct Permit(());
 type ControlProof = (RECT, POINT, u32);
@@ -391,44 +390,15 @@ fn verify_guest() -> Result<()> {
         "owned activation MachineGuid mismatch"
     );
 
-    let mac = pins["mac"]
+    let address = pins["mac"]
         .as_str()
-        .context("missing pinned MAC")?
-        .replace([':', '-'], "");
-    ensure!(
-        mac.len() == 12 && mac.bytes().all(|byte| byte.is_ascii_hexdigit()),
-        "invalid pinned MAC"
-    );
-    let mut address = [0; 6];
-    for (index, byte) in address.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&mac[index * 2..index * 2 + 2], 16)?;
-    }
+        .and_then(parse_mac)
+        .context("invalid pinned MAC")?;
     ensure!(
         address != [0; 6] && address[0] & 1 == 0,
         "invalid pinned unicast MAC"
     );
-    let mut table = std::ptr::null_mut();
-    unsafe { GetIfTable2(&mut table).ok()? };
-    ensure!(!table.is_null(), "guest NIC inventory is absent");
-    let matches = unsafe {
-        let rows = std::slice::from_raw_parts(
-            std::ptr::addr_of!((*table).Table).cast(),
-            (*table).NumEntries as usize,
-        );
-        let matches = rows
-            .iter()
-            .filter(|row: &&MIB_IF_ROW2| {
-                row.PhysicalAddressLength == 6 && row.PhysicalAddress[..6] == address
-            })
-            .count();
-        FreeMibTable(table.cast());
-        matches
-    };
-    ensure!(
-        matches == 1,
-        "owned activation MAC does not identify one guest NIC"
-    );
-    Ok(())
+    crate::activation_nic::verify(address)
 }
 
 fn parse_guid(input: &str) -> Result<GUID> {
