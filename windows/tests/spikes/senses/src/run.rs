@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail, ensure};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::path::Path;
 use std::time::Duration;
@@ -30,8 +30,12 @@ pub fn run(arguments: Vec<OsString>) -> Result<u8> {
         }))
         .map(|_| 0);
     }
+    if command == "sample" {
+        capture::stage("worker-runtime-initialize", Value::Null)?;
+    }
     let _runtime = desktop::Runtime::initialize()?;
     if command == "sample" {
+        capture::stage("worker-verify-fixture", Value::Null)?;
         // Private worker. A changed HWND or a non-fixture title fails before any capture.
         let window = HWND(std::ptr::without_provenance_mut(arg(2)?.parse::<usize>()?));
         let pid = arg(3)?.parse::<u32>()?;
@@ -59,9 +63,18 @@ pub fn run(arguments: Vec<OsString>) -> Result<u8> {
                 matches!(scenario, "uncovered" | "covered" | "locked" | "uac"),
                 "{USAGE}"
             );
-            let fixture =
-                desktop::Fixture::launch(arg(3)?, Path::new(arg(4)?), &arguments[5..], true)?;
-            capture::run(source, scenario, &fixture, gate.as_deref())
+            let profile = arg(3)?;
+            let executable = Path::new(arg(4)?);
+            let fixture_args = &arguments[5..];
+            let refresh = fixture_args
+                .iter()
+                .any(|argument| argument == "--senses-wgc-refresh");
+            ensure!(
+                !refresh || (source == "wgc" && scenario == "uncovered" && profile == "win32"),
+                "the refresh tile is only for the uncovered Win32 WGC diagnostic"
+            );
+            let fixture = desktop::Fixture::launch(profile, executable, fixture_args, true)?;
+            capture::run(source, scenario, &fixture, gate.as_deref(), refresh)
         }
         "input" | "input-guided" => {
             let guided = command == "input-guided";

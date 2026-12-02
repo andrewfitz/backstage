@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
+use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -23,14 +24,23 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, factory};
 
 use crate::capture_baseline::{Sample, Stability};
+use crate::capture_worker::Transcript;
 use crate::desktop::{self, FOREIGN_RGB, emit, wait};
 
 const FIXTURE_RGB: u32 = 0xea34b9;
+const REFRESH_BLUE: u32 = 0x245adc;
+const REFRESH_AMBER: u32 = 0xc58f19;
+const WGC_FRAME_WAIT_MS: u64 = 1700;
+
+pub fn stage(name: &str, detail: Value) -> Result<()> {
+    emit(json!({"event":"capture-stage","stage":name,"detail":detail}))
+}
 
 #[derive(Default)]
 struct Counts {
     fixture: usize,
     foreign: usize,
+    refresh: usize,
 }
 
 impl Counts {
@@ -41,6 +51,7 @@ impl Counts {
                 let rgb = u32::from_le_bytes([blue, green, red, 0]);
                 counts.fixture += usize::from(rgb == FIXTURE_RGB);
                 counts.foreign += usize::from(rgb == FOREIGN_RGB);
+                counts.refresh += usize::from(rgb == REFRESH_BLUE || rgb == REFRESH_AMBER);
             }
         }
         counts
@@ -112,12 +123,22 @@ fn timestamp_100ns() -> Result<i64> {
 }
 
 fn wgc(window: HWND) -> Result<Value> {
+    stage("wgc-support-check", Value::Null)?;
     ensure!(
         GraphicsCaptureSession::IsSupported()?,
         "Windows Graphics Capture is unavailable"
     );
+    stage("wgc-item-factory", Value::Null)?;
     let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+    stage("wgc-item-create", Value::Null)?;
     let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(window)? };
+    stage("wgc-item-size", Value::Null)?;
+    let initial = item.Size()?;
+    dimensions(initial.Width, initial.Height)?;
+    stage(
+        "wgc-device-create",
+        json!({"width":initial.Width,"height":initial.Height}),
+    )?;
     let mut device = None;
     let mut immediate = None;
     unsafe {
@@ -135,30 +156,55 @@ fn wgc(window: HWND) -> Result<Value> {
     }
     let device = device.context("D3D device is absent")?;
     let immediate = immediate.context("D3D immediate context is absent")?;
+    stage("wgc-device-interop", Value::Null)?;
     let dxgi: IDXGIDevice = device.cast()?;
     let winrt: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast()?;
+    stage("wgc-frame-pool-create", Value::Null)?;
     let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
         &winrt,
         DirectXPixelFormat::B8G8R8A8UIntNormalized,
         2,
-        item.Size()?,
+        initial,
     )?;
+    stage("wgc-session-create", Value::Null)?;
     let session = pool.CreateCaptureSession(&item)?;
+    stage("wgc-disable-cursor", Value::Null)?;
     session.SetIsCursorCaptureEnabled(false)?;
     let started = timestamp_100ns()?;
+    stage("wgc-start-capture", json!({"qpc100ns":started}))?;
     session.StartCapture()?;
-    let output = wait(Duration::from_millis(1700), || {
+    stage("wgc-frame-wait", json!({"limitMs":WGC_FRAME_WAIT_MS}))?;
+    let mut polls = 0;
+    let mut stale_frames = 0;
+    let output = wait(Duration::from_millis(WGC_FRAME_WAIT_MS), || {
+        polls += 1;
+        if polls == 1 {
+            stage("wgc-first-dequeue", Value::Null)?;
+        }
         let frame = match pool.TryGetNextFrame() {
             Ok(frame) => frame,
             // The projection represents a successful empty queue as a null-interface error.
-            Err(error) if error.code() == E_POINTER => return Ok(None),
+            Err(error) if error.code() == E_POINTER => {
+                if polls == 1 {
+                    stage("wgc-empty-frame-queue", Value::Null)?;
+                }
+                return Ok(None);
+            }
             Err(error) => return Err(error.into()),
         };
+        if stale_frames == 0 {
+            stage("wgc-first-frame-dequeued", Value::Null)?;
+        }
         let captured = frame.SystemRelativeTime()?.Duration;
         if captured < started {
+            stale_frames += 1;
             frame.Close()?;
+            if stale_frames == 1 {
+                stage("wgc-frame-wait-after-stale", json!({"frame100ns":captured}))?;
+            }
             return Ok(None);
         }
+        stage("wgc-fresh-frame-dequeued", json!({"frame100ns":captured}))?;
         let size = frame.ContentSize()?;
         let (width, height) = dimensions(size.Width, size.Height)?;
         let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
@@ -174,11 +220,14 @@ fn wgc(window: HWND) -> Result<Value> {
         layout.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
         layout.MiscFlags = 0;
         let mut staging = None;
+        stage("wgc-staging-texture-create", Value::Null)?;
         unsafe { device.CreateTexture2D(&layout, None, Some(&mut staging))? };
         let staging = staging.context("missing staging texture")?;
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        stage("wgc-frame-copy", Value::Null)?;
+        unsafe { immediate.CopyResource(&staging, &texture) };
+        stage("wgc-frame-map", Value::Null)?;
         let counts = unsafe {
-            immediate.CopyResource(&staging, &texture);
             immediate.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
             let stride = mapped.RowPitch as usize;
             let counts = if mapped.pData.is_null() || stride < width * 4 {
@@ -190,21 +239,33 @@ fn wgc(window: HWND) -> Result<Value> {
             immediate.Unmap(&staging, 0);
             counts.context("invalid mapped frame")?
         };
+        stage("wgc-frame-close", Value::Null)?;
         frame.Close()?;
         Ok(Some(json!({
             "width":width,"height":height,"fixturePixels":counts.fixture,"foreignPixels":counts.foreign,
-            "captureStarted100ns":started,"frame100ns":captured
+            "refreshPixels":counts.refresh,"captureStarted100ns":started,"frame100ns":captured
         })))
     })?;
+    if output.is_none() {
+        stage(
+            "wgc-frame-wait-expired",
+            json!({"polls":polls,"staleFrames":stale_frames}),
+        )?;
+    }
+    stage("wgc-session-close", Value::Null)?;
     session.Close()?;
+    stage("wgc-pool-close", Value::Null)?;
     pool.Close()?;
-    output.context("no fresh WGC frame")
+    output.context("no fresh WGC frame before the frame-wait deadline")
 }
 
 pub fn sample(source: &str, window: HWND) -> Result<()> {
     let reading = match source {
         "wgc" => wgc(window),
-        "printwindow" => print_window(window),
+        "printwindow" => {
+            stage("printwindow-read", Value::Null)?;
+            print_window(window)
+        }
         _ => anyhow::bail!("unknown window capture source"),
     };
     let result = match reading {
@@ -228,18 +289,47 @@ fn collect(source: &str, window: HWND, fixture: &desktop::Fixture) -> Result<Val
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()?;
+    let stdout = worker
+        .stdout
+        .take()
+        .context("capture worker stdout is absent")?;
+    // Drain flushed milestones while the worker is alive so the deadline also covers a blocked GPU call.
+    let stream = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout.take(16 * 1024).read_to_end(&mut bytes)?;
+        Ok::<_, std::io::Error>(bytes)
+    });
     let limit = if source == "printwindow" { 2000 } else { 4500 };
-    if wait(Duration::from_millis(limit), || Ok(worker.try_wait()?))?.is_none() {
-        worker.kill()?;
-        worker.wait()?;
-        return Ok(json!({"event":"sample","outcome":"timeout","workerLimitMs":limit}));
-    }
-    let result = worker.wait_with_output()?;
-    ensure!(
-        result.status.success(),
-        "capture worker lost the owned fixture identity or failed to initialize"
-    );
-    Ok(serde_json::from_slice(&result.stdout)?)
+    let observed = wait(Duration::from_millis(limit), || Ok(worker.try_wait()?))?;
+    let interrupted = observed.is_none();
+    let exit = match observed {
+        Some(status) => status,
+        None => {
+            if let Err(error) = worker.kill() {
+                if worker.try_wait()?.is_none() {
+                    return Err(error).context("stop timed-out capture worker");
+                }
+            }
+            worker.wait()?
+        }
+    };
+    let raw = stream
+        .join()
+        .map_err(|_| anyhow::anyhow!("capture worker reader panicked"))??;
+    let mut transcript = Transcript::read(&raw, interrupted || !exit.success())?;
+    let mut reading = if interrupted {
+        json!({"event":"sample","outcome":"timeout","workerLimitMs":limit})
+    } else if !exit.success() {
+        json!({"event":"sample","outcome":"unavailable","workerExitCode":exit.code()})
+    } else {
+        transcript
+            .sample
+            .take()
+            .context("capture worker omitted its final sample")?
+    };
+    reading["workerLastStage"] = json!(transcript.last_stage());
+    reading["workerStages"] = json!(transcript.stages);
+    Ok(reading)
 }
 
 struct BaselineObservation {
@@ -407,7 +497,13 @@ pub fn run(
     scenario: &str,
     fixture: &desktop::Fixture,
     gate: Option<&Path>,
+    refresh: bool,
 ) -> Result<u8> {
+    let stimulus = if refresh {
+        "fixture-refresh-tile"
+    } else {
+        "static"
+    };
     let (baseline, raise) = capture_baseline(fixture)?;
     let window = baseline.window;
     let bounds = baseline
@@ -418,7 +514,7 @@ pub fn run(
         .context("stable fixture baseline has no center")?;
     emit(json!({
         "event":"ready","fixturePid":fixture.pid,"title":fixture.title,"source":source,"scenario":scenario,
-        "dpi":unsafe { GetDpiForWindow(window) },
+        "dpi":unsafe { GetDpiForWindow(window) }, "stimulus":stimulus,
         "baseline":baseline.diagnostic(),"ownedRaise":raise
     }))?;
 
@@ -466,12 +562,19 @@ pub fn run(
         "foreign-colour"
     } else if !enough_marker {
         "missing-fixture-marker"
+    } else if refresh
+        && !reading["refreshPixels"]
+            .as_u64()
+            .is_some_and(|pixels| pixels >= 100)
+    {
+        "missing-fixture-refresh-tile"
     } else {
         "correct-and-clean"
     };
     sample["event"] = json!("capture-result");
     sample["scenario"] = json!(scenario);
     sample["source"] = json!(source);
+    sample["stimulus"] = json!(stimulus);
     sample["verdict"] = json!(verdict);
     sample["desktopNonDefaultBeforeAndAfter"] = json!(stayed_secure);
     emit(sample)?;

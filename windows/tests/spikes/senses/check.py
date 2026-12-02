@@ -40,6 +40,8 @@ def check_capture(baseline, covered, pixels, output):
     for field in ("title", "source", "dpi"):
         require(baseline_setup[field] == covered_setup[field], f"baseline and covered differ in {field}")
     require(first["source"] == second["source"] == baseline_setup["source"], "unmatched capture source")
+    require(all(row.get("stimulus", "static") == "static" for row in (baseline_setup, covered_setup, first, second)),
+            "overlap qualification requires static fixture captures")
     swatch = single(overlapped, "overlap-confirmed")
     require(overlapped.index(covered_setup) < overlapped.index(swatch) < overlapped.index(second), "overlap outside capture case")
     for result in (first, second):
