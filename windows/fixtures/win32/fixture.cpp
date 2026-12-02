@@ -21,6 +21,10 @@ constexpr COLORREF pink = RGB(0xEA, 0x34, 0xB9);
 constexpr COLORREF green = RGB(0x24, 0xC7, 0x8F);
 constexpr UINT_PTR lateWindowTimer = 1;
 constexpr UINT_PTR childExitTimer = 2;
+constexpr UINT_PTR refreshTimer = 3;
+constexpr RECT refreshTile{376, 18, 400, 42};
+constexpr COLORREF refreshBlue = RGB(0x24, 0x5A, 0xDC);
+constexpr COLORREF refreshAmber = RGB(0xC5, 0x8F, 0x19);
 const std::array accessibleNameProperties{PROPID_ACC_NAME, Name_Property_GUID};
 
 enum Control : int {
@@ -34,6 +38,7 @@ struct Options {
     bool lateSecondWindow = false;
     bool childFixture = false;
     bool isChild = false;
+    bool captureRefresh = false;
 };
 
 struct MainWindow {
@@ -44,6 +49,8 @@ struct MainWindow {
     std::array<HWND, 3> namedControls{};
     IAccPropServices* accessibility = nullptr;
     unsigned count = 0;
+    bool captureRefresh = false;
+    bool refreshLit = false;
 };
 
 bool ParseOptions(Options& options) {
@@ -65,6 +72,8 @@ bool ParseOptions(Options& options) {
             options.childFixture = true;
         } else if (argument == L"--fixture-child" && argc == 2) {
             options.isChild = true;
+        } else if (argument == L"--senses-wgc-refresh" && argc == 2) {
+            options.captureRefresh = true;
         } else {
             valid = false;
         }
@@ -312,7 +321,23 @@ LRESULT CALLBACK MainProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
                     return 0;
             }
             break;
+        case WM_PAINT:
+            if (state && state->captureRefresh) {
+                PAINTSTRUCT paint{};
+                HDC dc = BeginPaint(window, &paint);
+                HBRUSH brush = CreateSolidBrush(state->refreshLit ? refreshAmber : refreshBlue);
+                FillRect(dc, &refreshTile, brush);
+                DeleteObject(brush);
+                EndPaint(window, &paint);
+                return 0;
+            }
+            break;
         case WM_TIMER:
+            if (wParam == refreshTimer && state->captureRefresh) {
+                state->refreshLit = !state->refreshLit;
+                InvalidateRect(window, &refreshTile, FALSE);
+                return 0;
+            }
             KillTimer(window, wParam);
             if (wParam == lateWindowTimer) {
                 SendMessageW(window, WM_COMMAND, MAKEWPARAM(OpenSecondWindow, 0), 0);
@@ -373,6 +398,7 @@ int RunFixture(HINSTANCE instance, int show, const Options& options, IAccPropSer
 
     MainWindow state{};
     state.accessibility = accessibility;
+    state.captureRefresh = options.captureRefresh;
     HMENU menu = CreateFixtureMenu();
     if (!menu) {
         return 1;
@@ -402,7 +428,8 @@ int RunFixture(HINSTANCE instance, int show, const Options& options, IAccPropSer
         ShowWindow(window, options.isChild ? SW_SHOWNOACTIVATE : show);
     }
     UpdateWindow(window);
-    if ((options.lateSecondWindow && !SetTimer(window, lateWindowTimer, 800, nullptr))
+    if ((options.captureRefresh && !SetTimer(window, refreshTimer, 250, nullptr))
+        || (options.lateSecondWindow && !SetTimer(window, lateWindowTimer, 800, nullptr))
         || (options.isChild && !SetTimer(window, childExitTimer, 10000, nullptr))
         || (options.childFixture && !LaunchChildFixture())) {
         DestroyWindow(window);
