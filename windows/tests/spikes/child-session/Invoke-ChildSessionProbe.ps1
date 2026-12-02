@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Inspect', 'Connect', 'EnableTemporarily')]
+    [ValidateSet('Inspect', 'Diagnose', 'Connect', 'EnableTemporarily')]
     [string]$Mode = 'Inspect',
     [switch]$ScheduleInteractive,
     [string]$OutputPath,
@@ -48,7 +48,7 @@ if ($ScheduleInteractive) {
         $action = New-ScheduledTaskAction -Execute $powerShell -Argument $actionArgs
         $runLevel = if ($Mode -eq 'EnableTemporarily' -and -not $CompileOnly) { 'Highest' } else { 'Limited' }
         $principal = New-ScheduledTaskPrincipal -UserId $sid -LogonType Interactive -RunLevel $runLevel
-        $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 2) `
+        $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 3) `
             -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
         Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings | Out-Null
         $registered = $true
@@ -56,7 +56,7 @@ if ($ScheduleInteractive) {
 
         $elapsed = [Diagnostics.Stopwatch]::StartNew()
         while (-not (Test-Path -LiteralPath $resultPath -PathType Leaf)) {
-            if ($elapsed.Elapsed.TotalSeconds -ge 130) {
+            if ($elapsed.Elapsed.TotalSeconds -ge 190) {
                 $info = Get-ScheduledTaskInfo -TaskName $taskName
                 $records = @(New-ProbeError 'interactive_task_no_result' $info.LastTaskResult)
                 break
