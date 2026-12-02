@@ -79,8 +79,14 @@ internal static class ChildSessionProbe
 
             if (args[0] != "Inspect" && args[0] != "Diagnose" && args[0] != "Connect" && args[0] != "EnableTemporarily")
                 return Fail("invalid_arguments", null);
-            bool nativeHost = args[args.Length - 1] == "--native-host";
-            int argumentCount = args.Length - (nativeHost ? 1 : 0);
+            const string explicitSizeOption = "--desktop-1024x768";
+            bool explicitDesktopSize = args[args.Length - 1] == explicitSizeOption;
+            int argumentCount = args.Length - (explicitDesktopSize ? 1 : 0);
+            bool nativeHost = argumentCount > 0 && args[argumentCount - 1] == "--native-host";
+            if (explicitDesktopSize && !nativeHost)
+                return Fail("invalid_arguments", null);
+            if (nativeHost)
+                --argumentCount;
             bool mutating = args[0] == "Connect" || args[0] == "EnableTemporarily";
             GuestPins expected = null;
             if (mutating)
@@ -108,7 +114,7 @@ internal static class ChildSessionProbe
                     return Fail("previous_probe_interrupted", null);
                 }
 
-                try { return RunProbe(args[0], expected, nativeHost); }
+                try { return RunProbe(args[0], expected, nativeHost, explicitDesktopSize ? explicitSizeOption : null); }
                 finally { gate.ReleaseMutex(); }
             }
         }
@@ -182,7 +188,7 @@ internal static class ChildSessionProbe
         return 0;
     }
 
-    private static int RunProbe(string mode, GuestPins pins, bool nativeHost)
+    private static int RunProbe(string mode, GuestPins pins, bool nativeHost, string desktopSizeOption)
     {
         uint parent = ParentSession();
         bool wasEnabled = ChildSessionsEnabled();
@@ -264,6 +270,8 @@ internal static class ChildSessionProbe
             {
                 executable = Path.Combine(Path.GetDirectoryName(executable), "RdpNativeHost.exe");
                 arguments = diagnose ? "--supervised-diagnose" : "--supervised-connect";
+                if (desktopSizeOption != null)
+                    arguments += " " + desktopSizeOption;
             }
             var start = new ProcessStartInfo(executable, arguments)
             {

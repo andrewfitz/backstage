@@ -8,6 +8,7 @@ param(
     [string]$ExpectedMachineGuid,
     [string]$ExpectedMacAddress,
     [switch]$NativeHost,
+    [switch]$ExplicitDesktopSize,
     [switch]$CompileOnly
 )
 
@@ -37,6 +38,9 @@ $pinArguments = @()
 if ($NativeHost -and $Mode -eq 'Inspect' -and -not $CompileOnly) {
     Publish-ProbeResult @((New-ProbeError 'invalid_arguments' 1)) 1
 }
+if ($ExplicitDesktopSize -and -not $NativeHost) {
+    Publish-ProbeResult @((New-ProbeError 'invalid_arguments' 1)) 1
+}
 if ($Mode -in 'Connect', 'EnableTemporarily' -and -not $CompileOnly) {
     $machineGuid = [guid]::Empty
     if ($ExpectedComputerName -notmatch '\A[A-Za-z0-9][A-Za-z0-9_-]{0,14}\z' -or
@@ -64,6 +68,7 @@ if ($ScheduleInteractive) {
             "-File `"$PSCommandPath`" -Mode $Mode -OutputPath `"$resultPath`""
         if ($CompileOnly) { $actionArgs += ' -CompileOnly' }
         if ($NativeHost) { $actionArgs += ' -NativeHost' }
+        if ($ExplicitDesktopSize) { $actionArgs += ' -ExplicitDesktopSize' }
         if ($pinArguments.Count) {
             $actionArgs += " -ExpectedComputerName $($pinArguments[0]) -ExpectedMachineGuid $($pinArguments[1]) -ExpectedMacAddress $($pinArguments[2])"
         }
@@ -121,6 +126,7 @@ try {
             $stage = 'stage_native_host'
             Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'RdpNativeHost.exe') -Destination $runDirectory
             $modeArguments += '--native-host'
+            if ($ExplicitDesktopSize) { $modeArguments += '--desktop-1024x768' }
             $stage = 'run_probe'
         }
         $records = @(& $executable @modeArguments)
