@@ -13,3 +13,5 @@
 // The control layer serializes monitor operations on each slot.
 NTSTATUS BsdMonitorPlug(WDFDEVICE device, const BSD_PLUG& request);
 NTSTATUS BsdMonitorUnplug(WDFDEVICE device, UINT32 slot);
+
+[[noreturn]] void BsdFailControlDrain(WDFDEVICE device, ULONG reason);

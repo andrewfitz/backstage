@@ -7,7 +7,7 @@ import tempfile
 
 tests = Path(__file__).resolve().parent
 source = (tests.parent / "Driver.cpp").read_text(encoding="utf-8")
-worker = source[source.index("class FrameWorker"):source.index("struct MonitorContext")]
+worker = source[source.index("[[noreturn]] void FailDriver"):source.index("struct MonitorContext")]
 # Replace the renderer only. The event waits, references, callbacks' Stop entry
 # point and deletion election come from the production class.
 render_start = worker.index("    void ConsumeFrames()")

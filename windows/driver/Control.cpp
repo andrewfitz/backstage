@@ -3,6 +3,9 @@
 #include "ControlSlot.h"
 
 #include <bcrypt.h>
+#include <intrin.h>
+
+#include <atomic>
 #include <cstring>
 
 namespace {
@@ -49,6 +52,61 @@ public:
 
 private:
     SRWLOCK& lock_;
+};
+
+class ControlDrainWatchdog {
+public:
+    explicit ControlDrainWatchdog(WDFDEVICE device) : device_(device)
+    {
+        timer_ = CreateThreadpoolTimer(OnDeadline, this, nullptr);
+        if (!timer_) {
+            BsdFailControlDrain(device_, 9);
+        }
+        constexpr LONGLONG drainTimeoutMs = 10000;
+        constexpr DWORD reportGraceMs = 2000;
+        // Threadpool timers take relative deadlines in negative 100 ns units.
+        constexpr auto relative = static_cast<ULONGLONG>(-10000 * drainTimeoutMs);
+        FILETIME due{static_cast<DWORD>(relative), static_cast<DWORD>(relative >> 32)};
+        SetThreadpoolTimer(timer_, &due, reportGraceMs, 0);
+    }
+
+    ~ControlDrainWatchdog()
+    {
+        auto expected = State::Draining;
+        if (!state_.compare_exchange_strong(expected, State::Complete)) {
+            // A deadline callback already owns the critical-error path. Keep
+            // the fallback armed while that callback may still be in IddCx.
+            WaitForThreadpoolTimerCallbacks(timer_, FALSE);
+            __fastfail(FAST_FAIL_FATAL_APP_EXIT);
+        }
+        SetThreadpoolTimer(timer_, nullptr, 0, 0);
+        WaitForThreadpoolTimerCallbacks(timer_, TRUE);
+        CloseThreadpoolTimer(timer_);
+    }
+
+    ControlDrainWatchdog(const ControlDrainWatchdog&) = delete;
+    ControlDrainWatchdog& operator=(const ControlDrainWatchdog&) = delete;
+
+private:
+    enum class State { Draining, Reporting, Complete };
+
+    static void CALLBACK OnDeadline(PTP_CALLBACK_INSTANCE instance, void* context, PTP_TIMER)
+    {
+        auto& watchdog = *static_cast<ControlDrainWatchdog*>(context);
+        auto expected = State::Draining;
+        if (watchdog.state_.compare_exchange_strong(expected, State::Reporting)) {
+            CallbackMayRunLong(instance);
+            BsdFailControlDrain(watchdog.device_, 8);
+        }
+        if (expected == State::Reporting) {
+            // A later tick is independent of any lock the report is waiting on.
+            __fastfail(FAST_FAIL_FATAL_APP_EXIT);
+        }
+    }
+
+    const WDFDEVICE device_;
+    std::atomic<State> state_{State::Draining};
+    PTP_TIMER timer_ = nullptr;
 };
 
 template <typename Callback>
@@ -521,6 +579,9 @@ void BsdControlSurpriseRemoval(WDFDEVICE device)
 
 NTSTATUS BsdControlStop(WDFDEVICE device)
 {
+    // The suspend callback keeps the device alive until all admitted operations
+    // return. The watchdog runs independently of both WDF and the control lock.
+    ControlDrainWatchdog watchdog(device);
     auto& control = *GetControlState(device);
     {
         ControlLock lock(control.lock);
@@ -530,7 +591,9 @@ NTSTATUS BsdControlStop(WDFDEVICE device)
     // Self-managed I/O stops before D0 exit. The WDFDEVICE parents these
     // objects. Stop the timer and drain their callbacks before the class
     // extension finishes shutting down the device. Queued departures that
-    // have not started skip IddCx and can be retried after a restart.
+    // have not started skip IddCx and can be retried after a restart. Keep
+    // their real WDF drains even on timeout: returning while a call is live
+    // could allow IddCx to destroy the objects it is still using.
     WdfTimerStop(control.timer, TRUE);
     for (auto workItem : control.departures) {
         WdfWorkItemFlush(workItem);
