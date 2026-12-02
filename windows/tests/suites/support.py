@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,8 @@ import subprocess
 from threading import Lock
 import time
 from uuid import uuid4
+
+from guest import system_powershell
 
 
 class SuiteSkip(Exception):
@@ -22,10 +25,21 @@ def require(condition, message):
         raise AssertionError(message)
 
 
+def daemon_task_suffix(canonical_home):
+    # Match backstage_ipc::daemon_task_name, including its unpadded hexadecimal hash.
+    path = str(canonical_home).replace('/', '\\')
+    if path.startswith('\\\\?\\'):
+        path = path[4:]
+    elif path.startswith('\\\\'):
+        path = 'UNC\\' + path[2:]
+    digest = sha256(path.rstrip('\\').lower().encode('utf-8')).digest()
+    return f"{int.from_bytes(digest[:8], 'big'):x}"
+
+
 class ProcessWait:
     """Wait for the exact process returned by a successful fixture launch."""
 
-    def __init__(self, pid):
+    def __init__(self, pid, started_at=None):
         kernel = ctypes.WinDLL("kernel32.dll", use_last_error=True)
         self._close = kernel.CloseHandle
         self._close.argtypes = (wintypes.HANDLE,)
@@ -37,11 +51,26 @@ class ProcessWait:
         open_process.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
         open_process.restype = wintypes.HANDLE
         self.pid = pid
-        self.handle = open_process(0x00100000, False, pid)  # SYNCHRONIZE
+        access = 0x00100000  # SYNCHRONIZE
+        if started_at is not None:
+            access |= 0x1000  # PROCESS_QUERY_LIMITED_INFORMATION
+        self.handle = open_process(access, False, pid)
         if not self.handle:
             error = ctypes.get_last_error()
             if error != 87:  # Windows returns ERROR_INVALID_PARAMETER for an absent PID.
                 raise ctypes.WinError(error)
+        elif started_at is not None:
+            get_times = kernel.GetProcessTimes
+            get_times.argtypes = (wintypes.HANDLE, *([ctypes.POINTER(wintypes.FILETIME)] * 4))
+            get_times.restype = wintypes.BOOL
+            created, exited, kernel_time, user = (wintypes.FILETIME() for _ in range(4))
+            if not get_times(self.handle, ctypes.byref(created), ctypes.byref(exited),
+                             ctypes.byref(kernel_time), ctypes.byref(user)):
+                error = ctypes.get_last_error()
+                self.close()
+                raise ctypes.WinError(error)
+            if (created.dwHighDateTime << 32 | created.dwLowDateTime) != started_at:
+                self.close()  # This PID now belongs to a different process.
 
     def exited(self):
         if not self.handle:
@@ -95,6 +124,10 @@ class Suite:
         self._lock = Lock()
         self._calls = 0
         self._processes = []
+        self._daemons = {}
+        self._task_home = None
+        self._task_executable = None
+        self._task_suffix = None
         self._verified_scope = False
         self.skipped = []
 
@@ -125,6 +158,9 @@ class Suite:
             environment[canonical_key] = str(value)
         environment["BACKSTAGE_SESSION"] = self.session_id(session)
         arguments = [str(arg) for arg in argv]
+        verb = arguments[0] if arguments else None
+        if self._verified_scope and verb == "stop":
+            self._remember_daemon()
         started = time.monotonic()
         try:
             result = subprocess.run(
@@ -136,6 +172,9 @@ class Suite:
             self._record("command-error", args=arguments, session=environment["BACKSTAGE_SESSION"],
                          duration=time.monotonic() - started, error=str(error))
             raise
+        finally:
+            if self._verified_scope and verb in {"start", "launch"}:
+                self._remember_daemon()
 
         stdout = result.stdout.decode("utf-8", "replace")
         stderr = result.stderr.decode("utf-8", "replace")
@@ -191,9 +230,36 @@ class Suite:
                 f"Backstage could not verify the disposable home: {result}")
         return result
 
+    def _remember_daemon(self):
+        try:
+            state = json.loads((self.home / "daemon.json").read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        pid, started_at = state.get("pid"), state.get("started_at")
+        require(type(pid) is int and 0 < pid <= 0xFFFFFFFF and type(started_at) is int and started_at > 0,
+                "the disposable daemon discovery record has no process identity")
+        identity = (pid, started_at)
+        with self._lock:
+            if identity not in self._daemons:
+                self._daemons[identity] = ProcessWait(pid, started_at)
+
+    def _task(self, operation):
+        state = system_powershell(
+            Path(__file__).with_name("SuiteTask.ps1"), "-Operation", operation,
+            "-HomeSuffix", self._task_suffix,
+            "-SuiteHome", self._task_home, "-Executable", self._task_executable,
+        )
+        expected = {"absent"} if operation == "Preflight" else {"absent", "deleted"}
+        require(state in expected, f"scheduled task {operation} returned unexpected evidence: {state!r}")
+        self._record("scheduled-task", operation=operation, state=state)
+
     def preflight(self):
         result = self._checked_status()
         require(result["daemon"] is None, "a daemon already owns the new Backstage test home")
+        self._task_home = result["home"]
+        self._task_executable = self.cli.with_name("backstage-tray.exe").resolve(strict=True)
+        self._task_suffix = daemon_task_suffix(self.home.resolve())
+        self._task("Preflight")
         self._verified_scope = True
 
     def cleanup(self):
@@ -205,10 +271,16 @@ class Suite:
                 stopped = self.json("stop", "--all", session="runner", timeout=30)
                 require(stopped.get("ok") is True, f"disposable daemon cleanup failed: {stopped}")
             self.eventually(lambda: not state.exists(), "disposable daemon state removal", timeout=15)
+            # The daemon joins its task registration thread after serve drops daemon.json.
+            self.eventually(lambda: all(proc.exited() for proc in self._daemons.values()),
+                            "disposable daemon processes and task registration to exit", timeout=15)
+            self._task("Cleanup")
             self.eventually(lambda: all(proc.exited() for proc in self._processes),
                             "every tracked fixture process to exit", timeout=15)
             require(self.json("list", "--all", session="runner").get("apps") == [],
                     "the disposable home still lists managed apps")
         finally:
             for proc in self._processes:
+                proc.close()
+            for proc in self._daemons.values():
                 proc.close()
