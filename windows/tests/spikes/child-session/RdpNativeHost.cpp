@@ -12,6 +12,7 @@
 #include <new>
 #include <string>
 
+#include "LimitedViewerChannel.h"
 #include "RdpDispatchDiagnostics.h"
 
 #ifdef __MINGW32__
@@ -33,15 +34,21 @@ constexpr wchar_t loopback[] = L"localhost";
 constexpr char desktopSizeOption[] = "--desktop-1024x768";
 bool supervised = false;
 bool connecting = false;
+bool limitedViewer = false;
 bool explicitDesktopSize = false;
-std::wstring permit;
+std::wstring permit, limitedScratch;
+limited_viewer::Channel limitedChannel;
 int exitCode = EXIT_FAILURE;
+
+std::wstring output_path(const wchar_t* file) {
+    return limitedScratch.empty() ? file : limitedScratch + L"\\" + file;
+}
 
 bool checkpoint(const char* name, unsigned budget = 20000) {
     std::printf("{\"event\":\"native_host_stage\",\"stage\":\"%s\"}\n", name);
     if (!supervised) return true;
-    HANDLE file = CreateFileW(L"viewer-stage.txt", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE file = CreateFileW(output_path(L"viewer-stage.txt").c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return false;
     char data[128];
     const int size = std::snprintf(data, sizeof(data), "%s\n%u\n", name, budget);
@@ -462,9 +469,32 @@ bool mutex_held(const wchar_t* name) {
     return status == WAIT_TIMEOUT;
 }
 
+bool protected_working_directory() {
+    wchar_t module[MAX_PATH], current[MAX_PATH];
+    const DWORD moduleLength = GetModuleFileNameW(nullptr, module, MAX_PATH);
+    const DWORD currentLength = GetCurrentDirectoryW(MAX_PATH, current);
+    if (!moduleLength || moduleLength >= MAX_PATH || !currentLength || currentLength >= MAX_PATH) return false;
+    wchar_t* baseName = std::wcsrchr(module, L'\\');
+    if (!baseName) return false;
+    *baseName = L'\0';
+    return _wcsicmp(module, current) == 0;
+}
+
 bool supervisor_present() {
+    if (limitedViewer) return limitedChannel.active() && protected_working_directory();
     return !permit.empty() && mutex_held(gateName) && mutex_held(permit.c_str()) &&
            GetFileType(GetStdHandle(STD_INPUT_HANDLE)) == FILE_TYPE_PIPE;
+}
+
+bool prepare_limited_scratch(const char* id, std::wstring& runId) {
+    if (std::strlen(id) != 32 || std::strspn(id, "0123456789abcdef") != 32 || !protected_working_directory())
+        return false;
+    runId.assign(id, id + 32);
+    wchar_t temp[MAX_PATH];
+    const DWORD size = GetTempPathW(MAX_PATH, temp);
+    if (!size || size >= MAX_PATH) return false;
+    limitedScratch = std::wstring(temp, size) + scratchPrefix + runId;
+    return CreateDirectoryW(limitedScratch.c_str(), nullptr) != FALSE;
 }
 
 bool prepare_scratch() {
@@ -484,7 +514,7 @@ bool prepare_scratch() {
 }
 
 int read_command() {
-    HANDLE pipe = GetStdHandle(STD_INPUT_HANDLE);
+    HANDLE pipe = limitedViewer ? limitedChannel.pipe() : GetStdHandle(STD_INPUT_HANDLE);
     DWORD available = 0;
     if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr)) return -1;
     if (available == 0) return 0;
@@ -513,6 +543,7 @@ bool pump(HWND window) {
 
 bool wait_for_grant(HWND window) {
     if (!checkpoint("native_waiting_for_authorization")) return false;
+    if (limitedViewer && !limitedChannel.report('R')) return false;
     const auto deadline = GetTickCount64() + 15000;
     while (GetTickCount64() < deadline && pump(window)) {
         const int command = read_command();
@@ -532,10 +563,10 @@ bool wait_for_connection(HWND window, IDispatch* client, const RdpEvents& events
         if (FAILED(hr) || connection.data.vt != VT_I2) return false;
         const bool connected = connection.data.iVal == 1;
         if (connected && events.loggedOn && !reportedLogin) {
-            if (!checkpoint("native_login_live", 35000)) return false;
+            if (!checkpoint("native_login_live", 35000) || (limitedViewer && !limitedChannel.report('L'))) return false;
             reportedLogin = true;
-        } else if (connected && !wasConnected && !checkpoint("native_transport_live", 35000)) {
-            return false;
+        } else if (connected && !wasConnected) {
+            if (!checkpoint("native_transport_live", 35000) || (limitedViewer && !limitedChannel.report('T'))) return false;
         }
         if (wasConnected && !connected) return false;
         wasConnected = connected;
@@ -584,7 +615,9 @@ bool read_or_connect(HWND window, HWND child, IOleObject* control) {
         std::puts("{\"event\":\"error\",\"stage\":\"native_connect_readback_unverified\"}");
     } else {
         std::puts("{\"event\":\"connect_requested\"}");
-        const HRESULT connected = step("native_connect", [&] { return rdp_diagnostics::connect(client.get()); });
+        const HRESULT connected = step("native_connect", [&] {
+            return rdp_diagnostics::connect(client.get(), output_path(L"native-com-error.json").c_str());
+        });
         if (SUCCEEDED(connected)) {
             std::puts("{\"event\":\"connect_returned\"}");
             passed = wait_for_connection(window, client.get(), *events);
@@ -695,7 +728,11 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wParam, LPARAM lP
 int main(int argc, char** argv) {
     explicitDesktopSize = argc > 1 && std::strcmp(argv[argc - 1], desktopSizeOption) == 0;
     if (explicitDesktopSize) --argc;
-    if (argc == 2 && std::strcmp(argv[1], "--supervised-diagnose") == 0) {
+    if (argc == 5 && std::strcmp(argv[1], "--supervised-connect-limited") == 0) {
+        supervised = true;
+        connecting = true;
+        limitedViewer = true;
+    } else if (argc == 2 && std::strcmp(argv[1], "--supervised-diagnose") == 0) {
         supervised = true;
     } else if (argc == 2 && std::strcmp(argv[1], "--supervised-connect") == 0) {
         supervised = true;
@@ -703,15 +740,20 @@ int main(int argc, char** argv) {
     } else if (argc != 1) {
         return EXIT_FAILURE;
     }
+    std::wstring runId;
     if (supervised) {
-        if (!prepare_scratch()) {
+        const bool ready = limitedViewer ? prepare_limited_scratch(argv[4], runId) : prepare_scratch();
+        if (!ready) {
             std::puts("{\"event\":\"error\",\"stage\":\"viewer_supervisor_required\"}");
             return EXIT_FAILURE;
         }
         FILE* output = nullptr;
-        if (_wfreopen_s(&output, L"viewer.jsonl", L"wb", stdout) != 0 || !output) return EXIT_FAILURE;
+        if (_wfreopen_s(&output, output_path(L"viewer.jsonl").c_str(), L"wb", stdout) != 0 || !output) return EXIT_FAILURE;
     }
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (limitedViewer && FAILED(step("native_limited_supervisor", [&] {
+            return limitedChannel.open(runId, argv[2], argv[3]) ? S_OK : E_FAIL;
+        }))) return EXIT_FAILURE;
     DWORD session = 0;
     if (!ProcessIdToSessionId(GetCurrentProcessId(), &session) || session == 0 ||
         session != WTSGetActiveConsoleSessionId()) {

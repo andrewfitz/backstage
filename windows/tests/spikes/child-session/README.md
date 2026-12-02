@@ -24,23 +24,14 @@ $guest = @{
 & $probe -ScheduleInteractive -Mode Connect @guest
 ```
 
-When the setting is disabled, run the temporary-enable mode from the dedicated VM's signed-in administrator PowerShell, or from an administrator SSH session for that same account.
-
-```powershell
-# From the signed-in administrative desktop
-& $probe -Mode EnableTemporarily @guest
-
-# From administrator SSH
-& $probe -ScheduleInteractive -Mode EnableTemporarily @guest
-```
+For an elevated connection attempt or temporary WTS enable, use the protected prebuilt launcher below from the dedicated VM's elevated interactive console. Both the executable and the source-compiling wrapper allow ordinary `Connect` only from an unelevated medium-integrity process with WTS already enabled.
 
 Add `-OutputPath <path>` to keep the JSON Lines output. Add `-CompileOnly` to check compilation using inbox Windows PowerShell and .NET Framework. A scheduled run uses the caller's existing interactive logon and unregisters its task after the run.
 
-For a prebuilt run, compile `ChildSessionProbe.cs` and `ChildSessionSafety.cs` together against the .NET Framework 4.8.1 reference assemblies. Use `/target:exe`, the guest's platform, and references to `mscorlib.dll`, `System.dll`, `System.Drawing.dll`, and `System.Windows.Forms.dll`. Invoke the executable from the console account's interactive task or desktop and capture stdout and its exit code. `Inspect` and `Diagnose` take no pins. Pass the same three pins as positional arguments to the connection modes. [Microsoft .NET Framework reference assemblies](https://www.nuget.org/packages/Microsoft.NETFramework.ReferenceAssemblies.net481/)
+For a prebuilt run, compile `ChildSessionProbe.cs`, `ChildSessionSafety.cs`, and `LimitedNativeViewer.cs` together against the .NET Framework 4.8.1 reference assemblies. Use `/target:exe`, the guest's platform, and references to `mscorlib.dll`, `System.dll`, `System.Core.dll`, `System.Drawing.dll`, and `System.Windows.Forms.dll`. Invoke the executable from the console account's interactive task or desktop and capture stdout and its exit code. `Inspect` and `Diagnose` take no pins. Pass the same three pins as positional arguments to the connection modes. [Microsoft .NET Framework reference assemblies](https://www.nuget.org/packages/Microsoft.NETFramework.ReferenceAssemblies.net481/)
 
 ```powershell
 .\ChildSessionProbe.exe Connect GUEST-NAME GUEST-GUID GUEST-MAC
-.\ChildSessionProbe.exe EnableTemporarily GUEST-NAME GUEST-GUID GUEST-MAC
 ```
 
 A passing connection has matching child IDs in `owned_child_observed`, `connected`, and `child_cleanup`, a `setting_after` value matching `preflight`, and exit code 0. The `process_machine` and `native_machine` fields identify the actual viewer supervisor and guest architecture (`0xAA64` is ARM64, `0x8664` is x64). The log contains WTS IDs, booleans, and numeric connection or failure codes. [WTS child ID](https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/nf-wtsapi32-wtsgetchildsessionid), [ActiveX events](https://learn.microsoft.com/en-us/windows/win32/termserv/imstscaxevents-interface), [Windows machine codes](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#machine-types)
@@ -101,7 +92,7 @@ Live class 11 `Diagnose` reached the STA message loop and AxHost handle creation
 `RdpNativeHost.cpp` hosts class 11 in a fixed-size, nonactivating Win32 window from the signed-in console. It emits a marker before and after each OLE call, including client-site attachment, persistence initialization, in-place display and detachment. `native_host_ready` requires a valid control window beneath the host. A successful process exit also requires teardown to finish.
 
 ```bat
-cl /nologo /std:c++17 /EHsc /W4 /WX /MT RdpNativeHost.cpp /link ole32.lib oleaut32.lib user32.lib uuid.lib wtsapi32.lib
+cl /nologo /std:c++17 /EHsc /W4 /WX /MT RdpNativeHost.cpp /link ole32.lib oleaut32.lib user32.lib uuid.lib wtsapi32.lib advapi32.lib
 ```
 
 Run `RdpNativeHost.exe` without arguments in a bounded interactive task and capture stdout for read-only containment. The host reports `native_host_ready` after confirming that the ActiveX window belongs to the local container. [Client-site attachment](https://learn.microsoft.com/en-us/windows/win32/api/oleidl/nf-oleidl-ioleobject-setclientsite), [persistence initialization](https://learn.microsoft.com/en-us/windows/win32/api/ocidl/nf-ocidl-ipersiststreaminit-initnew), [OLE activation](https://learn.microsoft.com/en-us/windows/win32/api/oleidl/nf-oleidl-ioleobject-doverb)
@@ -110,7 +101,6 @@ Place the same-architecture `RdpNativeHost.exe` alongside the prebuilt C# superv
 
 ```powershell
 .\ChildSessionProbe.exe Diagnose --native-host
-.\ChildSessionProbe.exe EnableTemporarily GUEST-NAME GUEST-GUID GUEST-MAC --native-host
 # On a guest where WTS is already enabled
 .\ChildSessionProbe.exe Connect GUEST-NAME GUEST-GUID GUEST-MAC --native-host
 ```
@@ -138,3 +128,17 @@ The ARM64 diagnostic run verified the disconnected state, loopback server, both 
 The current native host reports the host and contained control's client dimensions in their Win32 client coordinate space, the control's DPI, and readbacks for `DesktopWidth`, `DesktopHeight`, `ColorDepth`, and `RDPPort`. A guarded connection measures them immediately before the final WTS readback and `Connect`. Run `RdpNativeHost.exe` or `ChildSessionProbe.exe Diagnose --native-host` in the signed-in console to collect the same measurements without enabling WTS or attempting a connection. [Client dimensions](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getclientrect)
 
 Append `--desktop-1024x768` after `--native-host`, or use `-ExplicitDesktopSize` with `-NativeHost` in the PowerShell wrapper, for a separate size experiment. The host logs `native_desktop_size_opt_in` before setting both documented desktop dimensions and requires exact readback of the chosen 1024 × 768 size. Diagnose still skips the connection in this mode. The default path measures the class defaults.
+
+### Limited Interactive connection experiment
+
+Install `Invoke-LinkedChildSessionProbe.ps1` and the same-architecture prebuilt `ChildSessionProbe.exe` and `RdpNativeHost.exe` under `%ProgramFiles%\BackstageTests\E0ChildSession` in the dedicated guest. Use administrators or system ownership and write access for the kit, with read and execute access for the console account. Run the protected launcher from an existing elevated console for the signed-in user. Supply separate SHA-256 digests from the external trusted build. The launcher checks ownership, checks both digests, and holds both binaries open without write or delete sharing before invoking the supervisor. The supervisor independently repeats the checks before launching the viewer.
+
+```powershell
+$kit = Join-Path $env:ProgramFiles 'BackstageTests\E0ChildSession'
+& (Join-Path $kit 'Invoke-LinkedChildSessionProbe.ps1') @guest `
+    -ExpectedSupervisorSha256 $supervisorSha256 -ExpectedViewerSha256 $viewerSha256
+```
+
+The elevated supervisor obtains the active console account's linked medium token and creates the verified viewer suspended on `winsta0\default` in a private, single-process kill-on-close job. It checks the actual executable, job membership, user SID, console session, integrity, elevation and logon LUID before resuming the exact worker. It then requires the kernel-reported pipe peer PID to match the still-live held process handle before it can enable WTS and authorize `Connect`. The worker checks the elevated server and stays in the protected working directory. The launch uses the caller's existing Windows rights. A token, process creation, job, or channel failure ends the attempt before WTS enable. [Linked token](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-token_linked_token), [process creation](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessasuserw), [job assignment at creation](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute)
+
+The supervisor stops only the process identified by its original creation handle and checks that it exited before WTS cleanup and restoration. Recovery records stay in the protected kit's `Recovery` folder if cleanup is uncertain. Use `limited_viewer_diagnostics_retained` to find the viewer's absolute output under console-user `%TEMP%\BackstageE0Child-<run-id>`. Add `-ExplicitDesktopSize` for the separate size opt-in. [Named pipe client identity](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getnamedpipeclientprocessid), [job limits](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)

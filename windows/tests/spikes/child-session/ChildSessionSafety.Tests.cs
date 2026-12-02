@@ -14,9 +14,22 @@ public static class ChildSessionSafetyTests
     public static void Run()
     {
         GuestIdentity();
+        UnprotectedMutationRequiresUnelevatedConnect();
         CleanupFailurePreservesOwnership();
         VerifiedCleanupRestoresSetting();
         Console.WriteLine("Child-session safety checks passed");
+    }
+
+    private static void UnprotectedMutationRequiresUnelevatedConnect()
+    {
+        Check(ChildSessionSafety.AllowsUnprotectedMutation("Connect", () => true),
+            "allow a medium unelevated connection with the current shared setting");
+        Check(!ChildSessionSafety.AllowsUnprotectedMutation("Connect", () => false),
+            "reject an elevated or unverified raw connection");
+        int tokenChecks = 0;
+        Check(!ChildSessionSafety.AllowsUnprotectedMutation("EnableTemporarily", () => { ++tokenChecks; return true; }),
+            "the protected supervisor is required to enable WTS under any token");
+        Check(tokenChecks == 0, "reject raw temporary enable before token-dependent preparation");
     }
 
     private static void GuestIdentity()
