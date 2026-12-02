@@ -4,6 +4,7 @@ mod windows;
 
 use super::*;
 use backstage_fixture_hook::CHANNEL_ENV;
+use backstage_win::quote_argument;
 use std::mem::size_of;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};

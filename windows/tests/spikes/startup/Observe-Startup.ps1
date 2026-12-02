@@ -17,6 +17,8 @@ public static class StartupObservation {
     [DllImport("kernel32.dll")] public static extern uint WTSGetActiveConsoleSessionId();
     [DllImport("kernel32.dll", SetLastError=true)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
     [DllImport("kernel32.dll", SetLastError=true)] static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool GetProcessTimes(IntPtr process, out long created, out long exited, out long kernel, out long user);
     [DllImport("advapi32.dll", SetLastError=true)] static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
     [DllImport("advapi32.dll", SetLastError=true)] static extern bool GetTokenInformation(IntPtr token, int kind, IntPtr data, int size, out int actual);
     [DllImport("advapi32.dll")] static extern IntPtr GetSidSubAuthorityCount(IntPtr sid);
@@ -44,6 +46,7 @@ public static class StartupObservation {
 
     public sealed class Facts {
         public int pid, session, integrity;
+        public long birth;
         public bool elevated;
         public string user;
     }
@@ -69,6 +72,10 @@ public static class StartupObservation {
         IntPtr process = OpenProcess(0x1000, false, pid);
         if (process == IntPtr.Zero) throw new Win32Exception();
         try {
+            long created, exited, kernel, userTime;
+            if (!GetProcessTimes(process, out created, out exited, out kernel, out userTime)) {
+                throw new Win32Exception();
+            }
             IntPtr token;
             if (!OpenProcessToken(process, 8, out token)) throw new Win32Exception();
             try {
@@ -79,7 +86,8 @@ public static class StartupObservation {
                     IntPtr sid = Marshal.ReadIntPtr(label);
                     uint last = (uint)(Marshal.ReadByte(GetSidSubAuthorityCount(sid)) - 1);
                     return new Facts {
-                        pid = pid, session = TokenNumber(token, 12), elevated = TokenNumber(token, 20) != 0,
+                        pid = pid, birth = created, session = TokenNumber(token, 12),
+                        elevated = TokenNumber(token, 20) != 0,
                         integrity = Marshal.ReadInt32(GetSidSubAuthority(sid, last)),
                         user = new SecurityIdentifier(Marshal.ReadIntPtr(user)).Value
                     };

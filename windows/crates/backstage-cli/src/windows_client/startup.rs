@@ -1,28 +1,29 @@
+mod native;
+
 use crate::offline::Home;
+use native::spawn_detached;
 use serde::Deserialize;
 use std::{
-    ffi::{OsString, c_void},
+    ffi::{OsStr, OsString, c_void},
     fs::{self, File},
     io::{self, Read},
     os::windows::{
         ffi::OsStringExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
-        process::CommandExt,
     },
     path::{Path, PathBuf},
-    process::{self, Command, Stdio},
-    ptr,
+    process, ptr,
     time::SystemTime,
 };
 use windows_sys::Win32::{
-    Foundation::{HANDLE, MAX_PATH},
+    Foundation::{HANDLE, MAX_PATH, WAIT_OBJECT_0},
     Security::{IsTokenRestricted, TOKEN_DUPLICATE, TOKEN_QUERY},
     System::{
         Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock},
         RemoteDesktop::ProcessIdToSessionId,
         SystemInformation::GetSystemDirectoryW,
         Threading::{
-            CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS, GetCurrentProcess, OpenProcessToken,
+            GetCurrentProcess, GetExitCodeProcess, INFINITE, OpenProcessToken, WaitForSingleObject,
         },
     },
 };
@@ -47,22 +48,24 @@ pub fn activate(home: &Home, exe: &Path) -> io::Result<StartupAttempt> {
     if unsafe { ProcessIdToSessionId(process::id(), &mut session) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    let environment = UserEnvironment::new(token.as_raw_handle())?;
+    let environment = UserEnvironment::new(token.as_raw_handle())?.filtered_block();
     let attempt = StartupAttempt::new(&home.path);
     if session == 0 || backstage_ipc::process_is_elevated()? {
         activate_task(home, &environment)?;
         return Ok(attempt);
     }
 
-    let mut command = detached(exe);
-    command
-        .env_clear()
-        .envs(environment.entries())
-        .current_dir(exe.parent().expect("installed executable has a parent"));
-    if !home.is_default {
-        command.arg("--home").arg(&home.path);
-    }
-    command.spawn()?;
+    let args = if home.is_default {
+        &[][..]
+    } else {
+        &[OsStr::new("--home"), home.path.as_os_str()][..]
+    };
+    spawn_detached(
+        exe,
+        exe.parent().expect("installed executable has a parent"),
+        args,
+        &environment,
+    )?;
     Ok(attempt)
 }
 
@@ -136,32 +139,30 @@ fn current_token() -> io::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(token) })
 }
 
-fn activate_task(home: &Home, environment: &UserEnvironment) -> io::Result<()> {
+fn activate_task(home: &Home, environment: &[u16]) -> io::Result<()> {
     let system = system_directory()?;
     let scheduler = system.join("schtasks.exe");
     let name = backstage_ipc::daemon_task_name(&home.path, home.is_default)?;
-    let status = detached(&scheduler)
-        .env_clear()
-        .envs(environment.entries())
-        .current_dir(system)
-        .args(["/Run", "/TN", &name])
-        .status()?;
-    if !status.success() {
+    let task = spawn_detached(
+        &scheduler,
+        &system,
+        &[OsStr::new("/Run"), OsStr::new("/TN"), OsStr::new(&name)],
+        environment,
+    )?;
+    // The owned process handle remains valid through the wait and exit query.
+    if unsafe { WaitForSingleObject(task.as_raw_handle(), INFINITE) } != WAIT_OBJECT_0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut code = 0;
+    if unsafe { GetExitCodeProcess(task.as_raw_handle(), &mut code) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if code != 0 {
         return Err(io::Error::other(
             "could not run the Backstage daemon task. Start Backstage once from the same user's interactive, unelevated desktop.",
         ));
     }
     Ok(())
-}
-
-fn detached(executable: &Path) -> Command {
-    let mut command = Command::new(executable);
-    command
-        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    command
 }
 
 fn system_directory() -> io::Result<PathBuf> {
@@ -192,11 +193,12 @@ impl UserEnvironment {
         Ok(Self(environment))
     }
 
-    fn entries(&self) -> Vec<(OsString, OsString)> {
-        let mut values = Vec::new();
+    fn filtered_block(&self) -> Vec<u16> {
+        let mut block = Vec::new();
         let mut start = self.0.cast::<u16>();
-        // SAFETY: CreateEnvironmentBlock returns a double-NUL-terminated list of NUL-terminated
-        // UTF-16 strings. This block is owned by self throughout iteration.
+        // CreateEnvironmentBlock provides the user's UTF-16 entries in Windows
+        // environment order. Keep that order, dropping the same variables as
+        // the previous Command path did.
         unsafe {
             while *start != 0 {
                 let mut length = 0;
@@ -212,13 +214,18 @@ impl UserEnvironment {
                             .to_ascii_uppercase()
                             .starts_with("BACKSTAGE_")
                     {
-                        values.push((key, OsString::from_wide(&entry[delimiter + 1..])));
+                        block.extend_from_slice(entry);
+                        block.push(0);
                     }
                 }
                 start = start.add(length + 1);
             }
         }
-        values
+        if block.is_empty() {
+            block.push(0);
+        }
+        block.push(0);
+        block
     }
 }
 

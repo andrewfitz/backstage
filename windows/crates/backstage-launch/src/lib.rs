@@ -198,28 +198,6 @@ pub fn project_root(cwd: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-#[cfg(any(windows, test))]
-fn quote_argument(arg: &[u16], output: &mut Vec<u16>) {
-    const QUOTE: u16 = b'"' as u16;
-    const SLASH: u16 = b'\\' as u16;
-    output.push(QUOTE);
-    let mut slashes = 0;
-    for &unit in arg {
-        if unit == SLASH {
-            slashes += 1;
-            continue;
-        }
-        output.extend(std::iter::repeat_n(SLASH, slashes));
-        if unit == QUOTE {
-            output.extend(std::iter::repeat_n(SLASH, slashes + 1));
-        }
-        slashes = 0;
-        output.push(unit);
-    }
-    output.extend(std::iter::repeat_n(SLASH, slashes * 2));
-    output.push(QUOTE);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,19 +212,6 @@ mod tests {
                 classify(&target, None, false, None),
                 Ok(Eligibility::IsolatedOnly(_))
             ));
-        }
-    }
-
-    #[test]
-    fn preserves_backslashes_next_to_quotes_and_the_argument_end() {
-        for (input, expected) in [
-            ("", "\"\""),
-            (r"C:\has spaces\", r#""C:\has spaces\\""#),
-            (r#"a\"b"#, r#""a\\\"b""#),
-        ] {
-            let mut output = Vec::new();
-            quote_argument(&input.encode_utf16().collect::<Vec<_>>(), &mut output);
-            assert_eq!(String::from_utf16(&output).unwrap(), expected);
         }
     }
 }

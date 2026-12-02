@@ -20,9 +20,12 @@ python .\windows\tests\spikes\startup\run.py prepare @probeArgs
 ```
 
 Keep the printed trial directory. Prepare generates a private
-`BACKSTAGE_HOME`, starts the daemon once to let it register its normal
-interactive task, stops it through the exact home, and checks that the
-inactive task definition matches the test executable, current SID and home.
+`BACKSTAGE_HOME` and starts the daemon once to let it register its normal
+interactive task. The captured `start` must exit and reach EOF on both
+streams before the probe checks that the same tray PID and process creation
+time are still live. The probe then stops it through the exact home and checks
+that the inactive task matches the test executable, current SID and home.
+A retained capture writer times out even if the immediate CLI has exited.
 
 In an **existing elevated console for the same signed-in account**, set the
 same `$probeArgs` and run:

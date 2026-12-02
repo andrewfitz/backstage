@@ -14,7 +14,9 @@ from uuid import uuid4
 from jsonschema import Draft202012Validator
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parents[1] / "suites"))
+from capture import captured_start
 from guest import add_identity_arguments, system_powershell, verify_identity
 from support import DisposableDaemon, require
 
@@ -50,6 +52,14 @@ def check_native(observation, *, elevated, pid=None):
         require(daemon["session"] == console and daemon["user"] == caller["user"]
                 and daemon["integrity"] == 0x2000 and daemon["elevated"] is False,
                 f"daemon did not use the same console user's unelevated medium token: {daemon}")
+
+
+def check_prepare_capture(observation, discovery, pid):
+    check_native(observation, elevated=False, pid=pid)
+    birth = observation["daemons"][0].get("birth")
+    require(type(birth) is int and birth > 0
+            and discovery.get("pid") == pid and discovery.get("started_at") == birth,
+            "the tray observed after captured start is not the discovered process identity")
 
 
 def check_diagnostics(status, doctor, pid, report):
@@ -139,9 +149,13 @@ def run(args):
         command_env = env
         if args.stage == "verify" and verb == "start":
             command_env = env | {"BACKSTAGE_STARTUP_PROBE_SENTINEL": sentinel}
-        result = subprocess.run([str(executable), verb, *options], env=command_env, cwd=executable.parent,
-                                stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
-                                creationflags=subprocess.CREATE_NO_WINDOW, check=False)
+        arguments = [str(executable), verb, *options]
+        if verb == "start":
+            result = captured_start(arguments, env=command_env, directory=executable.parent, timeout=30)
+        else:
+            result = subprocess.run(arguments, env=command_env, cwd=executable.parent,
+                                    stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
+                                    creationflags=subprocess.CREATE_NO_WINDOW, check=False)
         replies.extend((result.stdout, result.stderr))
         value = json.loads(result.stdout)
         require(isinstance(value, dict) and (result.returncode == 0 or not check),
@@ -177,8 +191,13 @@ def run(args):
         daemon.preflight(status, prepared_task=args.stage != "prepare")
         if args.stage == "prepare":
             report["prepareStart"] = command("start")
-            pid_from(report["prepareStart"])
+            pid = pid_from(report["prepareStart"])
             daemon.remember()
+            # The CLI and both capture writers must be gone before this
+            # independent census can confirm the same tray is still serving.
+            report["prepareNative"] = observe(census=True)
+            discovery = json.loads((home / "daemon.json").read_text(encoding="utf-8"))
+            check_prepare_capture(report["prepareNative"], discovery, pid)
             keep_task = True
         elif args.stage == "verify":
             require(observe(census=True)["daemons"] == [], "the prepared home already has a tray process")
