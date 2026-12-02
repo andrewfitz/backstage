@@ -50,6 +50,8 @@ internal static class ChildSessionProbe
                 string journal = null;
                 if (!diagnose)
                 {
+                    if (!LimitedNativeViewer.CurrentTokenIsUnelevatedMedium())
+                        return Fail("protected_prebuilt_supervisor_required", null);
                     if (!Console.IsInputRedirected || !SupervisorHoldsGate(GateName))
                         return Fail("viewer_supervisor_required", null);
                     Guid run;
@@ -95,6 +97,9 @@ internal static class ChildSessionProbe
             if (limitedDigests != null && (!mutating || limitedDigests.Length != 2 ||
                 !IsSha256Digest(limitedDigests[0]) || !IsSha256Digest(limitedDigests[1])))
                 return Fail("invalid_limited_kit_digests_or_mode", null);
+            if (mutating && limitedDigests == null &&
+                !ChildSessionSafety.AllowsUnprotectedMutation(args[0], LimitedNativeViewer.CurrentTokenIsUnelevatedMedium))
+                return Fail("protected_prebuilt_supervisor_required", null);
             GuestPins expected = null;
             if (mutating)
             {

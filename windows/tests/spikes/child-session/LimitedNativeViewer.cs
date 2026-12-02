@@ -371,22 +371,35 @@ internal sealed class LimitedNativeViewer : IDisposable
         return result;
     }
 
+    public static bool CurrentTokenIsUnelevatedMedium()
+    {
+        using (Process self = Process.GetCurrentProcess())
+        using (SafeAccessTokenHandle token = OpenQueryToken(self.SafeHandle))
+            return TokenNumber(token, TokenElevation) == 0 && IntegrityLevel(token) == MediumIntegrity;
+    }
+
     private static string VerifyToken(SafeAccessTokenHandle token, int expectedIntegrity, int elevationType, bool elevated, uint session)
     {
         if (TokenNumber(token, TokenType) != PrimaryToken || TokenNumber(token, TokenElevationType) != elevationType ||
             (TokenNumber(token, TokenElevation) != 0) != elevated || TokenNumber(token, TokenSessionId) != session)
             throw new InvalidOperationException("The process token type, elevation, or console session differs from the expected token.");
+        if (IntegrityLevel(token) != expectedIntegrity)
+            throw new InvalidOperationException("The process token does not have the configured integrity.");
+        using (var identity = new WindowsIdentity(token.DangerousGetHandle())) return identity.User.Value;
+    }
+
+    private static int IntegrityLevel(SafeAccessTokenHandle token)
+    {
         IntPtr info = TokenBuffer(token, TokenIntegrityLevel);
         try
         {
             IntPtr sid = Marshal.ReadIntPtr(info);
             if (!IsValidSid(sid)) throw new InvalidOperationException("The integrity SID is invalid.");
             int count = Marshal.ReadByte(GetSidSubAuthorityCount(sid));
-            if (count < 1 || Marshal.ReadInt32(GetSidSubAuthority(sid, count - 1)) != expectedIntegrity)
-                throw new InvalidOperationException("The process token does not have the configured integrity.");
+            if (count < 1) throw new InvalidOperationException("The process integrity SID has no subauthority.");
+            return Marshal.ReadInt32(GetSidSubAuthority(sid, count - 1));
         }
         finally { Marshal.FreeHGlobal(info); }
-        using (var identity = new WindowsIdentity(token.DangerousGetHandle())) return identity.User.Value;
     }
 
     private static long AuthenticationId(SafeAccessTokenHandle token)

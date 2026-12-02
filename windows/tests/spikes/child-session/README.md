@@ -24,7 +24,7 @@ $guest = @{
 & $probe -ScheduleInteractive -Mode Connect @guest
 ```
 
-When WTS is disabled, use the protected prebuilt launcher below from the dedicated VM's elevated interactive console. The source-compiling wrapper supports read-only modes and an unelevated `Connect` when WTS is already enabled.
+For an elevated connection attempt or temporary WTS enable, use the protected prebuilt launcher below from the dedicated VM's elevated interactive console. Both the executable and the source-compiling wrapper allow ordinary `Connect` only from an unelevated medium-integrity process with WTS already enabled.
 
 Add `-OutputPath <path>` to keep the JSON Lines output. Add `-CompileOnly` to check compilation using inbox Windows PowerShell and .NET Framework. A scheduled run uses the caller's existing interactive logon and unregisters its task after the run.
 

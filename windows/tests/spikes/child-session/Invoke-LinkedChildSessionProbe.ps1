@@ -51,6 +51,15 @@ try {
     Assert-ProtectedPath $PSCommandPath
     Assert-ProtectedPath $supervisor
     Assert-ProtectedPath $viewer
+    $expectedFiles = @('Invoke-LinkedChildSessionProbe.ps1', 'ChildSessionProbe.exe', 'RdpNativeHost.exe')
+    foreach ($entry in Get-ChildItem -LiteralPath $kit -Force) {
+        if ($entry.Name -in $expectedFiles -and -not $entry.PSIsContainer) { continue }
+        if ($entry.Name -ieq 'Recovery' -and $entry.PSIsContainer) {
+            Assert-ProtectedPath $entry.FullName
+            if (-not (Get-ChildItem -LiteralPath $entry.FullName -Force)) { continue }
+        }
+        throw 'The protected kit contains unexpected entry or retained recovery.'
+    }
     if ($ExpectedSupervisorSha256 -cnotmatch '\A[0-9a-fA-F]{64}\z' -or
         $ExpectedViewerSha256 -cnotmatch '\A[0-9a-fA-F]{64}\z') { throw 'Both external hashes are required.' }
 
