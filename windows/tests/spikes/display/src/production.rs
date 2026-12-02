@@ -134,6 +134,29 @@ mod native {
         topology.verify(driver, &[slot])
     }
 
+    fn report_targets(
+        driver: &DriverIdentity,
+        primary: u8,
+        additional: u8,
+        phase: &str,
+        previous: &mut Option<Value>,
+    ) -> Result<()> {
+        let observed = match Config::active()
+            .and_then(|config| config.target_inventory(driver.instance_id()))
+        {
+            Ok(targets) => json!({"targets":targets}),
+            Err(error) => json!({"error":format!("{error:#}")}),
+        };
+        if previous.as_ref() != Some(&observed) {
+            emit(
+                "production-target-inventory",
+                json!({"phase":phase,"primarySlot":primary,"additionalSlot":additional,"observed":observed}),
+            )?;
+            *previous = Some(observed);
+        }
+        Ok(())
+    }
+
     fn measure_mode(
         layout: &VerifiedLayout,
         driver: &DriverIdentity,
@@ -267,6 +290,7 @@ mod native {
             require_console(self.inspector)?;
             self.check_originals()
                 .context("Check console topology before additional-home PLUG")?;
+            report_targets(driver, slot, other_slot, "before-additional", &mut None)?;
             let baseline = self.other_topology.capture_baseline(driver)?;
             let other = self
                 .other
@@ -290,7 +314,15 @@ mod native {
                     == u32::from(other_slot),
                 "Additional home acquired an unexpected display"
             );
+            let mut arrival_targets = None;
             wait_until(DISPLAY_WAIT, || {
+                report_targets(
+                    driver,
+                    slot,
+                    other_slot,
+                    "after-additional",
+                    &mut arrival_targets,
+                )?;
                 checked_layout(&self.other_topology, driver, other_slot)
             })
             .context("Wait for the additional home's distinct CCD desktop")?;
@@ -319,7 +351,15 @@ mod native {
                 .as_mut()
                 .context("Missing additional-home handle")?
                 .unplug(u32::from(other_slot))?;
+            let mut departure_targets = None;
             wait_until(DISPLAY_WAIT, || {
+                report_targets(
+                    driver,
+                    slot,
+                    other_slot,
+                    "after-additional-unplug",
+                    &mut departure_targets,
+                )?;
                 ensure!(
                     self.inspector
                         .state()?

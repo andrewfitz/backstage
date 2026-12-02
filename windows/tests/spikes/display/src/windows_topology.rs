@@ -34,7 +34,7 @@ fn header<T>(
     }
 }
 
-fn target_identity(target: DISPLAYCONFIG_PATH_TARGET_INFO) -> Result<(String, String)> {
+fn target_adapter(target: DISPLAYCONFIG_PATH_TARGET_INFO) -> Result<String> {
     let mut adapter = DISPLAYCONFIG_ADAPTER_NAME {
         header: header::<DISPLAYCONFIG_ADAPTER_NAME>(
             DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME,
@@ -43,6 +43,12 @@ fn target_identity(target: DISPLAYCONFIG_PATH_TARGET_INFO) -> Result<(String, St
         ),
         ..Default::default()
     };
+    unsafe { status(DisplayConfigGetDeviceInfo(&mut adapter.header)) }
+        .context("Query CCD adapter path")?;
+    adapter_instance(&utf16(&adapter.adapterDevicePath)?).context("Resolve CCD adapter identity")
+}
+
+fn target_name(target: DISPLAYCONFIG_PATH_TARGET_INFO) -> Result<DISPLAYCONFIG_TARGET_DEVICE_NAME> {
     let mut name = DISPLAYCONFIG_TARGET_DEVICE_NAME {
         header: header::<DISPLAYCONFIG_TARGET_DEVICE_NAME>(
             DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
@@ -51,15 +57,15 @@ fn target_identity(target: DISPLAYCONFIG_PATH_TARGET_INFO) -> Result<(String, St
         ),
         ..Default::default()
     };
-    unsafe {
-        status(DisplayConfigGetDeviceInfo(&mut adapter.header))
-            .context("Query CCD adapter path")?;
-        status(DisplayConfigGetDeviceInfo(&mut name.header)).context("Query CCD monitor path")?;
-    }
+    unsafe { status(DisplayConfigGetDeviceInfo(&mut name.header)) }
+        .context("Query CCD monitor path")?;
+    Ok(name)
+}
+
+fn target_identity(target: DISPLAYCONFIG_PATH_TARGET_INFO) -> Result<(String, String)> {
     Ok((
-        adapter_instance(&utf16(&adapter.adapterDevicePath)?)
-            .context("Resolve CCD adapter identity")?,
-        utf16(&name.monitorDevicePath)?,
+        target_adapter(target)?,
+        utf16(&target_name(target)?.monitorDevicePath)?,
     ))
 }
 
@@ -202,6 +208,51 @@ impl Config {
             .map(|path| self.path(path))
             .collect::<Result<_>>()?;
         Ok(Snapshot { paths })
+    }
+
+    pub fn target_inventory(&self, instance: &str) -> Result<Vec<Value>> {
+        let mut observations = Vec::new();
+        for path in &self.paths {
+            let source = path.sourceInfo;
+            let target = path.targetInfo;
+            let adapter = target_adapter(target)?;
+            if !adapter.eq_ignore_ascii_case(instance) {
+                continue;
+            }
+            let name = target_name(target)?;
+            let name_flags = unsafe { name.flags.Anonymous.value };
+            let bounds = mode_indexes(path, &self.modes).map(|indexes| {
+                let mode = unsafe { self.modes[indexes.source].Anonymous.sourceMode };
+                Rect {
+                    x: mode.position.x,
+                    y: mode.position.y,
+                    width: mode.width,
+                    height: mode.height,
+                }
+            });
+            observations.push(json!({
+                "adapterInstance": adapter,
+                "source": [luid(source.adapterId), u64::from(source.id)],
+                "target": [luid(target.adapterId), u64::from(target.id)],
+                "pathFlags": path.flags,
+                "sourceStatusFlags": source.statusFlags,
+                "targetStatusFlags": target.statusFlags,
+                "sourceModeIndexWord": unsafe { source.Anonymous.modeInfoIdx },
+                "targetModeIndexWord": unsafe { target.Anonymous.modeInfoIdx },
+                "pathOutputTechnology": target.outputTechnology.0,
+                "nameOutputTechnology": name.outputTechnology.0,
+                "nameFlags": name_flags,
+                "edidIdsValid": name_flags & 4 != 0,
+                "edidManufactureId": name.edidManufactureId,
+                "edidProductCodeId": name.edidProductCodeId,
+                "connectorInstance": name.connectorInstance,
+                "targetAvailable": target.targetAvailable.as_bool(),
+                "monitorPath": utf16(&name.monitorDevicePath)?,
+                "bounds": bounds.as_ref().ok(),
+                "boundsError": bounds.as_ref().err().map(|error| format!("{error:#}")),
+            }));
+        }
+        Ok(observations)
     }
 
     fn path(&self, path: &DISPLAYCONFIG_PATH_INFO) -> Result<Path> {
