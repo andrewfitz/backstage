@@ -9,6 +9,11 @@
 use backstage_launch::{Monitor, ProcessIdentity, Window};
 use std::fmt;
 
+mod actor;
+pub use actor::{
+    GuardActor, GuardActorStatus, GuardLease, GuardScope, GuardSlot, ManagedIntrusion,
+};
+
 #[cfg(windows)]
 mod windows;
 
@@ -30,6 +35,10 @@ pub enum PauseReason {
     InvalidMonitorBounds,
     SafetyUnproven,
     ForegroundChanged,
+    AuthorityUnavailable,
+    MonitorChanged,
+    ManagedIdentityChanged,
+    HookUnavailable,
 }
 
 impl fmt::Display for PauseReason {
@@ -51,6 +60,12 @@ impl fmt::Display for PauseReason {
             Self::ForegroundChanged => {
                 "foreground or keyboard focus changed during the safety check"
             }
+            Self::AuthorityUnavailable => "the private session or output lease is unavailable",
+            Self::MonitorChanged => "a leased hidden output no longer matches the display topology",
+            Self::ManagedIdentityChanged => {
+                "a managed window no longer matches its registered identity"
+            }
+            Self::HookUnavailable => "the Windows guard hook could not be started or maintained",
         })
     }
 }
@@ -137,12 +152,7 @@ impl Observation {
         }) {
             return Err(PauseReason::ManagedForeground);
         }
-        if hidden.iter().any(|monitor| {
-            monitor.left < self.bounds.right
-                && self.bounds.left < monitor.right
-                && monitor.top < self.bounds.bottom
-                && self.bounds.top < monitor.bottom
-        }) {
+        if hidden.iter().any(|monitor| overlaps(monitor, &self.bounds)) {
             return Err(PauseReason::ForegroundOnHiddenMonitor);
         }
         let (x, y) = self.cursor;
@@ -153,6 +163,13 @@ impl Observation {
         }
         Ok(())
     }
+}
+
+fn overlaps(first: &Monitor, second: &Monitor) -> bool {
+    first.left < second.right
+        && second.left < first.right
+        && first.top < second.bottom
+        && second.top < first.bottom
 }
 
 fn valid_bounds(monitor: &Monitor) -> bool {
