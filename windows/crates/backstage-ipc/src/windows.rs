@@ -43,6 +43,28 @@ use identity::{
 };
 pub use identity::{current_user_sid, process_is_elevated};
 
+pub fn daemon_task_name(home: &Path, default_home: bool) -> io::Result<String> {
+    use sha2::{Digest, Sha256};
+
+    let sid = current_user_sid()?;
+    if default_home {
+        return Ok(format!("Backstage Daemon {sid}"));
+    }
+    let canonical = home.canonicalize().unwrap_or_else(|_| home.to_owned());
+    let path = canonical.to_string_lossy();
+    let path = path
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&path)
+        .replace('/', "\\");
+    let digest = Sha256::digest(path.trim_end_matches('\\').to_lowercase().as_bytes());
+    Ok(format!(
+        "Backstage Daemon {sid} {:x}",
+        &digest[..8]
+            .iter()
+            .fold(0u64, |acc, &byte| { (acc << 8) | u64::from(byte) })
+    ))
+}
+
 const MAX_CONNECTIONS: usize = 64;
 const PIPE_BUFFER_BYTES: u32 = 64 * 1024;
 const READ_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -80,11 +102,15 @@ impl Shutdown {
 }
 
 #[derive(Clone, Default)]
-pub struct Cancellation(Arc<AtomicBool>);
+pub struct Cancellation(Arc<AtomicBool>, Option<Arc<AtomicBool>>);
 
 impl Cancellation {
     pub fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::Acquire)
+            || self
+                .1
+                .as_ref()
+                .is_some_and(|shutdown| shutdown.load(Ordering::Acquire))
     }
 
     fn cancel(&self) {
@@ -173,9 +199,10 @@ impl Server {
                 let count = ConnectionCount::new(&active);
                 let handler = &handler;
                 let sid = &self.sid;
+                let shutdown = &self.shutdown.0;
                 thread::Builder::new().spawn_scoped(scope, move || {
                     let _count = count;
-                    serve_client(connection, sid, handler);
+                    serve_client(connection, sid, shutdown, handler);
                 })?;
             }
             // Drop the idle listener before draining the existing scoped workers.
@@ -335,6 +362,7 @@ impl Responder {
 fn serve_client(
     pipe: OwnedHandle,
     sid: &str,
+    shutdown: &Cancellation,
     handler: &impl Fn(Request, &mut Responder, Cancellation),
 ) {
     let cancellation = Cancellation::default();
@@ -344,8 +372,11 @@ fn serve_client(
         exited: false,
     };
     let request = (|| {
-        let request: Request =
-            read_frame(PipeIo::new(&responder.pipe).with_timeout(READ_REQUEST_TIMEOUT))?;
+        let request: Request = read_frame(
+            PipeIo::new(&responder.pipe)
+                .with_timeout(READ_REQUEST_TIMEOUT)
+                .with_cancellation(shutdown),
+        )?;
         request.validate()?;
         authenticate_client(&responder.pipe, sid, request.client_pid)?;
         Ok::<_, io::Error>(request)
@@ -395,7 +426,8 @@ fn serve_client(
             return;
         }
         let dispatch = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            handler(request, &mut responder, cancellation.clone());
+            let command = Cancellation(cancellation.0.clone(), Some(shutdown.0.clone()));
+            handler(request, &mut responder, command);
         }));
         if !responder.exited && !cancellation.is_cancelled() {
             let reason = if dispatch.is_err() {

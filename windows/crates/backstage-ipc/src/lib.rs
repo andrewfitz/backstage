@@ -9,7 +9,8 @@ use std::path::PathBuf;
 mod windows;
 #[cfg(windows)]
 pub use windows::{
-    Cancellation, Client, Responder, Server, Shutdown, current_user_sid, process_is_elevated,
+    Cancellation, Client, Responder, Server, Shutdown, current_user_sid, daemon_task_name,
+    process_is_elevated,
 };
 
 pub const PROTOCOL_VERSION: u32 = 1;

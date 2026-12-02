@@ -436,6 +436,30 @@ impl WindowRestore {
         let style = (current.ex_style & !EX_STYLE_MASK) | (self.ex_style & EX_STYLE_MASK);
         change_window(&current, style, self.bounds, 0)
     }
+
+    /// Compare each effect independently so a later user edit survives recovery.
+    pub fn restore_if_owned(self, written: Self) -> Result<(), LaunchError> {
+        let hwnd = self.hwnd as HWND;
+        let owner = WindowOwner {
+            process: self.process,
+            thread: self.thread,
+        };
+        if window_owner(hwnd, None) != Some(owner) {
+            return Ok(());
+        }
+        let current = WindowInfo::read(hwnd, owner)?;
+        let style = if (current.ex_style & EX_STYLE_MASK) == (written.ex_style & EX_STYLE_MASK) {
+            (current.ex_style & !EX_STYLE_MASK) | (self.ex_style & EX_STYLE_MASK)
+        } else {
+            current.ex_style
+        };
+        let bounds = if current.window.bounds == written.bounds {
+            self.bounds
+        } else {
+            current.window.bounds
+        };
+        change_window(&current, style, bounds, 0)
+    }
 }
 
 impl AdoptedWindow {
@@ -481,6 +505,22 @@ impl AdoptedWindow {
         }
     }
 
+    pub fn planned_send(&self, destination: Monitor, taskbar: bool) -> WindowRestore {
+        let mut record = self.journal_record();
+        record.bounds = fit(record.bounds, destination, true);
+        record.ex_style = managed_style(record.ex_style, taskbar);
+        record
+    }
+
+    pub fn current_record(&self) -> Result<WindowRestore, LaunchError> {
+        let current = WindowInfo::read(self.original.verify()?, self.original.owner)?;
+        Ok(WindowRestore {
+            bounds: current.window.bounds,
+            ex_style: current.ex_style,
+            ..self.journal_record()
+        })
+    }
+
     pub fn send(&self, destination: Monitor, taskbar: bool) -> Result<(), LaunchError> {
         let monitor = validate_monitor(destination, false)?;
         let current = WindowInfo::read(self.original.verify()?, self.original.owner)?;
@@ -512,6 +552,22 @@ impl AdoptedWindow {
         self.original.owner.process
     }
 
+    pub fn is_live(&self) -> Result<bool, LaunchError> {
+        let hwnd = self.original.window.hwnd as HWND;
+        let mut pid = 0;
+        let owner = self.original.owner;
+        if unsafe { GetWindowThreadProcessId(hwnd, &mut pid) } != owner.thread
+            || pid != owner.process.pid
+        {
+            return Ok(false);
+        }
+        let process = Handle::new(
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) },
+            "verify user window process",
+        )?;
+        Ok(process_identity(process.raw(), pid)? == owner.process)
+    }
+
     pub fn window(&self) -> Result<Window, LaunchError> {
         Ok(WindowInfo::read(self.original.verify()?, self.original.owner)?.window)
     }
@@ -539,6 +595,19 @@ impl AdoptedWindow {
 
     pub fn restore(&self) -> Result<(), LaunchError> {
         self.journal_record().restore()
+    }
+
+    pub fn set_visible(&self, visible: bool) -> Result<(), LaunchError> {
+        let hwnd = self.original.verify()?;
+        unsafe { ShowWindowAsync(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE }) };
+        Ok(())
+    }
+
+    pub fn quit(&self) -> Result<(), LaunchError> {
+        checked(
+            unsafe { PostMessageW(self.original.verify()?, WM_CLOSE, 0, 0) },
+            "close user window",
+        )
     }
 }
 
