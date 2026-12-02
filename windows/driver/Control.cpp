@@ -8,12 +8,14 @@ namespace {
 constexpr GUID ControlInterface{
     0x75af3b33, 0x656e, 0x4d8b, {0xb7, 0x0a, 0x2b, 0x58, 0xb9, 0x3e, 0xbb, 0x38}
 };
+using backstage::ControlIdentity;
+using backstage::SameControlIdentity;
+static_assert(ControlIdentity::MaxSidSize == SECURITY_MAX_SID_SIZE);
 
 struct FileState {
-    bool interactive;
     bool negotiated;
     bool closed;
-    uint32_t session;
+    ControlIdentity identity;
 };
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(FileState, GetFileState)
 
@@ -21,7 +23,7 @@ struct Slot {
     BSD_PLUG mode;
     BSD_LEASE lease;
     WDFFILEOBJECT owner;
-    uint32_t session;
+    ControlIdentity identity;
     uint32_t lingerSeconds;
     uint64_t deadline;
 };
@@ -55,16 +57,11 @@ bool IsInteractive(HANDLE token)
         CheckTokenMembership(token, interactive, &member) && member;
 }
 
-struct Caller {
-    uint32_t session;
-    bool authorized;
-};
-
 EVT_WDF_REQUEST_IMPERSONATE InspectCaller;
 _Use_decl_annotations_
 void InspectCaller(WDFREQUEST, void* context)
 {
-    auto& caller = *static_cast<Caller*>(context);
+    auto& caller = *static_cast<ControlIdentity*>(context);
     HANDLE token = nullptr;
     if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token)) {
         return;
@@ -83,9 +80,27 @@ void InspectCaller(WDFREQUEST, void* context)
         auto sid = integrity.label.Label.Sid;
         BYTE count = *GetSidSubAuthorityCount(sid);
         SID_IDENTIFIER_AUTHORITY authority = SECURITY_MANDATORY_LABEL_AUTHORITY;
-        caller.authorized = count == 1 &&
+        bool mediumOrHigher = count == 1 &&
             std::memcmp(GetSidIdentifierAuthority(sid), &authority, sizeof(authority)) == 0 &&
             *GetSidSubAuthority(sid, 0) >= SECURITY_MANDATORY_MEDIUM_RID;
+        if (mediumOrHigher) {
+            struct {
+                TOKEN_USER user;
+                BYTE sid[SECURITY_MAX_SID_SIZE];
+            } principal{};
+            TOKEN_STATISTICS statistics{};
+            if (GetTokenInformation(token, TokenUser, &principal, sizeof(principal), &length) &&
+                IsValidSid(principal.user.User.Sid) &&
+                GetTokenInformation(token, TokenStatistics, &statistics, sizeof(statistics), &length)) {
+                DWORD sidSize = GetLengthSid(principal.user.User.Sid);
+                if (sidSize <= sizeof(caller.sid) &&
+                    CopySid(static_cast<DWORD>(sizeof(caller.sid)), caller.sid, principal.user.User.Sid)) {
+                    caller.logonLow = statistics.AuthenticationId.LowPart;
+                    caller.logonHigh = statistics.AuthenticationId.HighPart;
+                    caller.sidSize = sidSize;
+                }
+            }
+        }
     }
     CloseHandle(token);
 }
@@ -100,16 +115,18 @@ uint32_t RequestSession(WDFREQUEST request)
     return BSD_NO_CONSOLE_SESSION;
 }
 
-Caller Authenticate(WDFREQUEST request, uint32_t session)
+ControlIdentity Authenticate(WDFREQUEST request, uint32_t session)
 {
-    Caller caller{};
+    ControlIdentity caller{};
     if (WdfRequestGetRequestorMode(request) != UserMode) {
         return caller;
     }
     if (session != 0 && session != BSD_NO_CONSOLE_SESSION) {
         caller.session = session;
         NTSTATUS status = WdfRequestImpersonate(request, SecurityIdentification, InspectCaller, &caller);
-        caller.authorized = NT_SUCCESS(status) && caller.authorized;
+        if (!NT_SUCCESS(status)) {
+            return {};
+        }
     }
     return caller;
 }
@@ -135,7 +152,7 @@ void ExpireSlots(WDFDEVICE device, ControlState& control, uint32_t active, uint6
         if (slot.mode.slot == 0) {
             continue;
         }
-        if (slot.session != active) {
+        if (slot.identity.session != active) {
             slot.owner = nullptr;
             slot.deadline = now;
         }
@@ -157,7 +174,7 @@ BSD_STATE Snapshot(const ControlState& control, WDFFILEOBJECT caller, uint32_t a
         const auto& slot = control.slots[index];
         if (slot.mode.slot != 0) {
             state.slots[index] = {
-                slot.owner ? 1u : 2u, slot.session, slot.owner == caller ? 1u : 0u,
+                slot.owner ? 1u : 2u, slot.identity.session, slot.owner == caller ? 1u : 0u,
                 slot.mode.width, slot.mode.height, slot.mode.scalePercent,
                 slot.owner == nullptr && slot.deadline > now
                     ? static_cast<uint32_t>(slot.deadline - now) : 0u
@@ -201,9 +218,9 @@ bool ValidMode(const BSD_PLUG& mode)
 }
 
 NTSTATUS SlotControl(WDFDEVICE device, Slot& slot, ULONG code, const void* input, void* output,
-    WDFFILEOBJECT file, uint32_t session, uint32_t active, uint64_t now)
+    WDFFILEOBJECT file, const ControlIdentity& caller, uint32_t active, uint64_t now)
 {
-    if ((code == IOCTL_BSD_PLUG || code == IOCTL_BSD_CLAIM) && session != active) {
+    if ((code == IOCTL_BSD_PLUG || code == IOCTL_BSD_CLAIM) && caller.session != active) {
         return STATUS_ACCESS_DENIED;
     }
 
@@ -222,7 +239,7 @@ NTSTATUS SlotControl(WDFDEVICE device, Slot& slot, ULONG code, const void* input
             status = BsdMonitorPlug(device, mode);
         }
         if (NT_SUCCESS(status)) {
-            slot = {mode, lease, file, session, 0, 0};
+            slot = {mode, lease, file, caller, 0, 0};
             std::memcpy(output, &lease, sizeof(lease));
         }
         return status;
@@ -235,7 +252,8 @@ NTSTATUS SlotControl(WDFDEVICE device, Slot& slot, ULONG code, const void* input
         return STATUS_NOT_FOUND;
     }
     if (code == IOCTL_BSD_CLAIM) {
-        if (slot.session != session || !SameLease(slot.lease, Read<BSD_CLAIM>(input).lease)) {
+        if (!SameControlIdentity(slot.identity, caller) ||
+            !SameLease(slot.lease, Read<BSD_CLAIM>(input).lease)) {
             return STATUS_ACCESS_DENIED;
         }
         if (slot.owner != nullptr) {
@@ -328,7 +346,7 @@ NTSTATUS Dispatch(WDFDEVICE device, WDFREQUEST request, ULONG code, size_t input
         return STATUS_INVALID_PARAMETER;
     }
     return SlotControl(device, control.slots[number - 1], code, input, output,
-        file, client.session, active, now);
+        file, client.identity, active, now);
 }
 
 void FileCreate(WDFDEVICE, WDFREQUEST request, WDFFILEOBJECT file)
@@ -342,10 +360,8 @@ void FileCreate(WDFDEVICE, WDFREQUEST request, WDFFILEOBJECT file)
     }
 
     auto caller = Authenticate(request, session);
-    if (caller.authorized && file) {
-        auto& client = *GetFileState(file);
-        client.interactive = true;
-        client.session = caller.session;
+    if (caller.Available() && file) {
+        GetFileState(file)->identity = caller;
         WdfRequestComplete(request, STATUS_SUCCESS);
         return;
     }
@@ -355,7 +371,7 @@ void FileCreate(WDFDEVICE, WDFREQUEST request, WDFFILEOBJECT file)
 void FileCleanup(WDFFILEOBJECT file)
 {
     auto& client = *GetFileState(file);
-    if (!client.interactive) {
+    if (!client.identity.Available()) {
         return;
     }
     auto device = WdfFileObjectGetDevice(file);
@@ -430,11 +446,11 @@ void BsdControlDeviceIoControl(WDFDEVICE device, WDFREQUEST request, size_t outp
     auto file = WdfRequestGetFileObject(request);
     auto caller = Authenticate(request, RequestSession(request));
     NTSTATUS status = STATUS_ACCESS_DENIED;
-    if (file && caller.authorized) {
+    if (file && caller.Available()) {
         auto& client = *GetFileState(file);
         auto& control = *GetControlState(device);
         ControlLock lock(control.lock);
-        if (client.interactive && client.session == caller.session) {
+        if (SameControlIdentity(client.identity, caller)) {
             status = Dispatch(device, request, code, inputLength, outputLength, file, client);
         }
     }
