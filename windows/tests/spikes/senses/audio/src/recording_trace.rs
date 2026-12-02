@@ -9,6 +9,12 @@ pub enum RecorderEvent {
         endpoints: usize,
         tone_hz: u32,
     },
+    ClockSetup {
+        endpoint_index: usize,
+    },
+    ClockAnchor {
+        endpoint_index: usize,
+    },
     Packet {
         position: u64,
         qpc_100ns: u64,
@@ -36,6 +42,8 @@ pub struct RecordingTrace {
     pub nonmonotonic_packets: usize,
     pub summary: Option<Value>,
     pub done: bool,
+    pub clock_setup_records: usize,
+    pub clock_anchor_records: usize,
     lines: usize,
     previous: Option<(u64, u64)>,
 }
@@ -58,6 +66,12 @@ impl RecordingTrace {
             return;
         };
         match event {
+            RecorderEvent::ClockSetup { endpoint_index: 0 } if self.summary.is_none() => {
+                self.clock_setup_records += 1;
+            }
+            RecorderEvent::ClockAnchor { endpoint_index: 0 } if self.summary.is_none() => {
+                self.clock_anchor_records += 1;
+            }
             RecorderEvent::Packet {
                 position,
                 qpc_100ns,
@@ -174,5 +188,20 @@ mod tests {
         assert_eq!(trace.validated_tone_windows(), Some(0));
         trace.observe(r#"{"event":"done"}"#);
         assert_eq!(trace.first_fault.unwrap()["kind"], "trailing_data");
+    }
+
+    #[test]
+    fn independent_clock_annotations_cannot_qualify_a_packet_gap() {
+        let mut trace = RecordingTrace::default();
+        trace.observe(r#"{"event":"clock_setup","endpoint_index":0,"stream":"loopback_capture"}"#);
+        trace.observe(&packet(0, 1_000_000));
+        trace.observe(r#"{"event":"clock_anchor","endpoint_index":0,"hresult":0,"position":480}"#);
+        trace.observe(&packet(960, 1_200_000));
+        trace.observe(r#"{"event":"endpoint","index":0,"sample_frames":960,"windows":1,"tone_windows":0,"discontinuities":0,"peak_tone":0}"#);
+        trace.observe(r#"{"event":"done"}"#);
+        assert_eq!(trace.validated_tone_windows(), Some(0));
+        assert_eq!(trace.clock_setup_records, 1);
+        assert_eq!(trace.clock_anchor_records, 1);
+        assert!(!trace.coverage.covers(1_050_000, 1_250_000, 10_000_000));
     }
 }

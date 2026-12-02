@@ -169,6 +169,8 @@ impl Recording {
             "duration_ok": duration_ok, "covered": covered,
             "recorder_exit": exit.code(), "recorder_done": trace.done,
             "packet_records": trace.packets, "nonmonotonic_packet_records": trace.nonmonotonic_packets,
+            "clock_setup_records": trace.clock_setup_records,
+            "clock_anchor_records": trace.clock_anchor_records,
             "first_fault": trace.first_fault, "native_summary": trace.summary,
             "packet_frames_in_valid_prefix": trace.coverage.frames,
             "discontinuities_in_valid_prefix": trace.coverage.discontinuities,

@@ -43,6 +43,69 @@ struct Bin {
     }
 };
 
+struct ClockProbe {
+    ComPtr<IAudioClock> stream;
+    ComPtr<IAudioClock2> device;
+    UINT64 streamFrequency = 0;
+    long long qpcFrequency = 0;
+    DWORD characteristics = 0;
+    HRESULT service = E_NOINTERFACE;
+    HRESULT frequencyResult = E_NOINTERFACE;
+    HRESULT characteristicsResult = E_NOINTERFACE;
+    HRESULT deviceResult = E_NOINTERFACE;
+
+    void open(IAudioClient& audio) {
+        LARGE_INTEGER frequency{};
+        if (QueryPerformanceFrequency(&frequency)) {
+            qpcFrequency = frequency.QuadPart;
+        }
+        service = audio.GetService(IID_PPV_ARGS(&stream));
+        if (service == S_OK && stream) {
+            frequencyResult = stream->GetFrequency(&streamFrequency);
+            characteristicsResult = stream->GetCharacteristics(&characteristics);
+            deviceResult = stream.As(&device);
+        }
+    }
+
+    void describe(const char* role, UINT32 rate, UINT32 blockAlign) const {
+        std::printf("{\"event\":\"clock_setup\",\"stream\":\"%s\",\"mode\":\"shared\","
+                    "\"endpoint_index\":0,\"mix_sample_rate\":%u,\"mix_block_align\":%u,"
+                    "\"service_hresult\":%ld,\"frequency_hresult\":%ld,\"stream_frequency\":%llu,"
+                    "\"characteristics_hresult\":%ld,\"characteristics\":%lu,"
+                    "\"device_clock_hresult\":%ld,\"qpc_frequency\":%lld}\n",
+                    role, rate, blockAlign, service, frequencyResult, streamFrequency,
+                    characteristicsResult, characteristics, deviceResult, qpcFrequency);
+    }
+
+    void observe(const char* role, unsigned long long packets) const {
+        if (stream) {
+            UINT64 position = 0;
+            UINT64 timestamp = 0;
+            const auto before = query_qpc();
+            const auto status = stream->GetPosition(&position, &timestamp);
+            const auto after = query_qpc();
+            publish(role, "stream", packets, before, after, status, position, timestamp);
+        }
+        if (device) {
+            UINT64 position = 0;
+            UINT64 timestamp = 0;
+            const auto before = query_qpc();
+            const auto status = device->GetDevicePosition(&position, &timestamp);
+            const auto after = query_qpc();
+            publish(role, "device_frames", packets, before, after, status, position, timestamp);
+        }
+    }
+
+    void publish(const char* role, const char* basis, unsigned long long packets,
+                 long long before, long long after, HRESULT status,
+                 UINT64 position, UINT64 timestamp) const {
+        std::printf("{\"event\":\"clock_anchor\",\"stream\":\"%s\",\"basis\":\"%s\","
+                    "\"endpoint_index\":0,\"packets_drained\":%llu,\"qpc_before\":%lld,"
+                    "\"qpc_after\":%lld,\"hresult\":%ld,\"position\":%llu,\"audio_qpc_100ns\":%llu}\n",
+                    role, basis, packets, before, after, status, position, timestamp);
+    }
+};
+
 struct Endpoint {
     ComPtr<IAudioClient> client;
     ComPtr<IAudioCaptureClient> capture;
@@ -52,6 +115,11 @@ struct Endpoint {
     std::vector<std::array<Bin, 3>> channels;
     UINT32 framesPerWindow{};
     UINT32 sampleRate{};
+    UINT32 blockAlign{};
+    ClockProbe captureClock;
+    ClockProbe silentClock;
+    ULONGLONG lastAnchor{};
+    unsigned long long packetsDrained{};
     UINT32 windowFrames{};
     UINT32 bytesPerSample{};
     unsigned long long totalFrames{};
@@ -86,6 +154,7 @@ struct Endpoint {
             throw std::runtime_error("unsupported endpoint channel layout or sample rate");
         }
         sampleRate = format->nSamplesPerSec;
+        blockAlign = format->nBlockAlign;
         framesPerWindow = sampleRate / 50;
         channels.resize(format->nChannels);
         for (auto& bins : channels) {
@@ -107,7 +176,20 @@ struct Endpoint {
             check(silentClient->GetService(IID_PPV_ARGS(&silentRender)), "get silent render client");
             check(silentClient->GetBufferSize(&silentFrames), "get silent render buffer size");
             fillSilence();
+            captureClock.open(*client.Get());
+            silentClock.open(*silentClient.Get());
         }
+    }
+
+    void describeClocks() const {
+        captureClock.describe("loopback_capture", sampleRate, blockAlign);
+        silentClock.describe("silent_renderer", sampleRate, blockAlign);
+    }
+
+    void observeClocks() {
+        lastAnchor = GetTickCount64();
+        captureClock.observe("loopback_capture", packetsDrained);
+        silentClock.observe("silent_renderer", packetsDrained);
     }
 
     void fillSilence() {
@@ -187,6 +269,9 @@ struct Endpoint {
 
     void drain(bool traceCoverage) {
         fillSilence();
+        if (traceCoverage && elapsed(lastAnchor) >= 25) {
+            observeClocks();
+        }
         UINT32 pending = 0;
         check(capture->GetNextPacketSize(&pending), "get loopback packet size");
         // Bound work per endpoint so the other endpoints get polled even under load.
@@ -208,6 +293,7 @@ struct Endpoint {
                             position, qpc100ns, frames, sampleRate,
                             (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) ? "false" : "true",
                             (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) ? "true" : "false");
+                ++packetsDrained;
             }
             check(capture->GetNextPacketSize(&pending), "get loopback packet size");
         }
@@ -218,6 +304,11 @@ int wmain(int argc, wchar_t** argv) {
     try {
         if (argc < 3 || argc > 4) {
             throw std::runtime_error("usage: audio SECONDS FIXTURE_TONE_HZ [SOLE_RENDER_ENDPOINT_ID]");
+        }
+        // Keep the Ready row buffered until the first independent clock
+        // brackets have been sampled. The controller may dispatch on Ready.
+        if (argc == 4 && std::setvbuf(stdout, nullptr, _IOFBF, 8192) != 0) {
+            throw std::runtime_error("could not buffer initial E11 clock evidence");
         }
         const auto duration = number(argv[1], 1, 600) * 1000;
         const auto frequency = number(argv[2], 300, 8000);
@@ -272,6 +363,10 @@ int wmain(int argc, wchar_t** argv) {
 
         const auto start = GetTickCount64();
         std::printf("{\"event\":\"ready\",\"endpoints\":%u,\"tone_hz\":%lu}\n", count, frequency);
+        if (argc == 4) {
+            endpoints[0].describeClocks();
+            endpoints[0].observeClocks();
+        }
         std::fflush(stdout);
         while (elapsed(start) < duration) {
             for (auto& endpoint : endpoints) {
