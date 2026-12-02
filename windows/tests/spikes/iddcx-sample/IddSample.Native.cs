@@ -76,13 +76,17 @@ namespace BackstageE0
         [DllImport("setupapi.dll")]
         private static extern bool SetupDiDestroyDeviceInfoList(IntPtr devices);
 
-        public static bool IsNativeArm64()
+        private static ushort NativeMachine()
         {
             ushort process, native;
             if (!IsWow64Process2(GetCurrentProcess(), out process, out native))
                 throw new Win32Exception();
-            return process == 0 && native == 0xaa64;
+            return process == 0 ? native : (ushort)0;
         }
+
+        public static bool IsNativeArm64() { return NativeMachine() == 0xaa64; }
+
+        public static bool IsNativeX64() { return NativeMachine() == 0x8664; }
 
         public static uint CodeIntegrityOptions()
         {

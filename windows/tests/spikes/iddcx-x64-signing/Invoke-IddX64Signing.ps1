@@ -1,0 +1,437 @@
+#Requires -Version 5.1
+#Requires -RunAsAdministrator
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][ValidateSet('Prepare', 'Control', 'SecureBoot', 'ExpiredLoad', 'ExpiredReinstall', 'Cleanup')]
+    [string]$Mode,
+    [Parameter(Mandatory)][string]$TrialDirectory,
+    [Parameter(Mandatory)][string]$ExpectedComputerName,
+    [Parameter(Mandatory)][guid]$ExpectedMachineGuid,
+    [Parameter(Mandatory)][ValidatePattern('^(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}$')]
+    [string]$ExpectedMacAddress,
+    [string]$PackageDirectory,
+    [string]$KitRoot,
+    [datetime]$CertificateExpiry,
+    [switch]$RetainForExpiry,
+    [switch]$RequireMemoryIntegrity
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$expectedMac = $ExpectedMacAddress -replace '[:-]'
+$computer = Get-CimInstance -ClassName Win32_ComputerSystem
+$os = Get-CimInstance -ClassName Win32_OperatingSystem
+$mac = @(Get-CimInstance -ClassName Win32_NetworkAdapter | Where-Object {
+    $_.MACAddress -and ($_.MACAddress -replace '[:-]') -eq $expectedMac
+})
+if ($env:COMPUTERNAME -ne $ExpectedComputerName -or $mac.Count -ne 1 -or
+    [guid](Get-ItemPropertyValue -Path 'HKLM:\SOFTWARE\Microsoft\Cryptography' -Name MachineGuid) -ne $ExpectedMachineGuid -or
+    $computer.Manufacturer -notmatch 'QEMU|UTM|Apple' -or $computer.Model -notmatch 'QEMU|UTM|Virtual Machine' -or
+    $os.ProductType -ne 1 -or [int]$os.BuildNumber -lt 26100) {
+    throw 'The host does not match the intended disposable QEMU/UTM Windows 11 guest.'
+}
+
+$nativeSource = Join-Path $PSScriptRoot '..\iddcx-sample\IddSample.Native.cs'
+Add-Type -Path $nativeSource -ReferencedAssemblies 'System.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll'
+if (-not [BackstageE0.Native]::IsNativeX64()) { throw 'Expected native x64 Windows and native x64 PowerShell.' }
+
+$secureBoot = Confirm-SecureBootUEFI
+$integrity = [BackstageE0.Native]::CodeIntegrityOptions()
+$testSigning = ($integrity -band 2) -ne 0
+$memoryIntegrity = ($integrity -band 0x400) -ne 0
+if ($Mode -eq 'Control' -and ($secureBoot -or -not $testSigning)) {
+    throw 'The control needs Secure Boot off and TESTSIGN active.'
+}
+if ($Mode -in 'SecureBoot', 'ExpiredLoad', 'ExpiredReinstall' -and (-not $secureBoot -or $testSigning)) {
+    throw 'This trial needs Secure Boot on and TESTSIGN inactive.'
+}
+if ($RequireMemoryIntegrity -and -not $memoryIntegrity) {
+    throw 'The running boot does not have HVCI kernel-mode enforcement.'
+}
+if ($RetainForExpiry -and $Mode -ne 'SecureBoot') {
+    throw 'Only a successful Secure Boot trial can retain its package for expiry.'
+}
+
+$driverName = 'IddSampleDriver'
+$driverFiles = 'IddSampleDriver.inf', 'IddSampleDriver.dll', 'IddSampleDriver.cat'
+$revision = '39e0588ea6fed6b58ae127f3ffed33c9ef7d0b98'
+$trial = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($TrialDirectory)
+$statePath = Join-Path $trial 'trial.json'
+$packagePath = Join-Path $trial 'package'
+$certificatePath = Join-Path $trial 'x64-sample.cer'
+$graphicsKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers'
+$captureKey = Join-Path $graphicsKey 'IddCxFrameCapture'
+
+function Save-State {
+    $temporary = "$statePath.tmp"
+    $state | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $temporary -Encoding UTF8
+    if ([IO.File]::Exists($statePath)) { [IO.File]::Replace($temporary, $statePath, $null) }
+    else { [IO.File]::Move($temporary, $statePath) }
+}
+
+function Staged-Samples {
+    Get-WindowsDriver -Online | Where-Object {
+        $_.OriginalFileName -and (Split-Path $_.OriginalFileName -Leaf) -ieq 'IddSampleDriver.inf'
+    }
+}
+
+function Assert-StagedOwnership {
+    if ($state.publishedInf -notmatch '^oem\d+\.inf$') { throw 'The trial has no recorded published INF.' }
+    $installed = Join-Path $env:windir "INF\$($state.publishedInf)"
+    if (-not (Test-Path -LiteralPath $installed) -or (Get-FileHash -LiteralPath $installed).Hash -ne $state.infSha256) {
+        throw "The recorded OEM INF is missing or has different contents: $($state.publishedInf)."
+    }
+    $entry = @(Staged-Samples | Where-Object Driver -eq $state.publishedInf)
+    if ($entry.Count -ne 1) { throw 'The recorded INF is not a unique staged sample.' }
+    $installedCatalog = Join-Path (Split-Path $entry[0].OriginalFileName) "$driverName.cat"
+    if ((Get-FileHash -LiteralPath $installedCatalog).Hash -ne $state.catSha256) {
+        throw 'The installed catalog differs from the trial catalog.'
+    }
+}
+
+function Remove-TrialPackage {
+    if (-not $state.publishedInf) { return }
+    $installed = Join-Path $env:windir "INF\$($state.publishedInf)"
+    if (Test-Path -LiteralPath $installed) {
+        Assert-StagedOwnership
+        & "$env:windir\System32\pnputil.exe" /delete-driver $state.publishedInf | Out-Host
+        if ($LASTEXITCODE -ne 0 -or (Test-Path -LiteralPath $installed)) {
+            throw "Could not remove the exact trial package: $($state.publishedInf)."
+        }
+    }
+    $state.publishedInf = $null
+    Save-State
+}
+
+function Remove-TrialTrust {
+    foreach ($store in 'Root', 'TrustedPublisher') {
+        $entry = "Cert:\LocalMachine\$store\$($state.thumbprint)"
+        if (Test-Path -LiteralPath $entry) { Remove-Item -LiteralPath $entry }
+    }
+}
+
+function Test-Frames($instance, [string]$captureDirectory) {
+    $deadline = [DateTime]::UtcNow.AddSeconds(60)
+    do {
+        $targets = @([BackstageE0.Native]::ActiveTargets())
+        $target = $targets | Where-Object {
+            -not $_.IsCloned -and ($_.Bounds.X -ne 0 -or $_.Bounds.Y -ne 0) -and
+            $_.Bounds.Width -ge 384 -and $_.Bounds.Height -ge 384 -and
+            [BackstageE0.Native]::GetDeviceInstanceId($_.AdapterPath) -eq $instance
+        } | Select-Object -First 1
+        if ($target) { break }
+        Start-Sleep -Milliseconds 500
+    } while ([DateTime]::UtcNow -lt $deadline)
+    if (-not $target) { throw 'No extended display path belongs to the sample device.' }
+    if ($targets | Where-Object { $_.BaseTechnology -in 15, 16, 17 -and $_.AdapterLuid -ne $target.AdapterLuid }) {
+        throw 'Another indirect adapter is active.'
+    }
+    $result.target = $target
+    $window = [BackstageE0.PatternWindow]::new($target.Bounds)
+    $lastFrame = $null
+    try {
+        $window.Show()
+        foreach ($phase in 0, 1) {
+            $window.PaintFrame($phase)
+            Set-ItemProperty -LiteralPath $captureKey -Name TriggerUniqueness -Value ($phase + 1)
+            $deadline = [DateTime]::UtcNow.AddSeconds(15)
+            $matchedFrame = $null
+            do {
+                $window.PaintFrame($phase)
+                foreach ($file in Get-ChildItem -LiteralPath $captureDirectory -Filter '*.png' -File) {
+                    if ($file.Name -notmatch '^(?<target>S0_Ad(?<luid>[0-9a-f]+)_T[0-9a-f]+)_Frame(?<frame>\d+)_\d+_\d+\.png$' -or
+                        [Convert]::ToUInt64($Matches.luid, 16) -ne $target.AdapterLuid) { continue }
+                    $frameNumber = [uint64]$Matches.frame
+                    $targetKey = $Matches.target
+                    if ($lastFrame -and ($frameNumber -le $lastFrame.number -or $targetKey -ne $lastFrame.target)) { continue }
+                    try {
+                        $matchesPattern = [BackstageE0.PatternWindow]::IsPattern($file.FullName, $phase, $target.Bounds.Width, $target.Bounds.Height)
+                    } catch [System.Management.Automation.MethodInvocationException] { continue }
+                    if ($matchesPattern) {
+                        $matchedFrame = [ordered]@{
+                            number = $frameNumber
+                            target = $targetKey
+                            path = $file.FullName
+                            sha256 = (Get-FileHash -LiteralPath $file.FullName).Hash
+                        }
+                        break
+                    }
+                }
+                if (-not $matchedFrame) { Start-Sleep -Milliseconds 85 }
+            } while (-not $matchedFrame -and [DateTime]::UtcNow -lt $deadline)
+            if (-not $matchedFrame) { throw "The sample swap chain produced no verified pattern for phase $phase." }
+            $result.frames += $matchedFrame
+            $lastFrame = $matchedFrame
+        }
+    } finally { $window.Dispose() }
+}
+
+$mutex = [Threading.Mutex]::new($false, 'Global\Backstage-E0-IddCx-Sample')
+try { $locked = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked = $true }
+if (-not $locked) { $mutex.Dispose(); throw 'An IddCx sample run is active.' }
+
+try {
+    if ($Mode -eq 'Prepare') {
+        if (-not $PackageDirectory -or -not $KitRoot -or -not $CertificateExpiry -or
+            $CertificateExpiry.ToUniversalTime() -le [DateTime]::UtcNow) {
+            throw 'Supply the x64 package, local EWDK kit root and a future CertificateExpiry.'
+        }
+        if (Test-Path -LiteralPath $trial) { throw 'Choose a new trial directory.' }
+        $build = Get-Content -LiteralPath (Join-Path $PackageDirectory 'package.json') -Raw | ConvertFrom-Json
+        if ($build.platform -ne 'x64' -or $build.revision -ne $revision -or $build.kitVersion -ne '10.0.28000.0' -or
+            $build.kitBuild -notmatch '\.28000\.(\d+)$' -or [int]$Matches[1] -lt 3231) {
+            throw 'Use the x64 package built from the pinned sample with the 26H2 EWDK.'
+        }
+        $sourceInf = Join-Path $PackageDirectory "$driverName.inf"
+        $sourceDll = Join-Path $PackageDirectory "$driverName.dll"
+        if ((Get-FileHash -LiteralPath $sourceInf).Hash -ne $build.infSha256 -or
+            (Get-FileHash -LiteralPath $sourceDll).Hash -ne $build.dllSha256) {
+            throw 'The sample package differs from its build manifest.'
+        }
+        $reader = [IO.BinaryReader]::new([IO.File]::OpenRead((Resolve-Path -LiteralPath $sourceDll).Path))
+        try {
+            if ($reader.ReadUInt16() -ne 0x5a4d) { throw 'Missing PE DOS header.' }
+            [void]$reader.BaseStream.Seek(0x3c, 'Begin')
+            [void]$reader.BaseStream.Seek($reader.ReadUInt32(), 'Begin')
+            if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x8664) { throw 'Expected a native x64 DLL.' }
+        } finally { $reader.Dispose() }
+
+        $bin = Join-Path $KitRoot 'bin\10.0.28000.0'
+        $signTool = (Resolve-Path -LiteralPath (Join-Path $bin 'x64\signtool.exe')).Path
+        $inf2Cat = (Resolve-Path -LiteralPath (Join-Path $bin 'x86\Inf2Cat.exe')).Path
+        New-Item -Path $packagePath -ItemType Directory | Out-Null
+        Copy-Item -LiteralPath $sourceInf, $sourceDll -Destination $packagePath
+        $testKey = $null
+        try {
+            $testKey = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=Backstage E1 IddCx $([guid]::NewGuid())" -CertStoreLocation 'Cert:\CurrentUser\My' -KeyExportPolicy NonExportable -HashAlgorithm SHA256 -NotAfter $CertificateExpiry
+            & $signTool sign /fd SHA256 /sha1 $testKey.Thumbprint (Join-Path $packagePath "$driverName.dll") | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw 'DLL signing failed.' }
+            & $inf2Cat "/driver:$packagePath" /os:10_GE_X64 /uselocaltime | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw 'x64 catalog generation failed.' }
+            & $signTool sign /fd SHA256 /sha1 $testKey.Thumbprint (Join-Path $packagePath "$driverName.cat") | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw 'Catalog signing failed.' }
+            Export-Certificate -Cert $testKey -FilePath $certificatePath | Out-Null
+        } finally {
+            if ($testKey) { Remove-Item -LiteralPath "Cert:\CurrentUser\My\$($testKey.Thumbprint)" -DeleteKey }
+        }
+        Copy-Item -LiteralPath (Join-Path $PackageDirectory 'LICENSE.Microsoft.txt') -Destination $trial
+        $state = [ordered]@{
+            revision = $revision
+            kit = $build.kitBuild
+            thumbprint = $testKey.Thumbprint
+            endsUtcTicks = $testKey.NotAfter.ToUniversalTime().Ticks
+            computerName = $ExpectedComputerName
+            machineGuid = $ExpectedMachineGuid.ToString()
+            mac = $expectedMac
+            infSha256 = $build.infSha256
+            dllSha256 = (Get-FileHash -LiteralPath (Join-Path $packagePath "$driverName.dll")).Hash
+            catSha256 = (Get-FileHash -LiteralPath (Join-Path $packagePath "$driverName.cat")).Hash
+            publishedInf = $null
+        }
+        Save-State
+        Write-Host "Prepared x64 package and removed its private key. State: $statePath"
+        return
+    }
+
+    $state = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json
+    if ($state.revision -ne $revision -or $state.computerName -ne $ExpectedComputerName -or
+        $state.machineGuid -ne $ExpectedMachineGuid.ToString() -or $state.mac -ne $expectedMac) {
+        throw 'Trial metadata does not identify this approved guest and stock sample.'
+    }
+    $certificate = [Security.Cryptography.X509Certificates.X509Certificate2]::new($certificatePath)
+    if ($certificate.Thumbprint -ne $state.thumbprint -or $certificate.Subject -notmatch '^CN=Backstage E1 IddCx ' -or
+        $certificate.NotAfter.ToUniversalTime().Ticks -ne $state.endsUtcTicks) {
+        throw 'Trial certificate does not match the recorded signer.'
+    }
+
+    if ($Mode -eq 'Cleanup') {
+        Remove-TrialPackage
+        Remove-TrialTrust
+        if (Test-Path -LiteralPath $captureKey) {
+            $folder = Get-ItemPropertyValue -LiteralPath $captureKey -Name CaptureFolder
+            if ($folder.StartsWith($trial.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
+                if ((Get-ItemPropertyValue -LiteralPath $graphicsKey -Name IddCxDebugCtrl -ErrorAction SilentlyContinue) -eq 0x2200) {
+                    Remove-ItemProperty -LiteralPath $graphicsKey -Name IddCxDebugCtrl
+                }
+                Remove-Item -LiteralPath $captureKey
+            }
+        }
+        Write-Host 'Removed the trial package and signer trust.'
+        return
+    }
+
+    foreach ($file in $driverFiles) {
+        $key = [IO.Path]::GetExtension($file).TrimStart('.') + 'Sha256'
+        if ((Get-FileHash -LiteralPath (Join-Path $packagePath $file)).Hash -ne $state.$key) { throw "Changed trial file: $file." }
+    }
+    if (Test-Path -LiteralPath "Cert:\CurrentUser\My\$($state.thumbprint)") { throw 'Unexpected private signer store entry.' }
+
+    $expired = [DateTime]::UtcNow -gt $certificate.NotAfter.ToUniversalTime()
+    if ($expired -ne ($Mode -in 'ExpiredLoad', 'ExpiredReinstall') -or
+        [DateTime]::UtcNow -lt $certificate.NotBefore.ToUniversalTime()) {
+        throw 'The signer has the wrong validity for this trial.'
+    }
+    if ($Mode -eq 'ExpiredLoad' -and $os.LastBootUpTime.ToUniversalTime() -le $certificate.NotAfter.ToUniversalTime()) {
+        throw 'Boot the disposable guest after expiration before testing the retained package.'
+    }
+
+    $session = (Get-Process -Id $PID).SessionId
+    if ($session -eq 0 -or $session -ne [BackstageE0.Native]::WTSGetActiveConsoleSessionId() -or
+        [BackstageE0.Native]::InputDesktopName() -ne 'Default' -or [Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
+        throw 'Run in the elevated, signed-in, unlocked console using -STA.'
+    }
+    $previousDpi = [BackstageE0.Native]::SetThreadDpiAwarenessContext([IntPtr](-4))
+    if ($previousDpi -eq [IntPtr]::Zero) { throw 'Cannot set per-monitor DPI awareness.' }
+
+    $available = @(Staged-Samples)
+    if ($Mode -eq 'ExpiredLoad') {
+        Assert-StagedOwnership
+        if ($available.Count -ne 1 -or $available[0].Driver -ne $state.publishedInf) { throw 'Other sample packages are present.' }
+    } elseif ($state.publishedInf -or $available.Count) { throw 'A sample package is already staged.' }
+    if (Test-Path -LiteralPath $captureKey) { throw 'Existing IddCx frame capture configuration.' }
+    if ((Get-Item -LiteralPath $graphicsKey).GetValueNames() -contains 'IddCxDebugCtrl') { throw 'Existing IddCx debug control.' }
+    $baseline = @([BackstageE0.Native]::ActiveTargets())
+    if ($baseline.Count -ne 1 -or $baseline[0].BaseTechnology -in 15, 16, 17) { throw 'Expected one direct console display.' }
+    $present = @(Get-CimInstance -ClassName Win32_PnPEntity -Filter 'Present = TRUE' | Where-Object {
+        $_.HardwareID -icontains 'IddSampleDriver' -or $_.HardwareID -icontains 'ROOT\IddSampleDriver'
+    })
+    if ($present.Count) { throw 'A sample device is already present.' }
+
+    $run = Join-Path $trial "$Mode-$([guid]::NewGuid().ToString('N'))"
+    $captureDirectory = Join-Path $run 'capture'
+    New-Item -Path $captureDirectory -ItemType Directory | Out-Null
+    $permissions = Get-Acl -LiteralPath $captureDirectory
+    $localService = [Security.Principal.SecurityIdentifier]::new('S-1-5-19')
+    $permissions.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($localService, 'Modify', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+    Set-Acl -LiteralPath $captureDirectory -AclObject $permissions
+
+    $result = [ordered]@{
+        ok = $false
+        phase = 'signerTrust'
+        mode = $Mode
+        secureBoot = $secureBoot
+        testSigning = $testSigning
+        codeIntegrityOptions = $integrity
+        memoryIntegrity = $memoryIntegrity
+        os = $os.Version
+        bootUtc = $os.LastBootUpTime.ToUniversalTime().ToString('o')
+        expiredSigner = $expired
+        signerNotAfterUtc = $certificate.NotAfter.ToUniversalTime().ToString('o')
+        thumbprint = $state.thumbprint
+        infSha256 = $state.infSha256
+        dllSha256 = $state.dllSha256
+        catSha256 = $state.catSha256
+        smartAppControl = Get-ItemPropertyValue -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy' -Name VerifiedAndReputablePolicyState -ErrorAction SilentlyContinue
+        baseline = $baseline
+        frames = @()
+        cleanupErrors = @()
+    }
+    if (Get-Command Get-MpComputerStatus -ErrorAction SilentlyContinue) {
+        try {
+            $result.defender = Get-MpComputerStatus | Select-Object AMServiceEnabled, AntivirusEnabled, RealTimeProtectionEnabled
+        } catch { $result.defenderError = $_.Exception.Message }
+    }
+
+    $device = $null
+    $captureOn = $debugOn = $false
+    $startedAt = Get-Date
+    try {
+        foreach ($store in 'Root', 'TrustedPublisher') {
+            $entry = "Cert:\LocalMachine\$store\$($state.thumbprint)"
+            if ($Mode -in 'ExpiredLoad', 'ExpiredReinstall') {
+                if (-not (Test-Path -LiteralPath $entry)) { throw 'The original signer trust is missing.' }
+            } else {
+                if (Test-Path -LiteralPath $entry) { throw 'This signer is already trusted. Run Cleanup first.' }
+                Import-Certificate -FilePath $certificatePath -CertStoreLocation "Cert:\LocalMachine\$store" | Out-Null
+            }
+        }
+        $signature = Get-AuthenticodeSignature -LiteralPath (Join-Path $packagePath "$driverName.cat")
+        $result.catalogTrust = $signature.Status.ToString()
+
+        if ($Mode -ne 'ExpiredLoad') {
+            $result.phase = 'stage'
+            $inf = Join-Path $packagePath "$driverName.inf"
+            $state.publishedInf = [BackstageE0.Native]::StagePackage($inf)
+            Save-State
+            Assert-StagedOwnership
+        }
+        $result.publishedInf = $state.publishedInf
+        $result.phase = 'enumerate'
+        New-Item -Path $captureKey | Out-Null
+        $captureOn = $true
+        $captureSettings = @{ TriggerUniqueness = 0; CaptureCount = 6; SkipFrames = 1; ScaleFactor = 100; CaptureSessionID = 0 }
+        foreach ($name in $captureSettings.Keys) {
+            New-ItemProperty -LiteralPath $captureKey -Name $name -PropertyType DWord -Value $captureSettings[$name] | Out-Null
+        }
+        New-ItemProperty -LiteralPath $captureKey -Name CaptureFolder -PropertyType String -Value $captureDirectory | Out-Null
+        New-ItemProperty -LiteralPath $graphicsKey -Name IddCxDebugCtrl -PropertyType DWord -Value 0x2200 | Out-Null
+        $debugOn = $true
+
+        $device = [BackstageE0.SampleDevice]::new()
+        $result.device = $device.InstanceId
+        $deadline = [DateTime]::UtcNow.AddSeconds(20)
+        do {
+            $deviceInf = Get-PnpDeviceProperty -InstanceId $device.InstanceId -KeyName DEVPKEY_Device_DriverInfPath -ErrorAction SilentlyContinue
+            $problem = Get-PnpDeviceProperty -InstanceId $device.InstanceId -KeyName DEVPKEY_Device_ProblemCode -ErrorAction SilentlyContinue
+            $ready = $deviceInf -and $deviceInf.Data -eq $state.publishedInf -and $problem -and $problem.Data -eq 0
+            if (-not $ready) { Start-Sleep -Milliseconds 250 }
+        } while (-not $ready -and [DateTime]::UtcNow -lt $deadline)
+        $result.pnpProblemCode = if ($problem) { $problem.Data } else { $null }
+        if (-not $ready) {
+            throw "The sample devnode failed to start with $($state.publishedInf), problem $($result.pnpProblemCode)."
+        }
+
+        $result.phase = 'capture'
+        Test-Frames $device.InstanceId $captureDirectory
+        $result.phase = 'verified'
+        $result.ok = $true
+    } catch {
+        $result.error = $_.Exception.Message
+        throw
+    } finally {
+        if ($debugOn) {
+            try { Remove-ItemProperty -LiteralPath $graphicsKey -Name IddCxDebugCtrl }
+            catch { $result.cleanupErrors += $_.Exception.Message }
+        }
+        if ($captureOn) {
+            try { Remove-Item -LiteralPath $captureKey }
+            catch { $result.cleanupErrors += $_.Exception.Message }
+        }
+        if ($device) {
+            try {
+                $device.Dispose()
+                $deadline = [DateTime]::UtcNow.AddSeconds(15)
+                do {
+                    $remaining = Get-PnpDevice -PresentOnly -InstanceId $device.InstanceId -ErrorAction SilentlyContinue
+                    if (-not $remaining) { break }
+                    Start-Sleep -Milliseconds 250
+                } while ([DateTime]::UtcNow -lt $deadline)
+                if ($remaining) { throw "The sample devnode is still present: $($device.InstanceId)" }
+            } catch { $result.cleanupErrors += $_.Exception.Message }
+        }
+        [void][BackstageE0.Native]::SetThreadDpiAwarenessContext($previousDpi)
+        if (-not ($RetainForExpiry -and $result.ok -and -not $result.cleanupErrors.Count)) {
+            try {
+                Remove-TrialPackage
+                if ($Mode -ne 'ExpiredLoad' -or $result.cleanupErrors.Count) { Remove-TrialTrust }
+            } catch { $result.cleanupErrors += $_.Exception.Message }
+        }
+        if ($result.cleanupErrors.Count) { $result.ok = $false }
+        $result.retainedInf = $state.publishedInf
+        $result.retainedSignerTrust = Test-Path -LiteralPath "Cert:\LocalMachine\Root\$($state.thumbprint)"
+        foreach ($provider in 'Microsoft-Windows-CodeIntegrity/Operational', 'Microsoft-Windows-Windows Defender/Operational') {
+            $events = Get-WinEvent -FilterHashtable @{ LogName = $provider; StartTime = $startedAt } -ErrorAction SilentlyContinue |
+                Where-Object { $_.Message -match 'IddSampleDriver|Backstage E1 IddCx' } |
+                Select-Object TimeCreated, Id, Message
+            $result[$provider] = @($events)
+        }
+        $resultFile = Join-Path $run 'result.json'
+        $result | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $resultFile -Encoding UTF8
+        Write-Host "E1 result: $resultFile"
+    }
+    if (-not $result.ok) { throw 'The trial did not cleanly finish. See result.json.' }
+} finally {
+    $mutex.ReleaseMutex()
+    $mutex.Dispose()
+}
