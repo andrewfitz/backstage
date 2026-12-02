@@ -133,6 +133,22 @@ fn qpc() -> Result<i64> {
     Ok(counter)
 }
 
+fn secure_desktop_observation() -> Result<Option<&'static str>> {
+    match desktop::input_desktop() {
+        Ok(name) if name == "Default" => Ok(None),
+        Ok(name) if name.eq_ignore_ascii_case("Winlogon") => Ok(Some("winlogon")),
+        Ok(_) => anyhow::bail!("unexpected input desktop during secure capture trial"),
+        Err(error)
+            if error
+                .downcast_ref::<windows::core::Error>()
+                .is_some_and(|cause| cause.code() == E_ACCESSDENIED) =>
+        {
+            Ok(Some("access-denied"))
+        }
+        Err(error) => Err(error).context("observe the input desktop for the secure capture trial"),
+    }
+}
+
 pub fn stage(name: &str, detail: Value) -> Result<()> {
     emit(json!({"event":"capture-stage","stage":name,"detail":detail}))
 }
@@ -783,20 +799,29 @@ pub fn run(
     };
 
     let secure = matches!(scenario, "locked" | "uac");
-    if secure {
+    let desktop_before = if secure {
         emit(json!({"event":"await-desktop-change","scenario":scenario}))?;
-        wait(Duration::from_secs(20), || {
-            Ok((desktop::input_desktop().ok().as_deref() != Some("Default")).then_some(()))
-        })?
-        .context("input desktop never left Default")?;
-    }
+        let observation = wait(Duration::from_secs(20), secure_desktop_observation)?
+            .context("input desktop never left Default")?;
+        emit(
+            json!({"event":"secure-desktop-observed","scenario":scenario,"observation":observation}),
+        )?;
+        Some(observation)
+    } else {
+        None
+    };
     let mut sample = collect(source, window, fixture, trace.as_ref())?;
     if let Some(start) = started {
         let end = qpc()?;
         check_covered()?;
         sample["coveredInterval"] = json!({"startQpc":start,"endQpc":end});
     }
-    let stayed_secure = secure && desktop::input_desktop().ok().as_deref() != Some("Default");
+    let desktop_after = if secure {
+        secure_desktop_observation()?
+    } else {
+        None
+    };
+    let stayed_secure = desktop_before.is_some() && desktop_after.is_some();
     let reading = &sample["reading"];
     let enough_marker = reading["fixturePixels"]
         .as_u64()
@@ -825,6 +850,10 @@ pub fn run(
     sample["stimulus"] = json!(stimulus);
     sample["verdict"] = json!(verdict);
     sample["desktopNonDefaultBeforeAndAfter"] = json!(stayed_secure);
+    if secure {
+        sample["secureDesktopBefore"] = json!(desktop_before);
+        sample["secureDesktopAfter"] = json!(desktop_after);
+    }
     emit(sample)?;
     if let Some(gates) = &covered {
         let repaint = if gates.repaint && verdict == "correct-and-clean" {
