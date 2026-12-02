@@ -44,7 +44,7 @@ use crate::{
     icon::{ICON_ID, TrayIcon},
     menu_model,
     panel::{APPS, FORCE_QUIT, PANEL_EX_STYLE, PANEL_STYLE, Panel, QUIT, SEND, SETTINGS, SHOW},
-    preview::{MAX_THUMBNAILS, identity, window_matches, window_pid},
+    preview::{identity, window_matches, window_pid},
 };
 
 const TRAY_MESSAGE: u32 = WM_APP + 1;
@@ -566,12 +566,10 @@ impl Worker {
                     }
                     let reply = match request {
                         Work::Snapshot => Reply::Snapshot(controller.snapshot()),
-                        Work::Preview(target @ (pid, birth)) => {
-                            let mut windows =
-                                controller.preview_windows(pid, birth).unwrap_or_default();
-                            windows.truncate(MAX_THUMBNAILS);
-                            Reply::Preview(target, windows)
-                        }
+                        Work::Preview(target @ (pid, birth)) => Reply::Preview(
+                            target,
+                            controller.preview_windows(pid, birth).unwrap_or_default(),
+                        ),
                         Work::Action(action) => {
                             let result = controller.perform(action.clone());
                             Reply::Action(action, result)

@@ -1,5 +1,7 @@
 //! Notification-area UI and the portable model used by `__tray-render`.
 
+#[cfg(any(test, all(windows, feature = "native")))]
+mod geometry;
 #[cfg(all(windows, feature = "native"))]
 mod icon;
 mod model;

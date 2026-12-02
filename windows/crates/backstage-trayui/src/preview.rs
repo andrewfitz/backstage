@@ -2,12 +2,12 @@ use std::mem::size_of;
 
 use backstage_backend::tray::TrayWindow;
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, FILETIME, HWND, RECT, WAIT_TIMEOUT},
+    Foundation::{CloseHandle, FILETIME, HWND, RECT, SIZE, WAIT_TIMEOUT},
     Graphics::{
         Dwm::{
             DWM_THUMBNAIL_PROPERTIES, DWM_TNP_RECTDESTINATION, DWM_TNP_VISIBLE, DWMWA_CLOAKED,
-            DwmGetWindowAttribute, DwmRegisterThumbnail, DwmUnregisterThumbnail,
-            DwmUpdateThumbnailProperties,
+            DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute, DwmQueryThumbnailSourceSize,
+            DwmRegisterThumbnail, DwmUnregisterThumbnail, DwmUpdateThumbnailProperties,
         },
         Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow},
     },
@@ -18,9 +18,10 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::{GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible},
 };
 
-use crate::{AppMenu, PreviewKind};
-
-pub(crate) const MAX_THUMBNAILS: usize = 12;
+use crate::{
+    AppMenu, PreviewKind,
+    geometry::{Bounds, PreviewMap, has_area},
+};
 
 #[derive(Default)]
 pub(crate) struct Preview {
@@ -32,8 +33,7 @@ pub(crate) struct Preview {
 #[derive(PartialEq, Eq)]
 struct Render {
     identity: (u32, u64),
-    area: [i32; 4],
-    monitor: [i32; 4],
+    area: Bounds,
     sources: Vec<Source>,
 }
 
@@ -42,7 +42,8 @@ struct Source {
     hwnd: HWND,
     pid: u32,
     birth: u64,
-    rect: [i32; 4],
+    rect: Bounds,
+    monitor: Option<Bounds>,
 }
 
 impl Preview {
@@ -76,45 +77,34 @@ impl Preview {
             self.clear();
             return "Loading preview…";
         };
-        let sources: Vec<_> = windows.iter().filter_map(source).collect();
-        let Some(front) = sources.first() else {
-            self.clear();
-            return "No preview available.";
-        };
-        let monitor = unsafe { MonitorFromWindow(front.hwnd, MONITOR_DEFAULTTONEAREST) };
-        let mut monitor_info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if unsafe { GetMonitorInfoW(monitor, &mut monitor_info) } == 0 {
-            self.clear();
-            return "No preview available.";
-        }
-        let screen = monitor_info.rcMonitor;
         let render = Render {
             identity: app,
             area: coordinates(area),
-            monitor: coordinates(screen),
-            sources,
+            sources: windows.iter().filter_map(source).collect(),
         };
-        if self.last_render.as_ref() == Some(&render) && !self.thumbnails.is_empty() {
+        if self.last_render.as_ref() == Some(&render) {
             return "";
         }
         self.clear();
 
+        let bounds = render
+            .sources
+            .iter()
+            .flat_map(|source| std::iter::once(source.rect).chain(source.monitor));
+        let Some(map) = PreviewMap::new(render.area, bounds) else {
+            return "No preview available.";
+        };
+
         // Register back-to-front using only windows the backend verified for
         // this app, including windows from its managed child processes.
         for source in render.sources.iter().rev() {
-            let Some(rect) = map_rect(source.rect, screen, area) else {
-                continue;
-            };
             let mut thumbnail = 0;
             if unsafe { DwmRegisterThumbnail(destination, source.hwnd, &mut thumbnail) } < 0 {
                 continue;
             }
             let props = DWM_THUMBNAIL_PROPERTIES {
                 dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE,
-                rcDestination: rect,
+                rcDestination: thumbnail_rect(thumbnail, map.project(source.rect)),
                 fVisible: 1,
                 ..Default::default()
             };
@@ -131,7 +121,10 @@ impl Preview {
         if self.thumbnails.is_empty() {
             "No preview available."
         } else {
-            self.last_render = Some(render);
+            // Retry a missing thumbnail even if the window geometry stays put.
+            if self.thumbnails.len() == render.sources.len() {
+                self.last_render = Some(render);
+            }
             ""
         }
     }
@@ -214,45 +207,55 @@ fn source(window: &TrayWindow) -> Option<Source> {
         return None;
     }
     let mut rect = RECT::default();
-    (unsafe { GetWindowRect(hwnd, &mut rect) } != 0
-        && rect.right > rect.left
-        && rect.bottom > rect.top)
-        .then_some(Source {
+    let frame_available = unsafe {
+        DwmGetWindowAttribute(
             hwnd,
-            pid: window.pid,
-            birth: window.birth,
-            rect: coordinates(rect),
-        })
+            DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+            (&mut rect as *mut RECT).cast(),
+            size_of::<RECT>() as u32,
+        )
+    } >= 0
+        && has_area(coordinates(rect));
+    if !frame_available && unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+        return None;
+    }
+    let rect = coordinates(rect);
+    has_area(rect).then(|| Source {
+        hwnd,
+        pid: window.pid,
+        birth: window.birth,
+        rect,
+        monitor: monitor_bounds(hwnd),
+    })
 }
 
-fn coordinates(rect: RECT) -> [i32; 4] {
+fn monitor_bounds(hwnd: HWND) -> Option<Bounds> {
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    (unsafe { GetMonitorInfoW(monitor, &mut info) } != 0).then_some(coordinates(info.rcMonitor))
+}
+
+fn coordinates(rect: RECT) -> Bounds {
     [rect.left, rect.top, rect.right, rect.bottom]
 }
 
-fn map_rect([left, top, right, bottom]: [i32; 4], screen: RECT, area: RECT) -> Option<RECT> {
-    let screen_width = f64::from(screen.right) - f64::from(screen.left);
-    let screen_height = f64::from(screen.bottom) - f64::from(screen.top);
-    let area_width = f64::from(area.right) - f64::from(area.left);
-    let area_height = f64::from(area.bottom) - f64::from(area.top);
-    if screen_width <= 0.0 || screen_height <= 0.0 || area_width <= 0.0 || area_height <= 0.0 {
-        return None;
+fn thumbnail_rect(thumbnail: isize, slot: Bounds) -> RECT {
+    let mut size = SIZE::default();
+    let bounds = if unsafe { DwmQueryThumbnailSourceSize(thumbnail, &mut size) } >= 0 {
+        let source = [0, 0, size.cx, size.cy];
+        // The composited surface can differ slightly from the window frame.
+        PreviewMap::new(slot, [source]).map_or(slot, |map| map.project(source))
+    } else {
+        slot
+    };
+    let [left, top, right, bottom] = bounds;
+    RECT {
+        left,
+        top,
+        right,
+        bottom,
     }
-    let scale = (area_width / screen_width).min(area_height / screen_height);
-    let x_offset = f64::from(area.left) + (area_width - scale * screen_width) / 2.0;
-    let y_offset = f64::from(area.top) + (area_height - scale * screen_height) / 2.0;
-    let x = |coord| {
-        (((f64::from(coord) - f64::from(screen.left)) * scale + x_offset).round() as i32)
-            .clamp(area.left, area.right)
-    };
-    let y = |coord| {
-        (((f64::from(coord) - f64::from(screen.top)) * scale + y_offset).round() as i32)
-            .clamp(area.top, area.bottom)
-    };
-    let rect = RECT {
-        left: x(left),
-        top: y(top),
-        right: x(right),
-        bottom: y(bottom),
-    };
-    (rect.right > rect.left && rect.bottom > rect.top).then_some(rect)
 }
