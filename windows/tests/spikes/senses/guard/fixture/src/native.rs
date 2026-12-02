@@ -1,0 +1,361 @@
+use crate::commands::{Command, command};
+use crate::desktop::{require_active_desktop, require_interactive_user};
+use crate::protocol::{Config, Mode, config};
+use backstage_fixture_hook::FixtureHook;
+use serde_json::{Value, json};
+use std::cell::RefCell;
+use std::io::{self, BufRead, Write};
+use std::ptr::null_mut;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread;
+use std::time::Duration;
+use windows_sys::Win32::Foundation::{FILETIME, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow,
+};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+use windows_sys::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE,
+    GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
+    MONITORINFOF_PRIMARY, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW,
+    SW_SHOWNOACTIVATE, SetForegroundWindow, ShowWindow, TranslateMessage, WM_CHAR, WM_CLOSE,
+    WM_KEYDOWN, WM_KEYUP, WM_QUIT, WNDCLASSW, WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW,
+};
+
+#[derive(Default)]
+struct Occupancy {
+    text: Vec<u16>,
+    edges: Vec<(io::Result<i64>, bool)>,
+    downs: usize,
+    ups: usize,
+    overflow: bool,
+}
+
+thread_local! {
+    static OCCUPANCY: RefCell<Occupancy> = RefCell::new(Occupancy::default());
+}
+
+unsafe extern "system" fn window_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        WM_CLOSE => {
+            unsafe { PostQuitMessage(1) };
+            0
+        }
+        WM_CHAR => {
+            OCCUPANCY.with_borrow_mut(|occupancy| {
+                if occupancy.text.len() == 4096 {
+                    occupancy.overflow = true;
+                } else {
+                    occupancy.text.push(wparam as u16);
+                }
+            });
+            0
+        }
+        WM_KEYDOWN | WM_KEYUP => {
+            let down = message == WM_KEYDOWN;
+            OCCUPANCY.with_borrow_mut(|occupancy| {
+                if down {
+                    occupancy.downs += 1;
+                } else {
+                    occupancy.ups += 1;
+                }
+                occupancy.edges.push((qpc(), down));
+            });
+            0
+        }
+        _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
+    }
+}
+
+fn qpc() -> io::Result<i64> {
+    let mut counter = 0;
+    if unsafe { QueryPerformanceCounter(&mut counter) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(counter)
+}
+
+struct Evidence<'a> {
+    config: &'a Config,
+    window: HWND,
+    output: (HMONITOR, [i32; 4]),
+    birth: u64,
+    qpc_frequency: i64,
+}
+
+impl<'a> Evidence<'a> {
+    fn new(config: &'a Config, window: HWND) -> io::Result<Self> {
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let mut qpc_frequency = 0;
+        if unsafe {
+            GetProcessTimes(
+                GetCurrentProcess(),
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        } == 0
+            || unsafe { QueryPerformanceFrequency(&mut qpc_frequency) } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            config,
+            window,
+            output: verified_output(window)?,
+            birth: (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime),
+            qpc_frequency,
+        })
+    }
+
+    fn emit(
+        &self,
+        out: &mut impl Write,
+        event: &str,
+        qpc: i64,
+        mut fields: Value,
+    ) -> io::Result<()> {
+        fields["event"] = json!(event);
+        fields["role"] = json!("fixture");
+        fields["run_nonce"] = json!(self.config.nonce);
+        fields["mode"] = json!(self.config.mode.name());
+        fields["fixture_pid"] = json!(std::process::id());
+        fields["fixture_birth_100ns"] = json!(self.birth);
+        fields["fixture_window"] = json!(format!("{:#x}", self.window as usize));
+        fields["qpc"] = json!(qpc);
+        fields["qpc_frequency"] = json!(self.qpc_frequency);
+        writeln!(out, "{fields}")?;
+        out.flush()
+    }
+
+    fn verify_window(&self) -> io::Result<()> {
+        require_active_desktop()?;
+        let mut pid = 0;
+        if unsafe { GetWindowThreadProcessId(self.window, &mut pid) } == 0
+            || pid != std::process::id()
+            || verified_output(self.window)? != self.output
+            || (unsafe { GetWindowLongW(self.window, GWL_EXSTYLE) } as u32 & WS_EX_NOACTIVATE != 0)
+                != (self.config.mode == Mode::Guarded)
+        {
+            return Err(io::Error::other(
+                "owned fixture window or test output changed",
+            ));
+        }
+        Ok(())
+    }
+
+    fn attempt(&self, out: &mut impl Write, attempt_id: u32) -> io::Result<()> {
+        self.verify_window()?;
+        let start = qpc()?;
+        let accepted = unsafe { SetForegroundWindow(self.window) } != 0;
+        let fixture_foreground = unsafe { GetForegroundWindow() } == self.window;
+        self.emit(
+            out,
+            "activation_attempt",
+            start,
+            json!({
+                "attempt_id": attempt_id,
+                "qpc_end": qpc()?,
+                "action": "activate",
+                "native_dispatch": true,
+                "native_result": accepted,
+                "status": if accepted { "accepted" } else { "denied" },
+                "fixture_foreground": fixture_foreground,
+            }),
+        )
+    }
+
+    fn emit_edges(&self, out: &mut impl Write) -> io::Result<()> {
+        let edges = OCCUPANCY.with_borrow_mut(|occupancy| std::mem::take(&mut occupancy.edges));
+        for (time, down) in edges {
+            self.emit(out, "key_edge", time?, json!({ "down": down }))?;
+        }
+        Ok(())
+    }
+
+    fn done(&self, out: &mut impl Write, attempt_count: u32) -> io::Result<()> {
+        let fields = OCCUPANCY.with_borrow(|occupancy| -> io::Result<_> {
+            if occupancy.overflow {
+                return Err(io::Error::other("fixture text exceeded the test limit"));
+            }
+            let text = String::from_utf16(&occupancy.text).map_err(io::Error::other)?;
+            Ok(json!({
+                "text": text,
+                "key_downs": occupancy.downs,
+                "key_ups": occupancy.ups,
+                "attempt_count": attempt_count,
+                "cooperative_placement": self.config.mode == Mode::Guarded,
+            }))
+        })?;
+        self.emit(out, "done", qpc()?, fields)
+    }
+}
+
+fn verified_output(window: HWND) -> io::Result<(HMONITOR, [i32; 4])> {
+    let output = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONULL) };
+    let mut rect = RECT::default();
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if output.is_null()
+        || unsafe { GetMonitorInfoW(output, &mut info) } == 0
+        || info.dwFlags & MONITORINFOF_PRIMARY != 0
+        || unsafe { GetWindowRect(window, &mut rect) } == 0
+        || rect.left < info.rcMonitor.left
+        || rect.top < info.rcMonitor.top
+        || rect.right > info.rcMonitor.right
+        || rect.bottom > info.rcMonitor.bottom
+    {
+        return Err(io::Error::other(
+            "fixture must be on an existing non-primary test output",
+        ));
+    }
+    let bounds = info.rcMonitor;
+    Ok((
+        output,
+        [bounds.left, bounds.top, bounds.right, bounds.bottom],
+    ))
+}
+
+fn create_window(config: &Config) -> io::Result<HWND> {
+    let class = windows_sys::w!("BackstageE8Challenger");
+    let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
+    let definition = WNDCLASSW {
+        hInstance: instance,
+        lpfnWndProc: Some(window_proc),
+        lpszClassName: class,
+        ..Default::default()
+    };
+    if unsafe { RegisterClassW(&definition) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let window = unsafe {
+        CreateWindowExW(
+            0,
+            class,
+            class,
+            WS_OVERLAPPEDWINDOW,
+            config.x,
+            config.y,
+            360,
+            180,
+            null_mut(),
+            null_mut(),
+            instance,
+            std::ptr::null(),
+        )
+    };
+    if window.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    verified_output(window)?;
+    unsafe { ShowWindow(window, SW_SHOWNOACTIVATE) };
+    Ok(window)
+}
+
+fn stdin_commands() -> Receiver<io::Result<String>> {
+    let (send, receive) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        for line in io::stdin().lock().lines() {
+            let terminal = line.as_ref().map(|line| line == "done").unwrap_or(true);
+            if send.send(line).is_err() || terminal {
+                break;
+            }
+        }
+    });
+    receive
+}
+
+pub fn run() -> io::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let config = config(&args)?;
+    require_interactive_user()?;
+    if unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut hook =
+        match config.mode {
+            Mode::Guarded => Some(FixtureHook::from_inherited_channel()?.ok_or_else(|| {
+                io::Error::other("guarded mode requires the inherited hook channel")
+            })?),
+            _ if std::env::var_os(backstage_fixture_hook::CHANNEL_ENV).is_some() => {
+                return Err(io::Error::other(
+                    "control mode cannot inherit the hook channel",
+                ));
+            }
+            _ => None,
+        };
+    let window = create_window(&config)?;
+    let evidence = Evidence::new(&config, window)?;
+    evidence.verify_window()?;
+    let mut out = io::stdout().lock();
+    evidence.emit(
+        &mut out,
+        "ready",
+        qpc()?,
+        json!({
+            "fixture_foreground": unsafe { GetForegroundWindow() } == window,
+            "cooperative_placement": hook.is_some(),
+        }),
+    )?;
+    let commands = stdin_commands();
+    let mut attempts = 0;
+    loop {
+        let mut message = MSG::default();
+        for _ in 0..256 {
+            if unsafe { PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) } == 0 {
+                break;
+            }
+            if message.message == WM_QUIT {
+                return Err(io::Error::other("fixture quit before completion"));
+            }
+            if message.hwnd == window {
+                unsafe {
+                    TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+            }
+        }
+        evidence.emit_edges(&mut out)?;
+        if let Some(hook) = &mut hook
+            && hook.poll_release()?
+        {
+            return Err(io::Error::other(
+                "guarded run lost its hook before completion",
+            ));
+        }
+        match commands.try_recv() {
+            Ok(line) => match command(&line?, config.mode, attempts + 1)? {
+                Command::Attempt(id) => {
+                    evidence.attempt(&mut out, id)?;
+                    attempts += 1;
+                }
+                Command::Done => {
+                    evidence.verify_window()?;
+                    evidence.done(&mut out, attempts)?;
+                    unsafe { DestroyWindow(window) };
+                    return Ok(());
+                }
+            },
+            Err(TryRecvError::Empty) => thread::sleep(Duration::from_millis(5)),
+            Err(TryRecvError::Disconnected) => {
+                return Err(io::Error::other("command pipe closed before done"));
+            }
+        }
+    }
+}
