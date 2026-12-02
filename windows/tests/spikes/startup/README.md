@@ -60,6 +60,39 @@ that the task is absent. Evidence and the temporary directory are retained.
 If the trial was prepared but verification was cancelled before it started,
 run the same command with `cleanup` in place of `verify`.
 
+## Observing display power separately
+
+An active, unlocked `Default` desktop and a display power notification are
+separate observations. Backstage's diagnostic booleans also read false
+before a positive notification and after evidence is invalidated. Compare
+the raw console and session notification values from the pinned medium
+console account in a fresh Windows PowerShell process.
+
+```powershell
+$powerProbe = '<protected-source>\windows\tests\spikes\startup\Observe-DisplayPower.ps1'
+& $powerProbe -ConsoleUserSid $consoleSid -ExpectedComputerName $guestName `
+  -ExpectedMachineGuid $guestGuid -ExpectedMacAddress $guestMac
+```
+
+Capture its JSON stdout. For a deliberate wake test, add `-WakeOnce` after
+reserving the test guest console. This makes one `SetThreadExecutionState`
+call with `ES_DISPLAY_REQUIRED` and records its return value. The reset
+does not select a power plan or request a continuous power override.
+[Microsoft execution-state documentation](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-setthreadexecutionstate)
+
+Each notice includes its native setting, DWORD size, value and boot tick.
+For a valid DWORD, Windows reports 0 for off, 1 for on, and 2 for dim.
+An off or dim sample followed by on supports a Windows-reported display
+power transition. Missing or malformed notices leave that setting unknown.
+A successful wake call alone establishes only acceptance of the idle timer
+reset. [Microsoft power setting notifications](https://learn.microsoft.com/windows/win32/power/power-setting-guids)
+
+If a test daemon is already running, collect its authenticated exact-home
+`status` before and after the probe. Keep its PID, creation time and session
+fixed. A contemporaneous native on notice paired with a false product
+field points to a difference in observation or invalidation. A raw notice
+from a separate run, or no notice, leaves the provider discrepancy open.
+
 Portable assertions:
 
 ```powershell
