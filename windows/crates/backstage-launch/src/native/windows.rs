@@ -472,7 +472,7 @@ fn resize_window(
 
 fn write_style(hwnd: HWND, style: u32) -> Result<(), LaunchError> {
     unsafe { SetLastError(0) };
-    let old = unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style as isize) };
+    let old = unsafe { SetWindowLongW(hwnd, GWL_EXSTYLE, style as i32) };
     if old == 0 && unsafe { GetLastError() } != 0 {
         return Err(system("update window styles"));
     }
