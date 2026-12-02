@@ -1,0 +1,227 @@
+#include "common.h"
+
+#include <mmdeviceapi.h>
+#include <audioclient.h>
+#include <ks.h>
+#include <ksmedia.h>
+#include <wrl/client.h>
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <numbers>
+#include <vector>
+
+using Microsoft::WRL::ComPtr;
+
+struct Apartment {
+    Apartment() {
+        check(CoInitializeEx(nullptr, COINIT_MULTITHREADED), "initialize COM");
+    }
+
+    ~Apartment() {
+        CoUninitialize();
+    }
+};
+
+struct Bin {
+    double coefficient{};
+    double previous{};
+    double prior{};
+
+    void add(double sample) {
+        const double next = sample + coefficient * previous - prior;
+        prior = previous;
+        previous = next;
+    }
+
+    double amplitude(UINT32 frames) const {
+        const auto power = previous * previous + prior * prior - coefficient * previous * prior;
+        return 2 * std::sqrt(std::max(0.0, power)) / frames;
+    }
+};
+
+struct Endpoint {
+    ComPtr<IAudioClient> client;
+    ComPtr<IAudioCaptureClient> capture;
+    std::vector<std::array<Bin, 3>> channels;
+    UINT32 framesPerWindow{};
+    UINT32 windowFrames{};
+    UINT32 bytesPerSample{};
+    unsigned long long totalFrames{};
+    unsigned long long windows{};
+    unsigned long long toneWindows{};
+    unsigned long long discontinuities{};
+    double peakTone{};
+    bool floatingPoint{};
+
+    void initialize(IMMDevice& device, unsigned long frequency) {
+        check(device.Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                              reinterpret_cast<void**>(client.GetAddressOf())), "activate endpoint");
+        WAVEFORMATEX* rawFormat = nullptr;
+        check(client->GetMixFormat(&rawFormat), "get endpoint mix format");
+        const std::unique_ptr<WAVEFORMATEX, decltype(&CoTaskMemFree)> format(rawFormat, CoTaskMemFree);
+        const bool extended = format->wFormatTag == WAVE_FORMAT_EXTENSIBLE;
+        if (extended && format->cbSize < sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX)) {
+            throw std::runtime_error("invalid extensible audio format");
+        }
+        const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(format.get());
+        floatingPoint = format->wFormatTag == WAVE_FORMAT_IEEE_FLOAT
+                     || (extended && ext->SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT);
+        const bool pcm = format->wFormatTag == WAVE_FORMAT_PCM
+                      || (extended && ext->SubFormat == KSDATAFORMAT_SUBTYPE_PCM);
+        const auto bits = format->wBitsPerSample;
+        if (!(floatingPoint && bits == 32) && !(pcm && (bits == 16 || bits == 24 || bits == 32))) {
+            throw std::runtime_error("unsupported endpoint sample format");
+        }
+        bytesPerSample = bits / 8;
+        if (!format->nChannels || format->nBlockAlign != format->nChannels * bytesPerSample
+            || format->nSamplesPerSec <= 2 * (frequency + 100)) {
+            throw std::runtime_error("unsupported endpoint channel layout or sample rate");
+        }
+        framesPerWindow = format->nSamplesPerSec / 50;
+        channels.resize(format->nChannels);
+        for (auto& bins : channels) {
+            for (size_t i = 0; i < bins.size(); ++i) {
+                const auto binFrequency = frequency - 100 + 100 * i;
+                bins[i].coefficient = 2 * std::cos(2 * std::numbers::pi * binFrequency
+                                                   / format->nSamplesPerSec);
+            }
+        }
+        check(client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
+                                 1000000, 0, format.get(), nullptr), "initialize loopback");
+        check(client->GetService(IID_PPV_ARGS(&capture)), "get loopback capture client");
+    }
+
+    double sample(const BYTE* data) const {
+        if (floatingPoint) {
+            float value;
+            std::memcpy(&value, data, sizeof(value));
+            return std::isfinite(value) ? value : 0.0;
+        }
+        // PCM valid bits are left-aligned within their sample container.
+        std::uint32_t bits = 0;
+        std::memcpy(reinterpret_cast<BYTE*>(&bits) + 4 - bytesPerSample, data, bytesPerSample);
+        std::int32_t value;
+        std::memcpy(&value, &bits, sizeof(value));
+        return value / 2147483648.0;
+    }
+
+    void resetWindow() {
+        for (auto& bins : channels) {
+            for (auto& bin : bins) {
+                bin.previous = 0;
+                bin.prior = 0;
+            }
+        }
+        windowFrames = 0;
+    }
+
+    void record(const BYTE* data, UINT32 frames, DWORD flags) {
+        if (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) {
+            ++discontinuities;
+            resetWindow();
+        }
+        const bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
+        totalFrames += frames;
+        for (UINT32 frame = 0; frame < frames; ++frame) {
+            for (auto& bins : channels) {
+                const double value = silent ? 0.0 : sample(data);
+                for (auto& bin : bins) {
+                    bin.add(value);
+                }
+                if (!silent) {
+                    data += bytesPerSample;
+                }
+            }
+            if (++windowFrames == framesPerWindow) {
+                bool detected = false;
+                for (const auto& bins : channels) {
+                    const auto tone = bins[1].amplitude(windowFrames);
+                    const auto neighbor = std::max(bins[0].amplitude(windowFrames),
+                                                   bins[2].amplitude(windowFrames));
+                    detected |= tone >= 0.02 && tone >= 4 * neighbor;
+                    peakTone = std::max(peakTone, tone);
+                }
+                toneWindows += detected;
+                ++windows;
+                resetWindow();
+            }
+        }
+    }
+
+    void drain() {
+        UINT32 pending = 0;
+        check(capture->GetNextPacketSize(&pending), "get loopback packet size");
+        // Bound work per endpoint so the other endpoints get polled even under load.
+        for (unsigned packets = 0; pending && packets < 32; ++packets) {
+            BYTE* data = nullptr;
+            UINT32 frames = 0;
+            DWORD flags = 0;
+            check(capture->GetBuffer(&data, &frames, &flags, nullptr, nullptr), "read loopback packet");
+            record(data, frames, flags);
+            check(capture->ReleaseBuffer(frames), "release loopback packet");
+            check(capture->GetNextPacketSize(&pending), "get loopback packet size");
+        }
+    }
+};
+
+int wmain(int argc, wchar_t** argv) {
+    try {
+        if (argc != 3) {
+            throw std::runtime_error("usage: audio SECONDS FIXTURE_TONE_HZ");
+        }
+        const auto duration = number(argv[1], 1, 600) * 1000;
+        const auto frequency = number(argv[2], 300, 8000);
+        if (frequency % 50) {
+            throw std::runtime_error("fixture tone must be a multiple of 50 Hz");
+        }
+        Apartment apartment;
+        ComPtr<IMMDeviceEnumerator> enumerator;
+        check(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                               IID_PPV_ARGS(&enumerator)), "create endpoint enumerator");
+        ComPtr<IMMDeviceCollection> collection;
+        check(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &collection),
+              "enumerate render endpoints");
+        UINT count = 0;
+        check(collection->GetCount(&count), "count render endpoints");
+        if (!count) {
+            throw std::runtime_error("no active render endpoints");
+        }
+        std::vector<Endpoint> endpoints(count);
+        for (UINT index = 0; index < count; ++index) {
+            ComPtr<IMMDevice> device;
+            check(collection->Item(index, &device), "get render endpoint");
+            endpoints[index].initialize(*device.Get(), frequency);
+        }
+        for (auto& endpoint : endpoints) {
+            check(endpoint.client->Start(), "start loopback");
+        }
+
+        const auto start = GetTickCount64();
+        std::printf("{\"event\":\"ready\",\"endpoints\":%u,\"tone_hz\":%lu}\n", count, frequency);
+        std::fflush(stdout);
+        while (elapsed(start) < duration) {
+            for (auto& endpoint : endpoints) {
+                endpoint.drain();
+            }
+            Sleep(5);
+        }
+        for (UINT index = 0; index < count; ++index) {
+            auto& endpoint = endpoints[index];
+            endpoint.drain();
+            check(endpoint.client->Stop(), "stop loopback");
+            std::printf("{\"event\":\"endpoint\",\"index\":%u,\"sample_frames\":%llu,"
+                        "\"windows\":%llu,\"tone_windows\":%llu,\"discontinuities\":%llu,"
+                        "\"peak_tone\":%.6f}\n", index, endpoint.totalFrames, endpoint.windows,
+                        endpoint.toneWindows, endpoint.discontinuities, endpoint.peakTone);
+        }
+        std::puts("{\"event\":\"done\"}");
+        return 0;
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "audio recorder: %s\n", error.what());
+        return 1;
+    }
+}

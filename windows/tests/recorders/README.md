@@ -1,0 +1,69 @@
+# Phase 0 observation recorders
+
+These test executables run independently of Backstage in the signed-in, interactive
+Windows 11 test desktop. Run them inside the dedicated test guest with controlled
+windows, test input and audio. Standard output is newline-delimited JSON during
+recording. Redirect it to a file if a harness needs to keep evidence. Startup and
+capture failures go to standard error and produce a nonzero exit code.
+
+## Build
+
+From an EWDK developer command prompt configured for the guest's target architecture,
+run `windows\tests\recorders\build.cmd`. It uses the EWDK's C++ compiler and Windows
+SDK libraries. The four executables are in `windows\tests\recorders\build`.
+Run the recorder executables on the signed-in desktop, for example through the
+desktop harness if controlling the guest over SSH.
+
+## Record
+
+Examples below use PowerShell in the recorder directory. The first argument is
+the recording duration in seconds. When coordinating across processes, wait for
+each recorder's `ready` record before performing the relevant fixture action.
+Require exit code zero and a final `done` record before accepting evidence.
+
+| Recorder | Example | Evidence |
+| --- | --- | --- |
+| Pixels | `.\build\pixels.exe --list`, then `.\build\pixels.exe 20 DISPLAY1 DISPLAY2 > pixels.jsonl` | Enumerate attached outputs and supply every user output explicitly. Use the pre-test desktop inventory to identify user outputs after Backstage adds its own display. Each desktop image update reports exact BGRA-derived counts for `#EA34B9` and `#24C78F`, the output, dimensions, presentation QPC and DXGI frame metadata. Pixel data stays in memory. |
+| Events | `.\build\events.exe 20 $fixturePid > events.jsonl` | Window create, destroy, show, hide and location events from the selected fixture process. Foreground events reveal whether the new foreground window belongs to that fixture. Cursor observations report whether position, shape or visibility changed without recording coordinates or shape data. |
+| Keys | `.\build\keys.exe 20 > keys.jsonl` | Visible test window. Focus it manually before the test interval of interest. Its message handler records virtual key, scan code, key direction, repeat count and extended-key flag from key messages delivered while the test window is focused. |
+| Audio | `.\build\audio.exe 20 1000 > audio.jsonl` | WASAPI loopback attempts every active render endpoint present at startup. Output contains per-endpoint sample and detection counts, discontinuities and peak amplitude at the selected frequency. Endpoint indexes are local to the run. Audio samples are analyzed in memory and discarded. |
+
+The event recorder requires the fixture PID. For launch-time window evidence,
+register it using the PID before the fixture starts creating windows, if the
+fixture or harness can wait at startup. WinEvents carry a 32-bit system tick
+timestamp. Cursor changes are sampled, so brief movement between samples can be
+missed.
+
+## Check coverage in the guest
+
+1. Confirm the display names and desktop rectangles with `pixels --list`. Record
+   the selected outputs and wait for an initial `frame` on each before the flash
+   check. Trigger a visible fixture flash on each selected output and verify an
+   expected reserved-color count on at least one recorded frame for that output.
+   Use the fixture's known occupied pixel area to distinguish a flash from
+   incidental pixels. Repeat with Backstage's hidden run. Multi-frame
+   accumulation (`accumulated > 1`) can conceal a brief flash, and `masked: true`
+   marks a frame with protected content. Treat missing baseline coverage and
+   gaps during the action as inconclusive. Re-list outputs if display topology
+   changes. The duplication run fails if DXGI reports capture loss.
+2. With `events`, move and focus the fixture, move the guest cursor, then move
+   focus away. Verify the corresponding fixture and cursor records. For a
+   negative check, keep guest interactions idle except for the operation under
+   test and compare the resulting records.
+3. With `keys`, focus the sink and press a known test key. Verify its press and
+   release. Then move focus to another fixture and press the same test key.
+   Verify the sink records only the pair it received while focused.
+4. With `audio`, play a known fixture tone at the chosen frequency and confirm
+   `tone_windows > 0` on its routed endpoint. Use the fixture's configured tone
+   frequency in place of the example's 1000 Hz. The detector accepts multiples
+   of 50 Hz from 300 through 8000 Hz. It checks approximately 20 ms of signal
+   per window and requires at least 0.02 full-scale tone amplitude and four
+   times the amplitude at both neighboring frequencies (±100 Hz). Use a stable
+   tone and keep all other render activity off in the guest. Then repeat in the
+   muted case and compare the results. A quiet endpoint can deliver no packets.
+   Use a positive control on the same route and account for discontinuity or
+   endpoint changes before interpreting a zero count.
+
+API references: [Desktop Duplication](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/desktop-dup-api),
+[WinEvents](https://learn.microsoft.com/en-us/windows/win32/winauto/registering-a-hook-function),
+[WASAPI loopback](https://learn.microsoft.com/en-us/windows/win32/coreaudio/loopback-recording).
