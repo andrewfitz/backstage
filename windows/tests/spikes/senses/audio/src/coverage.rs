@@ -3,11 +3,14 @@ const TICKS_PER_SECOND: u64 = 10_000_000;
 #[derive(Default)]
 pub struct Coverage {
     spans: Vec<(u64, u64)>,
+    device_breaks: Vec<(u64, u64)>,
     rate: u32,
     next_position: u64,
     last_packet: u64,
     pub frames: u64,
     pub discontinuities: u64,
+    pub device_position_gaps: u64,
+    pub max_contiguous_packet_timestamp_deviation_100ns: u64,
 }
 
 impl Coverage {
@@ -31,6 +34,16 @@ impl Coverage {
         // Exact device frame positions prove sample continuity. Permit up to
         // two frame periods for rounding and clock conversion in QPC timestamps.
         let tolerance = (2 * TICKS_PER_SECOND).div_ceil(rate_units);
+        let previous_end = self.spans.last().map(|&(_, end)| end);
+        let position_gap = previous_end.is_some() && position != self.next_position;
+        if discontinuity || position_gap {
+            let before = previous_end.unwrap_or(qpc);
+            self.device_breaks.push((before.min(qpc), before.max(qpc)));
+        } else if let Some(before) = previous_end {
+            self.max_contiguous_packet_timestamp_deviation_100ns = self
+                .max_contiguous_packet_timestamp_deviation_100ns
+                .max(qpc.abs_diff(before));
+        }
         match self.spans.last_mut() {
             Some((_, previous_end))
                 if !discontinuity
@@ -46,6 +59,9 @@ impl Coverage {
         self.last_packet = qpc;
         self.frames = self.frames.checked_add(u64::from(frames))?;
         self.discontinuities = self.discontinuities.checked_add(u64::from(discontinuity))?;
+        self.device_position_gaps = self
+            .device_position_gaps
+            .checked_add(u64::from(position_gap))?;
         Some(())
     }
 
@@ -56,9 +72,17 @@ impl Coverage {
         let frequency = frequency as u128;
         let start = start_qpc as u128 * u128::from(TICKS_PER_SECOND) / frequency;
         let end = (end_qpc as u128 * u128::from(TICKS_PER_SECOND)).div_ceil(frequency);
-        self.spans
+        self.device_breaks
             .iter()
-            .any(|&(first, last)| u128::from(first) <= start && u128::from(last) >= end)
+            .all(|&(first, last)| u128::from(last) < start || u128::from(first) > end)
+            && self
+                .spans
+                .iter()
+                .any(|&(first, last)| u128::from(first) <= start && u128::from(last) >= end)
+    }
+
+    pub fn span_count(&self) -> usize {
+        self.spans.len()
     }
 }
 
@@ -114,5 +138,24 @@ mod tests {
         coverage.packet(960, 1_200_000, 480, 48_000, true).unwrap();
         assert!(!coverage.covers(1_150_000, 1_250_000, FREQUENCY));
         assert!(coverage.covers(1_210_000, 1_290_000, FREQUENCY));
+    }
+
+    #[test]
+    fn retains_a_startup_marker_only_outside_the_stimulus() {
+        let mut coverage = Coverage::default();
+        coverage.packet(0, 1_000_000, 480, 48_000, true).unwrap();
+        coverage.packet(480, 1_100_000, 480, 48_000, false).unwrap();
+        assert!(!coverage.covers(1_000_000, 1_150_000, FREQUENCY));
+        assert!(coverage.covers(1_010_000, 1_150_000, FREQUENCY));
+    }
+
+    #[test]
+    fn a_marked_break_inside_a_packet_time_overlap_does_not_pass() {
+        let mut coverage = Coverage::default();
+        coverage.packet(0, 1_000_000, 480, 48_000, false).unwrap();
+        coverage.packet(480, 1_080_000, 480, 48_000, true).unwrap();
+        assert!(!coverage.covers(1_025_000, 1_090_000, FREQUENCY));
+        assert!(!coverage.covers(1_090_000, 1_175_000, FREQUENCY));
+        assert!(coverage.covers(1_110_000, 1_175_000, FREQUENCY));
     }
 }

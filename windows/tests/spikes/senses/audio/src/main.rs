@@ -4,6 +4,7 @@ mod guest;
 mod guest_adapter;
 #[path = "../../src/mac_address.rs"]
 mod mac_address;
+mod recording_trace;
 mod sessions;
 mod windows_test;
 
@@ -15,11 +16,11 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::core::Interface;
 
-use coverage::Coverage;
+use recording_trace::{RecorderEvent, RecordingTrace};
 use sessions::{Apartment, Session, Sessions, qpc};
 use windows_test::{fixture_window, play, require_test_desktop, verify_worker_parent};
 
@@ -45,32 +46,6 @@ impl Drop for OwnedChild {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "event", rename_all = "snake_case")]
-enum RecorderEvent {
-    Ready {
-        endpoints: usize,
-        tone_hz: u32,
-    },
-    Packet {
-        position: u64,
-        qpc_100ns: u64,
-        frames: u32,
-        sample_rate: u32,
-        timestamp_valid: bool,
-        discontinuity: bool,
-    },
-    Endpoint {
-        index: usize,
-        sample_frames: u64,
-        windows: u64,
-        tone_windows: u64,
-        discontinuities: u64,
-        peak_tone: f64,
-    },
-    Done,
-}
-
 struct ChildLines(Receiver<std::io::Result<String>>);
 
 impl ChildLines {
@@ -87,7 +62,15 @@ impl ChildLines {
     }
 
     fn read(&self) -> Result<Option<String>> {
-        match self.0.recv_timeout(Duration::from_secs(8)) {
+        self.read_until(Instant::now() + Duration::from_secs(8))
+    }
+
+    fn read_until(&self, deadline: Instant) -> Result<Option<String>> {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err("recorder deadline expired".into());
+        }
+        match self.0.recv_timeout(deadline - now) {
             Ok(line) => Ok(Some(line?)),
             Err(mpsc::RecvTimeoutError::Disconnected) => Ok(None),
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -100,16 +83,24 @@ impl ChildLines {
 struct Recording {
     child: OwnedChild,
     events: ChildLines,
-    inventory: usize,
+    deadline: Instant,
+    raw_bytes: usize,
     raw: fs::File,
+    name: String,
 }
 
 impl Recording {
     fn start(exe: &Path, output: &Path, endpoint: &str) -> Result<Self> {
+        let name = output
+            .file_name()
+            .and_then(|value| value.to_str())
+            .ok_or("invalid recording file name")?
+            .to_owned();
         let raw = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(output)?;
+        let deadline = Instant::now() + Duration::from_secs(12);
         let mut child = OwnedChild(
             Command::new(exe)
                 .args(["4", "440", endpoint])
@@ -120,10 +111,13 @@ impl Recording {
         let mut recording = Self {
             child,
             events,
-            inventory: 1,
+            deadline,
+            raw_bytes: 0,
             raw,
+            name,
         };
-        match recording.next()? {
+        let first = recording.next_line()?.ok_or("missing recorder readiness")?;
+        match serde_json::from_str(&first)? {
             Some(RecorderEvent::Ready {
                 endpoints: 1,
                 tone_hz: 440,
@@ -132,71 +126,74 @@ impl Recording {
         }
     }
 
-    fn next(&mut self) -> Result<Option<RecorderEvent>> {
-        let Some(line) = self.events.read()? else {
+    fn next_line(&mut self) -> Result<Option<String>> {
+        let Some(line) = self.events.read_until(self.deadline)? else {
             return Ok(None);
         };
+        self.raw_bytes = self.raw_bytes.saturating_add(line.len() + 1);
+        if self.raw_bytes > 1024 * 1024 {
+            return Err("native recorder exceeded its evidence size bound".into());
+        }
         writeln!(self.raw, "{line}")?;
         self.raw.flush()?;
-        Ok(Some(serde_json::from_str(&line)?))
+        Ok(Some(line))
     }
 
     fn finish(mut self, command_qpc: i64, completed_qpc: i64, frequency: i64) -> Result<Vec<u64>> {
-        let mut coverage = Coverage::default();
-        let mut detections = vec![None; self.inventory];
-        loop {
-            match self.next()? {
-                Some(RecorderEvent::Packet {
-                    position,
-                    qpc_100ns,
-                    frames,
-                    sample_rate,
-                    timestamp_valid: true,
-                    discontinuity,
-                }) if detections[0].is_none() => {
-                    coverage
-                        .packet(position, qpc_100ns, frames, sample_rate, discontinuity)
-                        .ok_or("invalid timestamped loopback packet")?;
-                }
-                Some(RecorderEvent::Endpoint {
-                    index,
-                    sample_frames,
-                    windows,
-                    tone_windows,
-                    discontinuities,
-                    peak_tone,
-                }) if index < self.inventory
-                    && discontinuities == coverage.discontinuities
-                    && windows > 0
-                    && sample_frames == coverage.frames
-                    && tone_windows <= windows
-                    && windows <= sample_frames
-                    && peak_tone.is_finite()
-                    && peak_tone >= 0.0
-                    && detections[index].is_none() =>
-                {
-                    detections[index] = Some(tone_windows);
-                }
-                Some(RecorderEvent::Done) => break,
-                _ => return Err("missing, empty, or discontinuous recorder evidence".into()),
+        let mut trace = RecordingTrace::default();
+        // Packet validity affects qualification. Continue draining the exact
+        // owned recorder and preserve its raw stream and actual exit.
+        while let Some(line) = self.next_line()? {
+            trace.observe(&line);
+        }
+        let exit = loop {
+            if let Some(exit) = self.child.0.try_wait()? {
+                break exit;
             }
+            if Instant::now() >= self.deadline {
+                return Err("native recorder did not exit before its deadline".into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        self.raw.sync_all()?;
+
+        let tone_windows = trace.validated_tone_windows();
+        let duration_ok =
+            (i128::from(completed_qpc) - i128::from(command_qpc)) * 5 >= i128::from(frequency);
+        let covered = exit.success()
+            && tone_windows.is_some()
+            && trace.coverage.covers(command_qpc, completed_qpc, frequency);
+        emit(json!({
+            "event": "capture_coverage", "recording": self.name,
+            "command_qpc": command_qpc, "completed_qpc": completed_qpc, "qpc_frequency": frequency,
+            "duration_ok": duration_ok, "covered": covered,
+            "recorder_exit": exit.code(), "recorder_done": trace.done,
+            "packet_records": trace.packets, "nonmonotonic_packet_records": trace.nonmonotonic_packets,
+            "first_fault": trace.first_fault, "native_summary": trace.summary,
+            "packet_frames_in_valid_prefix": trace.coverage.frames,
+            "discontinuities_in_valid_prefix": trace.coverage.discontinuities,
+            "device_position_gaps_in_valid_prefix": trace.coverage.device_position_gaps,
+            "qpc_span_count_in_valid_prefix": trace.coverage.span_count(),
+            "max_contiguous_packet_timestamp_deviation_100ns_in_valid_prefix":
+                trace.coverage.max_contiguous_packet_timestamp_deviation_100ns,
+            "endpoint_tone_windows": tone_windows.map(|count| [count]),
+        }))?;
+        if !exit.success() {
+            return Err(
+                "native recorder exited unsuccessfully after its evidence was drained".into(),
+            );
         }
-        if self.next()?.is_some() || !self.child.0.wait()?.success() {
-            return Err("recorder completed with extra data or a failure".into());
+        if trace.first_fault.is_some() || tone_windows.is_none() {
+            return Err(
+                "invalid timestamped loopback evidence; native recorder output was retained".into(),
+            );
         }
-        // The fixture's synchronous command plays a 200 ms WAV. A nominal
-        // success that returned before that duration does not prove stimulus.
-        if (i128::from(completed_qpc) - i128::from(command_qpc)) * 5 < i128::from(frequency)
-            || !coverage.covers(command_qpc, completed_qpc, frequency)
-        {
+        if !duration_ok || !covered {
             return Err(
                 "loopback packets do not cover the complete measured fixture stimulus".into(),
             );
         }
-        detections
-            .into_iter()
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| "recorder did not report every active endpoint".into())
+        Ok(vec![tone_windows.ok_or("missing recorder summary")?])
     }
 }
 
@@ -309,8 +306,8 @@ fn measure(
     let meter: Option<IAudioMeterInformation> = session.control.cast().ok();
     let mut peak = None::<f32>;
     sessions.require_sole_endpoint(&session.endpoint)?;
-    let tone = play(pid)?;
-    let command_qpc = tone.start_qpc;
+    let frequency = sessions::qpc_frequency()?;
+    let tone = play(pid, &recording.name, frequency)?;
     for _ in 0..30 {
         if let Some(meter) = &meter {
             let reading = unsafe { meter.GetPeakValue()? };
@@ -318,8 +315,10 @@ fn measure(
         }
         std::thread::sleep(Duration::from_millis(8));
     }
-    let completed_qpc = tone.finish()?;
-    let detections = recording.finish(command_qpc, completed_qpc, sessions::qpc_frequency()?)?;
+    let interval = tone.finish()?;
+    let command_qpc = interval.dispatch_qpc;
+    let completed_qpc = interval.completed_qpc;
+    let detections = recording.finish(command_qpc, completed_qpc, frequency)?;
     sessions.assert_same_endpoints()?;
     sessions.assert_same_session(session)?;
     if session.muted()? != mute || session.volume()? != volume {
@@ -366,8 +365,7 @@ fn run(mode: &str, endpoint: &str, output: PathBuf) -> Result<()> {
     }
     let first = Recording::start(&recorder, &output.join("first-tone.jsonl"), endpoint)?;
     sessions.require_sole_endpoint(endpoint)?;
-    let tone = play(pid)?;
-    let command_qpc = tone.start_qpc;
+    let tone = play(pid, &first.name, qpc_frequency)?;
     let (endpoint_index, notification_qpc) =
         notices.receiver.recv_timeout(Duration::from_secs(2))?;
     let session = sessions.await_owned(pid)?;
@@ -387,13 +385,15 @@ fn run(mode: &str, endpoint: &str, output: PathBuf) -> Result<()> {
         session.set_mute(true)?;
     }
     let mute_qpc = if mode == "race" { Some(qpc()?) } else { None };
-    if notification_qpc < command_qpc || mute_qpc.is_some_and(|mute| mute < notification_qpc) {
-        return Err("first-tone command, notification and mute were not observed in order".into());
-    }
     if mode == "race" && !session.muted()? {
         return Err("session mute did not read back during the first-tone race".into());
     }
-    let completed_qpc = tone.finish()?;
+    let interval = tone.finish()?;
+    let command_qpc = interval.dispatch_qpc;
+    let completed_qpc = interval.completed_qpc;
+    if notification_qpc < command_qpc || mute_qpc.is_some_and(|mute| mute < notification_qpc) {
+        return Err("first-tone command, notification and mute were not observed in order".into());
+    }
     if mute_qpc.is_some_and(|mute| mute >= completed_qpc) {
         return Err("first-tone race mute arrived after fixture playback completed".into());
     }

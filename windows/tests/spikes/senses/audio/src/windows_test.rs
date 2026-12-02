@@ -98,21 +98,37 @@ pub fn fixture_window(pid: u32) -> Result<HWND> {
     }
 }
 
+pub struct ToneInterval {
+    pub dispatch_qpc: i64,
+    pub completed_qpc: i64,
+}
+
 pub struct Tone {
-    pub start_qpc: i64,
-    worker: std::thread::JoinHandle<std::io::Result<i64>>,
+    worker: Option<std::thread::JoinHandle<std::io::Result<ToneInterval>>>,
 }
 
 impl Tone {
-    pub fn finish(self) -> Result<i64> {
+    pub fn finish(mut self) -> Result<ToneInterval> {
         Ok(self
             .worker
+            .take()
+            .ok_or("missing tone dispatch worker")?
             .join()
             .map_err(|_| "tone dispatch worker panicked")??)
     }
 }
 
-pub fn play(pid: u32) -> Result<Tone> {
+impl Drop for Tone {
+    fn drop(&mut self) {
+        // Preserve the bounded dispatch record on a phase failure that occurs
+        // before its caller reaches finish, while the owned fixture is live.
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+pub fn play(pid: u32, recording: &str, frequency: i64) -> Result<Tone> {
     let window = fixture_window(pid)?;
     let button = unsafe { FindWindowExW(Some(window), None, w!("Button"), w!("Play Tone"))? };
     let control_id = unsafe { GetDlgCtrlID(button) };
@@ -121,6 +137,7 @@ pub fn play(pid: u32) -> Result<Tone> {
     }
     let window = window.0 as usize;
     let button = button.0 as usize;
+    let recording = recording.to_owned();
     let (started, starting) = std::sync::mpsc::sync_channel(1);
     let worker = std::thread::Builder::new()
         .name("e11-fixture-tone".into())
@@ -132,9 +149,9 @@ pub fn play(pid: u32) -> Result<Tone> {
                     "the owned tone control changed before dispatch",
                 ));
             }
-            let start = qpc().map_err(std::io::Error::other)?;
-            started.send(start).map_err(std::io::Error::other)?;
+            started.send(()).map_err(std::io::Error::other)?;
             let mut fixture_completed = 0;
+            let dispatch_qpc = qpc().map_err(std::io::Error::other)?;
             let result = unsafe {
                 SendMessageTimeoutW(
                     window,
@@ -146,15 +163,28 @@ pub fn play(pid: u32) -> Result<Tone> {
                     Some(&mut fixture_completed),
                 )
             };
+            let completed_qpc = qpc().map_err(std::io::Error::other)?;
+            crate::emit(serde_json::json!({
+                "event": "stimulus_interval", "recording": recording,
+                "command_qpc": dispatch_qpc, "completed_qpc": completed_qpc,
+                "qpc_frequency": frequency,
+                "command_returned": result.0 != 0, "fixture_completed": fixture_completed == 1
+            }))
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
             if result.0 == 0 || fixture_completed != 1 {
                 return Err(std::io::Error::other(
                     "owned synchronous fixture tone was not completed",
                 ));
             }
-            qpc().map_err(std::io::Error::other)
+            Ok(ToneInterval {
+                dispatch_qpc,
+                completed_qpc,
+            })
         })?;
-    let start_qpc = starting.recv_timeout(Duration::from_secs(1))?;
-    Ok(Tone { start_qpc, worker })
+    starting.recv_timeout(Duration::from_secs(1))?;
+    Ok(Tone {
+        worker: Some(worker),
+    })
 }
 
 fn parent_of(snapshot: HANDLE, target: u32) -> Result<u32> {

@@ -1,0 +1,178 @@
+use crate::coverage::Coverage;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+#[derive(Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum RecorderEvent {
+    Ready {
+        endpoints: usize,
+        tone_hz: u32,
+    },
+    Packet {
+        position: u64,
+        qpc_100ns: u64,
+        frames: u32,
+        sample_rate: u32,
+        timestamp_valid: bool,
+        discontinuity: bool,
+    },
+    Endpoint {
+        index: usize,
+        sample_frames: u64,
+        windows: u64,
+        tone_windows: u64,
+        discontinuities: u64,
+        peak_tone: f64,
+    },
+    Done,
+}
+
+#[derive(Default)]
+pub struct RecordingTrace {
+    pub coverage: Coverage,
+    pub first_fault: Option<Value>,
+    pub packets: usize,
+    pub nonmonotonic_packets: usize,
+    pub summary: Option<Value>,
+    pub done: bool,
+    lines: usize,
+    previous: Option<(u64, u64)>,
+}
+
+impl RecordingTrace {
+    fn note(&mut self, fault: Value) {
+        if self.first_fault.is_none() {
+            self.first_fault = Some(fault);
+        }
+    }
+
+    pub fn observe(&mut self, line: &str) {
+        self.lines += 1;
+        if self.done {
+            self.note(json!({"kind":"trailing_data", "line":self.lines}));
+            return;
+        }
+        let Ok(event) = serde_json::from_str::<RecorderEvent>(line) else {
+            self.note(json!({"kind":"invalid_record", "line":self.lines}));
+            return;
+        };
+        match event {
+            RecorderEvent::Packet {
+                position,
+                qpc_100ns,
+                frames,
+                sample_rate,
+                timestamp_valid,
+                discontinuity,
+            } if self.summary.is_none() => {
+                self.packets += 1;
+                let previous = self.previous.replace((position, qpc_100ns));
+                if let Some((previous_position, previous_qpc_100ns)) = previous
+                    && qpc_100ns <= previous_qpc_100ns
+                {
+                    self.nonmonotonic_packets += 1;
+                    self.note(json!({
+                        "kind":"nonmonotonic_qpc", "packet":self.packets,
+                        "position":position, "qpc_100ns":qpc_100ns,
+                        "previous_position":previous_position, "previous_qpc_100ns":previous_qpc_100ns,
+                        "timestamp_valid":timestamp_valid,
+                    }));
+                }
+                if self.first_fault.is_none()
+                    && (!timestamp_valid
+                        || self
+                            .coverage
+                            .packet(position, qpc_100ns, frames, sample_rate, discontinuity)
+                            .is_none())
+                {
+                    self.note(json!({"kind":"invalid_packet", "packet":self.packets,
+                        "position":position, "qpc_100ns":qpc_100ns, "timestamp_valid":timestamp_valid}));
+                }
+            }
+            RecorderEvent::Endpoint {
+                index,
+                sample_frames,
+                windows,
+                tone_windows,
+                discontinuities,
+                peak_tone,
+            } if self.summary.is_none() => {
+                if index != 0
+                    || windows == 0
+                    || tone_windows > windows
+                    || windows > sample_frames
+                    || !peak_tone.is_finite()
+                    || peak_tone < 0.0
+                    || (self.first_fault.is_none()
+                        && (discontinuities != self.coverage.discontinuities
+                            || sample_frames != self.coverage.frames))
+                {
+                    self.note(json!({"kind":"invalid_endpoint_summary", "line":self.lines}));
+                }
+                self.summary = Some(json!({"index":index, "sample_frames":sample_frames,
+                    "windows":windows, "tone_windows":tone_windows,
+                    "discontinuities":discontinuities, "peak_tone":peak_tone}));
+            }
+            RecorderEvent::Done => self.done = true,
+            _ => self.note(json!({"kind":"unexpected_record", "line":self.lines})),
+        }
+    }
+
+    pub fn validated_tone_windows(&self) -> Option<u64> {
+        if self.first_fault.is_some() || !self.done {
+            return None;
+        }
+        self.summary.as_ref()?.get("tone_windows")?.as_u64()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn packet(position: u64, qpc: u64) -> String {
+        json!({"event":"packet","position":position,"qpc_100ns":qpc,
+            "frames":480,"sample_rate":48000,"timestamp_valid":true,"discontinuity":false})
+        .to_string()
+    }
+
+    #[test]
+    fn backwards_native_packet_keeps_following_packets_summary_and_done() {
+        let mut trace = RecordingTrace::default();
+        for (position, qpc) in [
+            (0, 30_286_943_693),
+            (480, 30_286_924_060),
+            (960, 30_287_000_000),
+        ] {
+            trace.observe(&packet(position, qpc));
+        }
+        trace.observe(r#"{"event":"endpoint","index":0,"sample_frames":1440,"windows":1,"tone_windows":0,"discontinuities":0,"peak_tone":0}"#);
+        trace.observe(r#"{"event":"done"}"#);
+        assert_eq!(trace.packets, 3);
+        assert!(trace.done);
+        assert_eq!(trace.summary.as_ref().unwrap()["sample_frames"], 1440);
+        assert_eq!(trace.nonmonotonic_packets, 1);
+        assert_eq!(
+            trace.first_fault.as_ref().unwrap()["qpc_100ns"],
+            30_286_924_060u64
+        );
+        assert_eq!(
+            trace.first_fault.as_ref().unwrap()["previous_qpc_100ns"],
+            30_286_943_693u64
+        );
+        assert_eq!(trace.validated_tone_windows(), None);
+    }
+
+    #[test]
+    fn clean_trace_preserves_the_native_summary_and_bad_suffix_invalidates_it() {
+        let mut trace = RecordingTrace::default();
+        trace.observe(&packet(0, 1_000_000));
+        trace.observe(&packet(480, 1_100_000));
+        trace.observe(r#"{"event":"endpoint","index":0,"sample_frames":960,"windows":1,"tone_windows":0,"discontinuities":0,"peak_tone":0}"#);
+        trace.observe(r#"{"event":"done"}"#);
+        assert_eq!(trace.validated_tone_windows(), Some(0));
+        trace.observe(r#"{"event":"done"}"#);
+        assert_eq!(trace.first_fault.unwrap()["kind"], "trailing_data");
+    }
+}
