@@ -1,4 +1,8 @@
 #[cfg(windows)]
+mod activation;
+#[cfg(any(windows, test))]
+mod activation_policy;
+#[cfg(windows)]
 mod capture;
 #[cfg(any(windows, test))]
 mod capture_baseline;

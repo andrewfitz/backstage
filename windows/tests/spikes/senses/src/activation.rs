@@ -1,0 +1,490 @@
+use crate::activation_policy::{Receipt, scoped_case};
+use crate::desktop::{self, emit, wait};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use std::cell::Cell;
+use std::os::windows::fs::MetadataExt;
+use std::path::Path;
+use std::time::Duration;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_ROW2};
+use windows::Win32::Security::*;
+use windows::Win32::System::Com::CoCreateGuid;
+use windows::Win32::System::Registry::*;
+use windows::Win32::System::SystemInformation::{
+    IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_UNKNOWN,
+};
+use windows::Win32::System::SystemServices::SECURITY_MANDATORY_MEDIUM_RID;
+use windows::Win32::System::Threading::*;
+use windows::Win32::System::WindowsProgramming::GetComputerNameW;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{GUID, PWSTR, w};
+
+const KIT: &str = r"C:\Program Files\BackstageSensesNativeActivation";
+const IDENTITY: &str = r"C:\Program Files\BackstageNative266ea5d\identity.json";
+const RESULTS: &str = r"C:\BackstageE0\senses-native-activation-results";
+
+pub(crate) struct Permit(());
+type ControlProof = (RECT, POINT, u32);
+
+fn same_path(actual: &Path, expected: &Path) -> bool {
+    actual
+        .to_str()
+        .zip(expected.to_str())
+        .is_some_and(|(actual, expected)| actual.eq_ignore_ascii_case(expected))
+}
+
+fn ordinary_path(path: &Path) -> Result<()> {
+    for part in path.ancestors().filter(|part| !part.as_os_str().is_empty()) {
+        let metadata = std::fs::symlink_metadata(part)?;
+        ensure!(
+            metadata.file_attributes() & 0x400 == 0,
+            "activation path has a reparse point"
+        );
+    }
+    Ok(())
+}
+
+impl Permit {
+    pub fn prove(fixture: &Path, go: &Path, done: &Path, operation: &str) -> Result<Self> {
+        let kit = Path::new(KIT);
+        let running = std::env::current_exe()?;
+        ensure!(
+            same_path(&running, &kit.join("senses-probe.exe"))
+                && same_path(fixture, &kit.join("BackstageWin32Fixture.exe")),
+            "owned activation requires the fixed protected ARM64 probe and fixture"
+        );
+        let case = go.parent().context("activation case directory is absent")?;
+        let run = case
+            .parent()
+            .context("activation run directory is absent")?;
+        ensure!(
+            run.parent()
+                .is_some_and(|parent| same_path(parent, Path::new(RESULTS)))
+                && scoped_case(
+                    run.file_name()
+                        .and_then(|part| part.to_str())
+                        .unwrap_or_default(),
+                    case.file_name()
+                        .and_then(|part| part.to_str())
+                        .unwrap_or_default(),
+                    operation,
+                )
+                && go.file_name().is_some_and(|part| part == "go")
+                && done == case.join("done"),
+            "owned activation requires both gates in the fixed matching input case"
+        );
+        for path in [&running, fixture, Path::new(IDENTITY), case] {
+            ordinary_path(path)?;
+        }
+        ensure!(
+            fixture.is_file() && case.is_dir(),
+            "activation inputs are unavailable"
+        );
+        verify_guest()?;
+        require_medium_console()?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(case.join("native-activation.claim"))
+            .context("this case already has a native activation claim")?;
+        Ok(Self(()))
+    }
+
+    pub fn acquire(
+        self,
+        hwnd: HWND,
+        target: ControlProof,
+        probe: impl Fn() -> Result<ControlProof>,
+    ) -> Result<()> {
+        verify_target(hwnd, target, &probe)?;
+        if unsafe { GetForegroundWindow() } == hwnd {
+            return report("already-foreground", hwnd, 0);
+        }
+
+        let requested = unsafe { SetForegroundWindow(hwnd) }.as_bool();
+        if wait(Duration::from_millis(300), || {
+            Ok((unsafe { GetForegroundWindow() } == hwnd).then_some(()))
+        })?
+        .is_some()
+        {
+            verify_target(hwnd, target, &probe)?;
+            return report("foreground-observed-after-request", hwnd, 0);
+        }
+
+        let point = target.1;
+        verify_target(hwnd, target, &probe)?;
+        let tag = unsafe { CoCreateGuid()? }.to_u128() as usize;
+        ensure!(tag != 0, "empty click evidence tag");
+        unsafe { SetCursorPos(point.x, point.y)? };
+        verify_target(hwnd, target, &probe)?;
+        let mut cursor = POINT::default();
+        unsafe { GetPhysicalCursorPos(&mut cursor)? };
+        ensure!(
+            cursor == point && unsafe { WindowFromPoint(cursor) } == hwnd,
+            "cursor is not on the validated owned click point"
+        );
+        if unsafe { GetForegroundWindow() } == hwnd {
+            return report("foreground-observed-after-request", hwnd, 0);
+        }
+
+        let _receipt = ArmedReceipt::new(hwnd, point, tag);
+        let events = [
+            button(MOUSEEVENTF_LEFTDOWN, tag),
+            button(MOUSEEVENTF_LEFTUP, tag),
+        ];
+        let inserted = unsafe { SendInput(&events, size_of::<INPUT>() as i32) };
+        emit(json!({
+            "event":"native-control-activation-submit", "controlHwnd":hwnd.0.addr(),
+            "cooperativeRequestReported":requested, "insertedMouseEvents":inserted
+        }))?;
+        ensure!(
+            inserted == 2,
+            "the single owned activation click was incomplete"
+        );
+        wait(Duration::from_secs(2), || match click_receipt() {
+            Receipt::Complete => Ok(Some(())),
+            Receipt::Invalid => bail!("owned control rejected the activation click receipt"),
+            Receipt::Waiting | Receipt::Down => Ok(None),
+        })?
+        .context("owned control did not receive both tagged activation messages")?;
+        verify_target(hwnd, target, &probe)?;
+        report("owned-click", hwnd, 2)
+    }
+}
+
+fn report(method: &str, hwnd: HWND, received: u32) -> Result<()> {
+    emit(json!({"event":"native-control-activation","method":method,
+        "controlHwnd":hwnd.0.addr(),"receivedMouseEvents":received}))
+}
+
+fn button(flags: MOUSE_EVENT_FLAGS, tag: usize) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dwFlags: flags,
+                dwExtraInfo: tag,
+                ..Default::default()
+            },
+        },
+    }
+}
+
+fn point_in(rect: RECT, point: POINT) -> bool {
+    rect.left <= point.x && point.x < rect.right && rect.top <= point.y && point.y < rect.bottom
+}
+
+fn verify_target(
+    hwnd: HWND,
+    expected: ControlProof,
+    read: &impl Fn() -> Result<ControlProof>,
+) -> Result<()> {
+    desktop::require_console()?;
+    ensure!(
+        read()? == expected
+            && unsafe { IsWindowEnabled(hwnd) }.as_bool()
+            && unsafe { GetWindowThreadProcessId(hwnd, None) == GetCurrentThreadId() },
+        "owned activation control changed or is disabled"
+    );
+
+    let mut gui = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetGUIThreadInfo(0, &mut gui)? };
+    ensure!(
+        !gui.hwndActive.is_invalid()
+            && gui.hwndCapture.is_invalid()
+            && gui.hwndMenuOwner.is_invalid()
+            && (gui.flags & (GUI_INMENU_MODE | GUI_INMOVESIZE)).0 == 0,
+        "a menu, pointer capture, or move/resize owns console input"
+    );
+
+    let mut class = [0; 64];
+    let count = unsafe { GetClassNameW(gui.hwndActive, &mut class) };
+    ensure!(
+        count > 0
+            && String::from_utf16_lossy(&class[..count as usize]) != "#32770"
+            && unsafe { GetWindow(gui.hwndActive, GW_OWNER) }.is_err(),
+        "an active dialog or owned popup prevents native activation"
+    );
+    let keys = [
+        VK_LBUTTON,
+        VK_RBUTTON,
+        VK_MBUTTON,
+        VK_XBUTTON1,
+        VK_XBUTTON2,
+        VK_SHIFT,
+        VK_CONTROL,
+        VK_MENU,
+        VK_LWIN,
+        VK_RWIN,
+    ];
+    ensure!(
+        keys.iter()
+            .all(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } >= 0),
+        "a mouse button or modifier is held"
+    );
+    verify_z_order(hwnd, expected.1)?;
+    ensure!(
+        unsafe { WindowFromPoint(expected.1) } == hwnd,
+        "another window occupies the validated click point"
+    );
+    Ok(())
+}
+
+const GUI_INMENU_MODE: GUITHREADINFO_FLAGS =
+    GUITHREADINFO_FLAGS(GUI_INMENUMODE.0 | GUI_SYSTEMMENUMODE.0 | GUI_POPUPMENUMODE.0);
+
+fn verify_z_order(hwnd: HWND, point: POINT) -> Result<()> {
+    let mut candidate = unsafe { GetTopWindow(None)? };
+    for _ in 0..256 {
+        if candidate == hwnd {
+            return Ok(());
+        }
+        ensure!(
+            unsafe { IsWindow(Some(candidate)) }.as_bool(),
+            "desktop z-order changed while checking the owned point"
+        );
+        if unsafe { IsWindowVisible(candidate) }.as_bool() {
+            let mut cloak = 0u32;
+            let cloaked = unsafe {
+                DwmGetWindowAttribute(
+                    candidate,
+                    DWMWA_CLOAKED,
+                    (&mut cloak as *mut u32).cast(),
+                    size_of::<u32>() as u32,
+                )
+            }
+            .is_ok()
+                && cloak != 0;
+            if !cloaked {
+                ensure!(
+                    !point_in(desktop::window_rect(candidate)?, point),
+                    "another visible window covers the validated click point"
+                );
+            }
+        }
+        candidate = unsafe { GetWindow(candidate, GW_HWNDNEXT) }
+            .context("owned control disappeared from the desktop z-order")?;
+    }
+    bail!("owned control is outside the bounded z-order check")
+}
+
+#[derive(Clone, Copy)]
+struct ClickReceipt {
+    window: HWND,
+    point: POINT,
+    tag: usize,
+    receipt: Receipt,
+}
+
+thread_local! {
+    static CLICK: Cell<Option<ClickReceipt>> = const { Cell::new(None) };
+}
+
+struct ArmedReceipt;
+impl ArmedReceipt {
+    fn new(window: HWND, point: POINT, tag: usize) -> Self {
+        CLICK.set(Some(ClickReceipt {
+            window,
+            point,
+            tag,
+            receipt: Receipt::Waiting,
+        }));
+        Self
+    }
+}
+impl Drop for ArmedReceipt {
+    fn drop(&mut self) {
+        CLICK.set(None);
+    }
+}
+
+fn click_receipt() -> Receipt {
+    CLICK.get().map_or(Receipt::Invalid, |click| click.receipt)
+}
+
+pub fn observe_click(window: HWND, message: u32, position: LPARAM) {
+    if let Some(mut click) = CLICK.get()
+        && window == click.window
+        && matches!(message, WM_LBUTTONDOWN | WM_LBUTTONUP)
+    {
+        let mut point = POINT {
+            x: (position.0 as i16).into(),
+            y: ((position.0 >> 16) as i16).into(),
+        };
+        let valid = unsafe { GetMessageExtraInfo() }.0 as usize == click.tag
+            && unsafe { ClientToScreen(window, &mut point) }.as_bool()
+            && point == click.point;
+        click.receipt.observe(message == WM_LBUTTONDOWN, valid);
+        CLICK.set(Some(click));
+    }
+}
+
+fn verify_guest() -> Result<()> {
+    let mut process = IMAGE_FILE_MACHINE_UNKNOWN;
+    let mut native = IMAGE_FILE_MACHINE_UNKNOWN;
+    unsafe { IsWow64Process2(GetCurrentProcess(), &mut process, Some(&mut native))? };
+    ensure!(
+        process == IMAGE_FILE_MACHINE_UNKNOWN && native == IMAGE_FILE_MACHINE_ARM64,
+        "owned activation requires native ARM64 Windows"
+    );
+    let file = Path::new(IDENTITY);
+    ensure!(
+        file.is_file() && file.metadata()?.len() <= 4096,
+        "invalid protected identity file"
+    );
+    let data = std::fs::read(file)?;
+    let pins: Value = if let Some(utf16) = data.strip_prefix(b"\xff\xfe") {
+        ensure!(utf16.len() % 2 == 0, "invalid UTF-16 identity file");
+        let units = utf16
+            .chunks_exact(2)
+            .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
+            .collect::<Vec<_>>();
+        serde_json::from_str(&String::from_utf16(&units)?)?
+    } else {
+        serde_json::from_slice(data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&data))?
+    };
+
+    let mut name = [0u16; 256];
+    let mut length = name.len() as u32;
+    unsafe { GetComputerNameW(Some(PWSTR(name.as_mut_ptr())), &mut length)? };
+    ensure!(
+        pins["name"]
+            .as_str()
+            .is_some_and(
+                |expected| String::from_utf16_lossy(&name[..length as usize])
+                    .eq_ignore_ascii_case(expected)
+            ),
+        "owned activation computer name mismatch"
+    );
+    let expected = parse_guid(
+        pins["machineGuid"]
+            .as_str()
+            .context("missing pinned GUID")?,
+    )?;
+    let mut machine_guid = [0u16; 64];
+    let mut bytes = size_of_val(&machine_guid) as u32;
+    unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!("SOFTWARE\\Microsoft\\Cryptography"),
+            w!("MachineGuid"),
+            RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY,
+            None,
+            Some(machine_guid.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        )
+        .ok()?;
+    }
+    let end = machine_guid
+        .iter()
+        .position(|unit| *unit == 0)
+        .context("unterminated guest GUID")?;
+    ensure!(
+        parse_guid(&String::from_utf16(&machine_guid[..end])?)? == expected,
+        "owned activation MachineGuid mismatch"
+    );
+
+    let mac = pins["mac"]
+        .as_str()
+        .context("missing pinned MAC")?
+        .replace([':', '-'], "");
+    ensure!(
+        mac.len() == 12 && mac.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "invalid pinned MAC"
+    );
+    let mut address = [0; 6];
+    for (index, byte) in address.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&mac[index * 2..index * 2 + 2], 16)?;
+    }
+    ensure!(
+        address != [0; 6] && address[0] & 1 == 0,
+        "invalid pinned unicast MAC"
+    );
+    let mut table = std::ptr::null_mut();
+    unsafe { GetIfTable2(&mut table).ok()? };
+    ensure!(!table.is_null(), "guest NIC inventory is absent");
+    let matches = unsafe {
+        let rows = std::slice::from_raw_parts(
+            std::ptr::addr_of!((*table).Table).cast(),
+            (*table).NumEntries as usize,
+        );
+        let matches = rows
+            .iter()
+            .filter(|row: &&MIB_IF_ROW2| {
+                row.PhysicalAddressLength == 6 && row.PhysicalAddress[..6] == address
+            })
+            .count();
+        FreeMibTable(table.cast());
+        matches
+    };
+    ensure!(
+        matches == 1,
+        "owned activation MAC does not identify one guest NIC"
+    );
+    Ok(())
+}
+
+fn parse_guid(input: &str) -> Result<GUID> {
+    let input = input.trim_start_matches('{').trim_end_matches('}');
+    ensure!(input.is_ascii() && input.len() == 36, "invalid guest GUID");
+    let guid = GUID::try_from(input)?;
+    ensure!(guid != GUID::zeroed(), "guest GUID is empty");
+    Ok(guid)
+}
+
+fn require_medium_console() -> Result<()> {
+    desktop::require_console()?;
+    let mut token = HANDLE::default();
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)? };
+    let result = (|| {
+        let mut ui_access = 0u32;
+        let mut length = 0;
+        unsafe {
+            GetTokenInformation(
+                token,
+                TokenUIAccess,
+                Some((&mut ui_access as *mut u32).cast()),
+                size_of::<u32>() as u32,
+                &mut length,
+            )?
+        };
+        ensure!(
+            ui_access == 0,
+            "owned activation requires a token without UIAccess"
+        );
+        let _ = unsafe { GetTokenInformation(token, TokenIntegrityLevel, None, 0, &mut length) };
+        ensure!(
+            (size_of::<TOKEN_MANDATORY_LABEL>()..=4096).contains(&(length as usize)),
+            "invalid token label size"
+        );
+        let mut label = vec![0usize; (length as usize).div_ceil(size_of::<usize>())];
+        unsafe {
+            GetTokenInformation(
+                token,
+                TokenIntegrityLevel,
+                Some(label.as_mut_ptr().cast()),
+                length,
+                &mut length,
+            )?;
+            let sid = (*label.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+            ensure!(IsValidSid(sid).as_bool(), "invalid token integrity SID");
+            let count = *GetSidSubAuthorityCount(sid);
+            ensure!(
+                count > 0
+                    && *GetSidSubAuthority(sid, u32::from(count - 1))
+                        == SECURITY_MANDATORY_MEDIUM_RID as u32,
+                "owned activation requires the medium console token"
+            );
+        }
+        Ok(())
+    })();
+    unsafe { CloseHandle(token)? };
+    result
+}
