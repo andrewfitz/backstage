@@ -9,9 +9,8 @@ use super::{Scene, real_input};
 pub(super) fn execute(
     args: &Args,
     scene: &Scene,
-    pid: u32,
     cancellation: &dyn Cancellation,
-    support: &dyn Fn(Operation) -> bool,
+    support: &dyn Fn(&Window, Operation) -> bool,
 ) -> BackendResult<Value> {
     cancellation.check()?;
     if args.used("ref") {
@@ -68,10 +67,10 @@ pub(super) fn execute(
     };
 
     let window = match action {
-        Action::Click { at, .. } | Action::Hover { at } => hit_window(scene, pid, at),
+        Action::Click { at, .. } | Action::Hover { at } => hit_window(scene, at),
         Action::Drag { from, to, .. } => {
-            let start = hit_window(scene, pid, from)?;
-            let end = hit_window(scene, pid, to)?;
+            let start = hit_window(scene, from)?;
+            let end = hit_window(scene, to)?;
             if start.hwnd != end.hwnd {
                 return Err(real_input());
             }
@@ -80,18 +79,19 @@ pub(super) fn execute(
         _ => scene
             .windows
             .iter()
-            .find(|w| w.visible && !w.minimized && w.pid == pid && scene.check(w))
+            .find(|w| w.visible && !w.minimized && scene.check(w))
             .ok_or_else(real_input),
     }?;
     let authorize = |fresh: &Window| !cancellation.is_cancelled() && scene.check(fresh);
-    let delivery = backstage_input::perform(window, scene.monitor, &authorize, support, action)
+    let supports = |operation| support(window, operation);
+    let delivery = backstage_input::perform(window, scene.monitor, &authorize, &supports, action)
         .map_err(|error| match error {
-            InputError::NeedsRealInput => real_input(),
-            InputError::TargetChanged if cancellation.is_cancelled() => {
-                BackendError::new("command cancelled")
-            }
-            _ => BackendError::new(error.to_string()),
-        })?;
+        InputError::NeedsRealInput => real_input(),
+        InputError::TargetChanged if cancellation.is_cancelled() => {
+            BackendError::new("command cancelled")
+        }
+        _ => BackendError::new(error.to_string()),
+    })?;
     details["delivery"] = json!(match delivery {
         Delivery::Queued => "queued",
         Delivery::Unknown => {
@@ -125,7 +125,7 @@ fn point(args: &Args, start: usize, monitor: Monitor) -> BackendResult<Point> {
     })
 }
 
-fn hit_window(scene: &Scene, pid: u32, at: Point) -> BackendResult<&Window> {
+fn hit_window(scene: &Scene, at: Point) -> BackendResult<&Window> {
     let x = scene.monitor.left + at.x;
     let y = scene.monitor.top + at.y;
     scene
@@ -138,7 +138,7 @@ fn hit_window(scene: &Scene, pid: u32, at: Point) -> BackendResult<&Window> {
                 && (bounds.left..bounds.right).contains(&x)
                 && (bounds.top..bounds.bottom).contains(&y)
         })
-        .filter(|w| w.pid == pid && scene.check(w))
+        .filter(|w| scene.check(w))
         .ok_or_else(real_input)
 }
 
