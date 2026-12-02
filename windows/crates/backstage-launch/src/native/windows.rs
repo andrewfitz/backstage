@@ -2,7 +2,7 @@ use super::*;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::{
-    Mutex, MutexGuard,
+    Mutex, MutexGuard, OnceLock,
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
@@ -1031,7 +1031,10 @@ pub struct Tracker {
     state: Arc<Mutex<Tracking>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    deferred_reveal: Arc<OnceLock<Box<DeferredRevealAuthority>>>,
 }
+
+type DeferredRevealAuthority = dyn Fn(Monitor) -> bool + Send + Sync;
 
 impl Tracker {
     pub fn start(
@@ -1053,6 +1056,8 @@ impl Tracker {
         let stop = Arc::new(AtomicBool::new(false));
         let thread_state = state.clone();
         let thread_stop = stop.clone();
+        let deferred_reveal = Arc::new(OnceLock::<Box<DeferredRevealAuthority>>::new());
+        let thread_reveal = deferred_reveal.clone();
         let (ready, setup) = mpsc::sync_channel(1);
         let thread = std::thread::Builder::new()
             .name("backstage-window-tracker".into())
@@ -1097,7 +1102,11 @@ impl Tracker {
                         };
                         if tracking.active
                             && permit_reveal.load(Ordering::Acquire)
-                            && let Err(error) = tracking.scan(&job, true, taskbar, &|| Ok(()))
+                            && let Err(error) = tracking.scan(
+                                &job,
+                                taskbar,
+                                Reveal::Deferred(thread_reveal.get().map(Box::as_ref)),
+                            )
                         {
                             // The process tree must not continue when even hiding it has failed.
                             tracking.active = false;
@@ -1119,6 +1128,7 @@ impl Tracker {
             state,
             stop,
             thread: Some(thread),
+            deferred_reveal,
         };
         setup
             .recv_timeout(Duration::from_secs(2))
@@ -1130,6 +1140,13 @@ impl Tracker {
         Ok(self.lock()?.has_window)
     }
 
+    pub(super) fn authorize_deferred_reveal(
+        &self,
+        authority: impl Fn(Monitor) -> bool + Send + Sync + 'static,
+    ) {
+        let _ = self.deferred_reveal.set(Box::new(authority));
+    }
+
     pub(super) fn place_startup(
         &self,
         job: &Handle,
@@ -1139,7 +1156,7 @@ impl Tracker {
     ) -> Result<(), LaunchError> {
         let mut tracking = self.lock()?;
         verify()?;
-        tracking.scan(job, may_reveal, taskbar, verify)
+        tracking.scan(job, taskbar, Reveal::Startup { may_reveal, verify })
     }
 
     pub fn lock(&self) -> Result<MutexGuard<'_, Tracking>, LaunchError> {
@@ -1200,13 +1217,52 @@ impl StyleWrite {
     }
 }
 
+enum Reveal<'a> {
+    Startup {
+        may_reveal: bool,
+        verify: &'a dyn Fn() -> Result<(), LaunchError>,
+    },
+    Deferred(Option<&'a DeferredRevealAuthority>),
+}
+
+impl Reveal<'_> {
+    fn verify_startup(&self) -> Result<(), LaunchError> {
+        if let Self::Startup { verify, .. } = self {
+            verify()?;
+        }
+        Ok(())
+    }
+
+    fn allowed(&self, monitor: Monitor) -> Result<bool, LaunchError> {
+        match self {
+            Self::Startup { may_reveal, verify } => {
+                verify()?;
+                Ok(*may_reveal)
+            }
+            Self::Deferred(authority) => Ok(authority.is_some_and(|check| check(monitor))),
+        }
+    }
+
+    fn may_reveal(
+        &self,
+        first: bool,
+        window: &Window,
+        monitor: Monitor,
+    ) -> Result<bool, LaunchError> {
+        if first && !window.visible && !window.title.is_empty() {
+            self.allowed(monitor)
+        } else {
+            Ok(false)
+        }
+    }
+}
+
 impl Tracking {
     fn scan(
         &mut self,
         job: &Handle,
-        may_reveal: bool,
         taskbar: bool,
-        verify: &dyn Fn() -> Result<(), LaunchError>,
+        permission: Reveal<'_>,
     ) -> Result<(), LaunchError> {
         let monitor = self.monitor;
         if self.hidden.is_some()
@@ -1223,8 +1279,7 @@ impl Tracking {
             let handle = info.window.hwnd;
             let process = (info.window.pid, info.window.birth);
             let first = !self.seen.contains(&process);
-            let reveal =
-                may_reveal && first && !info.window.visible && !info.window.title.is_empty();
+            let reveal = permission.may_reveal(first, &info.window, monitor)?;
             if !info.window.visible && !reveal {
                 continue;
             }
@@ -1240,25 +1295,13 @@ impl Tracking {
             );
             let style = managed_style(info.ex_style, taskbar);
             let placement = (|| {
-                verify()?;
+                permission.verify_startup()?;
                 if bounds != info.window.bounds || style != info.ex_style {
                     // Apply the managed position and style while the first window
                     // is still hidden. Revalidate again at the separate reveal.
                     change_window(&info, style, bounds, 0)?;
                 }
-                if reveal {
-                    let positioned = WindowInfo::read(info.verify()?, info.owner)?;
-                    if positioned.window.bounds != bounds
-                        || validate_monitor(monitor, false)? != self.monitor_identity
-                    {
-                        return Err(LaunchError::Refused(
-                            "the hidden window changed before reveal",
-                        ));
-                    }
-                    verify()?;
-                    move_window(&positioned, bounds, SWP_SHOWWINDOW)?;
-                }
-                Ok(())
+                Ok::<_, LaunchError>(())
             })();
             if let Err(error) = placement {
                 if window_owner(handle as HWND, Some(job)) != Some(info.owner) {
@@ -1266,8 +1309,6 @@ impl Tracking {
                 }
                 return Err(error);
             }
-            self.has_window = true;
-            self.seen.insert(process);
             if style != info.ex_style {
                 self.originals
                     .entry(handle)
@@ -1279,8 +1320,53 @@ impl Tracking {
                     })
                     .record(info.ex_style, style);
             }
+            if reveal {
+                match self.reveal_window(job, &info, bounds, &permission) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(_) if window_owner(handle as HWND, Some(job)) != Some(info.owner) => {
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            self.has_window = true;
+            self.seen.insert(process);
         }
         Ok(())
+    }
+
+    fn reveal_window(
+        &self,
+        job: &Handle,
+        window: &WindowInfo,
+        bounds: Monitor,
+        permission: &Reveal<'_>,
+    ) -> Result<bool, LaunchError> {
+        let hwnd = window.verify()?;
+        let process = window.owner.process;
+        if job_process_identity(job, process.pid)? != Some(process)
+            || window_owner(hwnd, Some(job)) != Some(window.owner)
+        {
+            return Ok(false);
+        }
+        let positioned = WindowInfo::read(hwnd, window.owner)?;
+        if positioned.window.bounds != bounds
+            || validate_monitor(self.monitor, false)? != self.monitor_identity
+        {
+            return Err(LaunchError::Refused(
+                "the hidden window changed before reveal",
+            ));
+        }
+        if !positioned.window.visible {
+            // Recheck the authority after the hidden move and native reads,
+            // immediately before asking the window's thread to reveal it.
+            if !permission.allowed(self.monitor)? {
+                return Ok(false);
+            }
+            move_window(&positioned, bounds, SWP_SHOWWINDOW)?;
+        }
+        Ok(true)
     }
 
     pub fn release(&mut self, job: &Handle, destination: Monitor) -> Result<(), LaunchError> {

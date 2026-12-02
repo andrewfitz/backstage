@@ -1,7 +1,7 @@
 use std::{
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
@@ -11,8 +11,8 @@ use std::{
 
 use backstage_backend::{
     AppTarget, Audio, Availability, Backend, BackendError, BackendMode, BackendResult,
-    Cancellation, CommandRequest, Containment, LaunchOutcome, LaunchProfile, LaunchRequest,
-    LaunchTier,
+    Cancellation, CommandRequest, Containment, LaunchCommit, LaunchOutcome, LaunchProfile,
+    LaunchRequest, LaunchTier,
 };
 use backstage_core::settings::AutoSendTarget;
 use backstage_ipc::{PROTOCOL_VERSION, Request};
@@ -46,6 +46,7 @@ impl Platform for TestPlatform {
 struct Fixture {
     mode: BackendMode,
     launches: AtomicUsize,
+    commit: Mutex<Option<LaunchCommit>>,
     waiting: Option<mpsc::Sender<()>>,
 }
 
@@ -54,6 +55,7 @@ impl Fixture {
         Arc::new(Self {
             mode,
             launches: AtomicUsize::new(0),
+            commit: Mutex::new(None),
             waiting,
         })
     }
@@ -94,7 +96,10 @@ impl Backend for Fixture {
         request: &LaunchRequest,
         _: &LaunchProfile,
         _: &dyn Cancellation,
+        commit: LaunchCommit,
     ) -> BackendResult<LaunchOutcome> {
+        assert!(!commit.is_published());
+        *self.commit.lock().unwrap() = Some(commit);
         let ordinal = self.launches.fetch_add(1, Ordering::AcqRel);
         Ok(LaunchOutcome {
             app: AppTarget {
@@ -147,6 +152,47 @@ impl Backend for Fixture {
 
     fn is_live(&self, _: &AppTarget) -> bool {
         true
+    }
+}
+
+#[test]
+fn launch_publishes_only_a_persisted_uncancelled_registration() {
+    use backstage_core::registry::Registry;
+
+    for cancel_after_save in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let registry_path = home.path().join("apps.json");
+        let backend = Fixture::new(BackendMode::Display, None);
+        let daemon = Daemon::new(
+            home.path().into(),
+            false,
+            Some(backend.clone()),
+            None,
+            Arc::new(TestPlatform),
+            || {},
+        )
+        .unwrap();
+        let result = daemon.dispatch(&request(home.path(), &["launch", "editor.exe"]), &|| {
+            cancel_after_save && registry_path.is_file()
+        });
+        let published = backend
+            .commit
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .is_published();
+        let registry = Registry::load(&registry_path).unwrap();
+        assert_eq!(published, !cancel_after_save);
+        assert_eq!(
+            registry.list("agent-a", false).count(),
+            usize::from(published)
+        );
+        if cancel_after_save {
+            assert_eq!(result.err().unwrap().error, "command cancelled");
+        } else {
+            assert!(result.is_ok());
+        }
     }
 }
 

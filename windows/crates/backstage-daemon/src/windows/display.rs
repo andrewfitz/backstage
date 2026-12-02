@@ -17,8 +17,9 @@ use std::{
 
 use backstage_backend::{
     Adoption, AppTarget, Audio, Availability, Backend, BackendError, BackendMode, BackendResult,
-    Cancellation, CommandRequest, Containment, DisplayBounds, LaunchOutcome, LaunchProfile,
-    LaunchRequest, LaunchTier, OperationAuthority, OperationContext, tray::TrayWindow,
+    Cancellation, CommandRequest, Containment, DisplayBounds, LaunchCommit, LaunchOutcome,
+    LaunchProfile, LaunchRequest, LaunchTier, OperationAuthority, OperationContext,
+    tray::TrayWindow,
 };
 use backstage_core::{
     args::Args,
@@ -34,7 +35,7 @@ use serde_json::{Value, json};
 
 use self::audio::AudioAttachment;
 pub use self::audio::AudioScope;
-use self::authority::DisplayOperation;
+use self::authority::{DeferredReveal, DisplayOperation, RevealPlacement};
 use crate::{error, lock_error};
 
 pub struct DisplayScene {
@@ -595,6 +596,7 @@ impl Backend for DisplayBackend {
         request: &LaunchRequest,
         profile: &LaunchProfile,
         cancellation: &dyn Cancellation,
+        commit: LaunchCommit,
     ) -> BackendResult<LaunchOutcome> {
         let (target, eligibility) = self.resolve(request)?;
         if (eligibility == Eligibility::Hooked) != (profile.tier == LaunchTier::Hooked) {
@@ -662,9 +664,16 @@ impl Backend for DisplayBackend {
             display: Some(slot),
             user_owned: false,
         };
-        let verified = self.verify_placement(slot, monitor, version);
+        let verified = self
+            .verify_placement(slot, monitor, version)
+            .and_then(|()| {
+                if self.host.console_version() != console {
+                    return Err(suspended());
+                }
+                cancellation.check()
+            });
         let mut state = self.state()?;
-        if verified.is_err() || !state.pixels_available() || cancellation.is_cancelled() {
+        if verified.is_err() || !state.pixels_available() {
             drop(state);
             if let Some(audio) = audio.as_mut() {
                 audio.release().map_err(launch_error)?;
@@ -673,16 +682,33 @@ impl Backend for DisplayBackend {
             verified?;
             return Err(suspended());
         }
+        let registered = Instant::now();
+        let permission = DeferredReveal::new(
+            &self.state,
+            self.host.clone(),
+            id,
+            owner.clone(),
+            registered,
+            RevealPlacement {
+                slot,
+                bounds: monitor,
+                version,
+                console,
+            },
+            commit,
+        );
+        process.authorize_deferred_reveal(move |monitor| permission.allows(monitor));
         state.apps.insert(
             id,
             DisplayApp {
                 owner,
                 slot,
-                registered: Instant::now(),
+                registered,
                 native: NativeApp::Job(process),
                 audio,
             },
         );
+        drop(state);
         Ok(LaunchOutcome {
             app,
             result: json!({"windows": windows, "log": log, "dpiAwareness": effects::dpi_awareness(pid),
@@ -926,7 +952,7 @@ impl NativeApp {
     fn hide(&mut self) -> BackendResult<()> {
         match self {
             Self::Job(job) => job.hide().map_err(launch_error),
-            Self::User(window) => window.set_visible(false),
+            Self::User(window) => window.hide_for_suspend(),
         }
     }
 
@@ -935,7 +961,7 @@ impl NativeApp {
             Self::Job(job) => job.resume(monitor).map_err(launch_error),
             Self::User(window) => {
                 window.move_to(monitor)?;
-                window.set_visible(true)
+                window.restore_suspended_visibility()
             }
         }
     }

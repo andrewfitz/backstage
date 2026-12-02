@@ -9,8 +9,8 @@ use std::{
 };
 
 use backstage_backend::{
-    AppTarget, BackendError, BackendResult, CommandRequest, DisplayBounds, OperationAuthority,
-    ProcessAuthority, WindowIdentity,
+    AppTarget, BackendError, BackendResult, CommandRequest, DisplayBounds, LaunchCommit,
+    OperationAuthority, ProcessAuthority, WindowIdentity,
 };
 use backstage_core::{args::Args, registry::AppOwner, session::ProcessIdentity};
 use backstage_launch::{AppOwnership, Monitor, Window, order_windows};
@@ -36,6 +36,98 @@ pub(super) struct DisplayOperation {
 struct TargetSnapshot {
     target: AppTarget,
     registered: Instant,
+}
+
+pub(super) struct DeferredReveal {
+    state: Weak<Mutex<State>>,
+    host: Arc<dyn DisplayHost>,
+    target: ProcessIdentity,
+    owner: AppOwner,
+    registered: Instant,
+    placement: RevealPlacement,
+    commit: LaunchCommit,
+}
+
+pub(super) struct RevealPlacement {
+    pub(super) slot: u32,
+    pub(super) bounds: Monitor,
+    pub(super) version: (u64, u64),
+    pub(super) console: u64,
+}
+
+impl DeferredReveal {
+    pub(super) fn new(
+        state: &Arc<Mutex<State>>,
+        host: Arc<dyn DisplayHost>,
+        target: ProcessIdentity,
+        owner: AppOwner,
+        registered: Instant,
+        placement: RevealPlacement,
+        commit: LaunchCommit,
+    ) -> Self {
+        Self {
+            state: Arc::downgrade(state),
+            host,
+            target,
+            owner,
+            registered,
+            placement,
+            commit,
+        }
+    }
+
+    pub(super) fn allows(&self, monitor: Monitor) -> bool {
+        let Some(state) = self.state.upgrade() else {
+            return false;
+        };
+        self.allows_with_epoch(monitor, || self.current_epoch(&state))
+    }
+
+    fn allows_with_epoch(&self, monitor: Monitor, current_epoch: impl Fn() -> Option<u64>) -> bool {
+        let placement = &self.placement;
+        if !self.commit.is_published()
+            || monitor != placement.bounds
+            || self.host.console_version() != placement.console
+        {
+            return false;
+        }
+        let Some(epoch) = current_epoch() else {
+            return false;
+        };
+        // Host operations run outside the display state mutex. Check the same
+        // registration and lease again after consulting the console and driver.
+        self.host
+            .health()
+            .is_ok_and(|health| health.allows_pixels())
+            && self
+                .host
+                .monitor(placement.slot)
+                .is_ok_and(|bounds| bounds == monitor)
+            && self
+                .host
+                .display_version(placement.slot)
+                .is_ok_and(|version| version == placement.version)
+            && self.host.console_version() == placement.console
+            && current_epoch() == Some(epoch)
+    }
+
+    fn current_epoch(&self, state: &Mutex<State>) -> Option<u64> {
+        let current = current_state(state).ok()?;
+        let placement = &self.placement;
+        let app = current.apps.get(&self.target)?;
+        let display = current.slots.get(&placement.slot)?;
+        (current.pixels_available()
+            && current
+                .console_version
+                .is_none_or(|version| version == placement.console)
+            && app.slot == placement.slot
+            && app.owner == self.owner
+            && app.registered == self.registered
+            && display.plugged
+            && display.bounds == placement.bounds
+            && display.version == Some(placement.version))
+        .then_some(current.topology_epoch)
+    }
 }
 
 impl DisplayOperation {
@@ -349,6 +441,7 @@ mod tests {
     use backstage_backend::{Cancellation, OperationContext};
     use backstage_core::placement::DisplayHealth;
     use serde_json::Value;
+    use std::sync::atomic::AtomicU64;
 
     const BOUNDS: Monitor = Monitor {
         left: -1920,
@@ -360,6 +453,17 @@ mod tests {
     struct Host {
         bounds: Mutex<Monitor>,
         console: AtomicBool,
+        generation: AtomicU64,
+    }
+
+    impl Default for Host {
+        fn default() -> Self {
+            Self {
+                bounds: Mutex::new(BOUNDS),
+                console: AtomicBool::new(true),
+                generation: AtomicU64::new(0),
+            }
+        }
     }
 
     impl DisplayHost for Host {
@@ -370,6 +474,10 @@ mod tests {
                 adapter_ready: true,
                 conflicting_layout: false,
             })
+        }
+
+        fn console_version(&self) -> u64 {
+            self.generation.load(Ordering::Acquire)
         }
 
         fn available_slots(&self) -> BackendResult<Vec<u32>> {
@@ -461,6 +569,43 @@ mod tests {
     }
 
     #[test]
+    fn delayed_reveal_rechecks_publication_guard_and_exact_console_generation() {
+        let host = Arc::new(Host::default());
+        let state = Arc::new(Mutex::new(State::default()));
+        let (commit, publish) = LaunchCommit::pending();
+        let permission = DeferredReveal::new(
+            &state,
+            host.clone(),
+            ProcessIdentity { pid: 1, birth: 2 },
+            AppOwner::Agent("agent-a".into()),
+            Instant::now(),
+            RevealPlacement {
+                slot: 1,
+                bounds: BOUNDS,
+                version: (0, 0),
+                console: 0,
+            },
+            commit,
+        );
+        let unchanged = || Some(3);
+        assert!(!permission.allows_with_epoch(BOUNDS, unchanged));
+        publish();
+        assert!(permission.allows_with_epoch(BOUNDS, unchanged));
+        assert!(!permission.allows(BOUNDS)); // No exact app registration yet.
+        assert!(!permission.allows_with_epoch(BOUNDS, || {
+            host.console.store(false, Ordering::Release);
+            unchanged()
+        }));
+        host.console.store(true, Ordering::Release);
+        let epoch_calls = AtomicU64::new(3);
+        assert!(!permission.allows_with_epoch(BOUNDS, || {
+            Some(epoch_calls.fetch_add(1, Ordering::AcqRel))
+        }));
+        host.generation.fetch_add(1, Ordering::Release);
+        assert!(!permission.allows_with_epoch(BOUNDS, unchanged));
+    }
+
+    #[test]
     fn foreign_session_cannot_use_or_claim_an_agent_app() {
         let owner = AppOwner::Agent("agent-a".into());
         assert!(owner_matches(&owner, "agent-a", false, true));
@@ -487,10 +632,7 @@ mod tests {
 
     #[test]
     fn pixel_scope_rejects_monitor_change_before_daemon_reconciliation() {
-        let host = Arc::new(Host {
-            bounds: Mutex::new(BOUNDS),
-            console: AtomicBool::new(true),
-        });
+        let host = Arc::new(Host::default());
         let (_home, _backend, scope) = test_scope(host.clone(), true);
         assert_eq!(scope.check_display().unwrap(), scope.bounds());
         host.bounds.lock().unwrap().left += 1;
@@ -574,10 +716,7 @@ mod tests {
         };
         assert!(!hwnd.is_null());
         let _window = FixtureWindow(hwnd);
-        let host = Arc::new(Host {
-            bounds: Mutex::new(BOUNDS),
-            console: AtomicBool::new(true),
-        });
+        let host = Arc::new(Host::default());
         let (_home, backend, mut scope) = test_scope(host, true);
         let adopted = backstage_launch::AdoptedWindow::prepare(hwnd as usize).unwrap();
         let native_identity = adopted.identity();
@@ -634,10 +773,7 @@ mod tests {
 
     #[test]
     fn uia_scope_uses_prior_bounds_while_display_is_suspended() {
-        let host = Arc::new(Host {
-            bounds: Mutex::new(BOUNDS),
-            console: AtomicBool::new(true),
-        });
+        let host = Arc::new(Host::default());
         let (_home, backend, scope) = test_scope(host, false);
         {
             let mut state = backend.state().unwrap();
@@ -651,10 +787,7 @@ mod tests {
 
     #[test]
     fn scope_rechecks_topology_after_native_work() {
-        let host = Arc::new(Host {
-            bounds: Mutex::new(BOUNDS),
-            console: AtomicBool::new(true),
-        });
+        let host = Arc::new(Host::default());
         let (_home, backend, scope) = test_scope(host, true);
         assert!(
             scope
@@ -668,10 +801,7 @@ mod tests {
 
     #[test]
     fn revoked_scope_rejects_already_queued_provider_calls() {
-        let host = Arc::new(Host {
-            bounds: Mutex::new(BOUNDS),
-            console: AtomicBool::new(true),
-        });
+        let host = Arc::new(Host::default());
         let (_home, _backend, scope) = test_scope(host, true);
         assert!(
             scope
