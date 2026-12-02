@@ -507,9 +507,7 @@ fn inspect(pin: &DevicePin) -> Result<()> {
 
 pub fn execute() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
-    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)? };
     match args.as_slice() {
-        [mode] if mode == "owner-worker" => owner_worker(),
         [mode, name, guid, mac, directory, package]
             if matches!(mode.as_str(), "node-create" | "node-remove") =>
         {
@@ -518,8 +516,27 @@ pub fn execute() -> Result<()> {
                 machine_guid: guid.clone(),
                 mac: mac.clone(),
             };
-            crate::root_node::exercise(mode, &guest, directory.as_ref(), package)
+            return crate::root_node::exercise(mode, &guest, directory.as_ref(), package);
         }
+        [mode, name, guid, mac, directory] if mode == "node-preflight" => {
+            let guest = GuestPin {
+                name: name.clone(),
+                machine_guid: guid.clone(),
+                mac: mac.clone(),
+            };
+            return emit(
+                "node-preflight",
+                crate::root_node::preflight(&guest, directory.as_ref())?,
+            );
+        }
+        _ => {}
+    }
+
+    // The elevated PnP operations can run in an SSH session without a desktop.
+    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }
+        .context("Set the display probe's per-monitor V2 DPI context")?;
+    match args.as_slice() {
+        [mode] if mode == "owner-worker" => owner_worker(),
         [mode, name, guid, mac] if mode == "console-topology" => {
             let guest = GuestPin {
                 name: name.clone(),
@@ -648,7 +665,7 @@ pub fn execute() -> Result<()> {
             }
         }
         _ => bail!(
-            "Usage: backstage-display-probe inspect DEVICE_PATH ROOT_INSTANCE INTERFACE_GUID\n       backstage-display-probe console-topology COMPUTER MACHINE_GUID MAC\n       backstage-display-probe e2 COMPUTER MACHINE_GUID MAC DEVICE_PATH ROOT_INSTANCE INTERFACE_GUID SLOT WIDTH HEIGHT SCALE"
+            "Usage: backstage-display-probe inspect DEVICE_PATH ROOT_INSTANCE INTERFACE_GUID\n       backstage-display-probe console-topology COMPUTER MACHINE_GUID MAC\n       backstage-display-probe node-preflight COMPUTER MACHINE_GUID MAC PROTECTED_DIRECTORY\n       backstage-display-probe e2 COMPUTER MACHINE_GUID MAC DEVICE_PATH ROOT_INSTANCE INTERFACE_GUID SLOT WIDTH HEIGHT SCALE"
         ),
     }
 }

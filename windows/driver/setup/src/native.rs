@@ -38,6 +38,12 @@ impl RootDeviceSetup {
     }
 
     pub fn state(&self) -> Result<Option<NodeState>> {
+        Self::read_state()
+    }
+
+    /// Observe the exact machine-wide root node without acquiring the setup
+    /// lock. A caller performing setup must recheck under the transaction lock.
+    pub fn read_state() -> Result<Option<NodeState>> {
         let (set, device) = inventory()?;
         device.as_ref().map(|d| node_state(&set, d)).transpose()
     }
@@ -159,7 +165,8 @@ fn inventory() -> Result<(DeviceSet, Option<SP_DEVINFO_DATA>)> {
         }
         let mut id = [0u16; 256];
         let mut count = 0;
-        unsafe { SetupDiGetDeviceInstanceIdW(set.0, &device, Some(&mut id), Some(&mut count)) }?;
+        unsafe { SetupDiGetDeviceInstanceIdW(set.0, &device, Some(&mut id), Some(&mut count)) }
+            .context("read the enumerated root instance ID")?;
         let id = one_string(&id[..count as usize])?;
         let exact_id = id.eq_ignore_ascii_case(INSTANCE_ID);
         let ids = property(
@@ -167,7 +174,8 @@ fn inventory() -> Result<(DeviceSet, Option<SP_DEVINFO_DATA>)> {
             &device,
             &DEVPKEY_Device_HardwareIds,
             DEVPROP_TYPE_STRING_LIST,
-        )?;
+        )
+        .context("read the enumerated root hardware IDs")?;
         let ids = ids.as_deref().unwrap_or_default();
         let product_hw = ids
             .split(|c| *c == 0)
@@ -218,7 +226,8 @@ fn property(
             Some(&mut needed),
             0,
         )
-    }?;
+    }
+    .context("read the device property data")?;
     ensure!(
         kind == expected_type && needed as usize <= bytes.len() && needed % 2 == 0,
         "invalid device property type or length"
@@ -251,7 +260,8 @@ fn bound_inf(set: &DeviceSet, device: &SP_DEVINFO_DATA) -> Result<Option<Publish
         device,
         &DEVPKEY_Device_DriverInfPath,
         DEVPROP_TYPE_STRING,
-    )?
+    )
+    .context("read the root driver INF property")?
     .map(|units| PublishedInf::new(&one_string(&units)?))
     .transpose()
 }
@@ -314,7 +324,8 @@ fn select_inf(set: &DeviceSet, device: &SP_DEVINFO_DATA, path: &Path) -> Result<
         cbSize: size_of::<SP_DEVINSTALL_PARAMS_W>() as u32,
         ..Default::default()
     };
-    unsafe { SetupDiGetDeviceInstallParamsW(set.0, Some(device), &mut params) }?;
+    unsafe { SetupDiGetDeviceInstallParamsW(set.0, Some(device), &mut params) }
+        .context("read SetupAPI device install parameters")?;
     params.Flags |= DI_QUIETINSTALL | DI_ENUMSINGLEINF;
     params.FlagsEx |= DI_FLAGSEX_ALLOWEXCLUDEDDRVS;
     let driver_path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
@@ -323,7 +334,8 @@ fn select_inf(set: &DeviceSet, device: &SP_DEVINFO_DATA, path: &Path) -> Result<
         "published driver path exceeds SetupAPI's limit"
     );
     params.DriverPath[..driver_path.len()].copy_from_slice(&driver_path);
-    unsafe { SetupDiSetDeviceInstallParamsW(set.0, Some(device), &params) }?;
+    unsafe { SetupDiSetDeviceInstallParamsW(set.0, Some(device), &params) }
+        .context("set SetupAPI parameters for the staged INF")?;
     Ok(())
 }
 
@@ -363,7 +375,8 @@ fn create(set: &DeviceSet, path: &Path) -> Result<SP_DEVINFO_DATA> {
 fn check_selected_id(set: &DeviceSet, device: &SP_DEVINFO_DATA) -> Result<()> {
     let mut id = [0u16; 256];
     let mut count = 0;
-    unsafe { SetupDiGetDeviceInstanceIdW(set.0, device, Some(&mut id), Some(&mut count)) }?;
+    unsafe { SetupDiGetDeviceInstanceIdW(set.0, device, Some(&mut id), Some(&mut count)) }
+        .context("read the selected Backstage instance ID")?;
     ensure!(
         device.ClassGuid == GUID_DEVCLASS_DISPLAY
             && one_string(&id[..count as usize])?.eq_ignore_ascii_case(INSTANCE_ID),

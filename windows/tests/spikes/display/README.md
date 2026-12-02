@@ -58,7 +58,12 @@ OEM INF and start state, then repeats installation to verify idempotent repair.
 `node-remove` checks the run's ownership record before removing the node.
 An unconfirmed registration retains a pending record for inspection.
 
+With an administrator-owned run directory, `node-preflight` can report the
+exact root inventory and journal presence before staging. It does not acquire
+the setup lock, change PnP state, or require an interactive desktop.
+
 ```powershell
+& $probe node-preflight $guestName $machineGuid $guestMac $protectedRunDirectory
 & $probe node-create $guestName $machineGuid $guestMac $protectedRunDirectory $publishedInf
 & $probe node-remove $guestName $machineGuid $guestMac $protectedRunDirectory $publishedInf
 ```

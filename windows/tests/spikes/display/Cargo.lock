@@ -62,12 +62,17 @@ name = "backstage-launch"
 version = "0.1.0"
 dependencies = [
  "backstage-fixture-hook",
+ "backstage-win",
  "quick-xml",
  "serde",
  "serde_json",
  "sha2",
  "windows-sys",
 ]
+
+[[package]]
+name = "backstage-win"
+version = "0.1.0"
 
 [[package]]
 name = "bitflags"
