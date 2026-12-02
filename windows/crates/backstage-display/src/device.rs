@@ -1,22 +1,25 @@
 use std::ffi::c_void;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use windows::Win32::Devices::DeviceAndDriverInstallation::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Storage::FileSystem::*;
-use windows::Win32::System::IO::DeviceIoControl;
+use windows::Win32::System::IO::{CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId};
 use windows::Win32::System::StationsAndDesktops::*;
-use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcessId, WaitForSingleObject};
 use windows::core::{GUID, PCWSTR};
 
 use crate::leases::Transport;
 use crate::protocol::{Lease, VERSION, wire};
+use crate::request::{Worker, settle_pending};
 use crate::{DisplayMode, DriverState, DriverVersion, MAX_SLOTS, Session};
 
 const INTERFACE: GUID = GUID::from_u128(0x75af3b33_656e_4d8b_b70a_2b58b93ebb38);
+const IO_TIMEOUT: Duration = Duration::from_secs(3);
 const HARDWARE_ID: &str = r"ROOT\BackstageDisplay";
 
 pub(crate) fn wide(value: &str) -> Vec<u16> {
@@ -259,7 +262,7 @@ fn discover(pin: Option<&DevicePin>) -> Result<DriverIdentity> {
 /// Driver handle used by DisplayLeases. The public interface permits probing a
 /// driver without opening a journal or requesting write access.
 pub struct DriverDevice {
-    handle: OwnedHandle,
+    worker: Worker<Result<OwnedHandle, windows::core::Error>>,
     identity: DriverIdentity,
     version: DriverVersion,
 }
@@ -273,25 +276,30 @@ impl DriverDevice {
         let identity = discover(pin)?;
         let path = wide(&identity.interface_path);
         let access = GENERIC_READ.0 | if write { GENERIC_WRITE.0 } else { 0 };
-        let handle = unsafe {
-            CreateFileW(
-                PCWSTR(path.as_ptr()),
-                access,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                None,
-                OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
-                None,
-            )
-        }
-        .context("Open verified Backstage interface")?;
+        let worker = Worker::start(move || {
+            let handle = unsafe {
+                CreateFileW(
+                    PCWSTR(path.as_ptr()),
+                    access,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED
+                        | FILE_ATTRIBUTE_NORMAL
+                        | SECURITY_SQOS_PRESENT
+                        | SECURITY_IDENTIFICATION,
+                    None,
+                )?
+            };
+            Ok(unsafe { OwnedHandle::from_raw_handle(handle.0) })
+        })?;
         let mut device = Self {
-            handle: unsafe { OwnedHandle::from_raw_handle(handle.0) },
+            worker,
             identity,
             version: DriverVersion::default(),
         };
         device.version = device
-            .transfer(wire::GET_VERSION, &VERSION)
+            .transfer(wire::GET_VERSION, VERSION)
             .context("Backstage GET_VERSION")?;
         ensure!(
             device.version.interface_version == VERSION && device.version.max_slots == MAX_SLOTS,
@@ -311,36 +319,95 @@ impl DriverDevice {
 
     pub fn state(&self) -> Result<DriverState> {
         let state: DriverState = self
-            .transfer(wire::GET_STATE, &())
+            .transfer(wire::GET_STATE, ())
             .context("Backstage GET_STATE")?;
         state.check()?;
         Ok(state)
     }
 
     // Private to Appendix A's fixed-size integer wire structures.
-    fn transfer<I, O: Default>(&self, code: u32, input: &I) -> Result<O> {
-        let mut output = O::default();
-        let mut returned = 0;
-        let input_size = size_of::<I>() as u32;
-        let output_size = size_of::<O>() as u32;
-        unsafe {
-            DeviceIoControl(
-                HANDLE(self.handle.as_raw_handle()),
-                code,
-                (input_size != 0).then_some((input as *const I).cast::<c_void>()),
-                input_size,
-                (output_size != 0).then_some((&mut output as *mut O).cast::<c_void>()),
-                output_size,
-                Some(&mut returned),
-                None,
+    fn transfer<I: Send + 'static, O: Default + Send + 'static>(
+        &self,
+        code: u32,
+        input: I,
+    ) -> Result<O> {
+        self.worker.call(IO_TIMEOUT, move |handle, deadline| {
+            let handle = handle
+                .as_ref()
+                .map_err(Clone::clone)
+                .context("Open verified Backstage interface")?;
+            transfer_overlapped(handle, code, input, deadline)
+        })
+    }
+}
+
+fn transfer_overlapped<I, O: Default>(
+    handle: &OwnedHandle,
+    code: u32,
+    input: I,
+    deadline: Instant,
+) -> Result<O> {
+    let handle = HANDLE(handle.as_raw_handle());
+    let event = unsafe { CreateEventW(None, true, false, PCWSTR::null())? };
+    let _event = unsafe { OwnedHandle::from_raw_handle(event.0) };
+    let mut overlapped = OVERLAPPED {
+        hEvent: event,
+        ..Default::default()
+    };
+    let mut output = O::default();
+    let mut returned = 0;
+    let input_size = size_of::<I>() as u32;
+    let output_size = size_of::<O>() as u32;
+    let submitted = unsafe {
+        DeviceIoControl(
+            handle,
+            code,
+            (input_size != 0).then_some((&raw const input).cast::<c_void>()),
+            input_size,
+            (output_size != 0).then_some((&raw mut output).cast::<c_void>()),
+            output_size,
+            None,
+            Some(&raw mut overlapped),
+        )
+    };
+    let raw = &raw const overlapped;
+    let mut complete = |mut wait| loop {
+        match unsafe { GetOverlappedResult(handle, raw, &mut returned, wait) } {
+            Err(error) if error.code() == ERROR_IO_INCOMPLETE.to_hresult() => {
+                // Keep the request storage until completion even if the
+                // initial notification was premature.
+                if !wait {
+                    let _ = unsafe { CancelIoEx(handle, Some(raw)) };
+                    wait = true;
+                }
+            }
+            result => return Ok(result?),
+        }
+    };
+    match submitted {
+        Ok(()) => complete(false)?,
+        Err(error) if error.code() == ERROR_IO_PENDING.to_hresult() => {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let millis = remaining
+                .as_nanos()
+                .div_ceil(1_000_000)
+                .min(u128::from(u32::MAX - 1)) as u32;
+            let wait = unsafe { WaitForSingleObject(event, millis) };
+            settle_pending(
+                wait == WAIT_OBJECT_0,
+                || {
+                    let _ = unsafe { CancelIoEx(handle, Some(raw)) };
+                },
+                complete,
             )?;
         }
-        ensure!(
-            returned == output_size,
-            "Backstage IOCTL {code:#010x} returned {returned} bytes (expected {output_size})"
-        );
-        Ok(output)
+        Err(error) => return Err(error.into()),
     }
+    ensure!(
+        returned == output_size,
+        "Backstage IOCTL {code:#010x} returned {returned} bytes (expected {output_size})"
+    );
+    Ok(output)
 }
 
 impl Transport for DriverDevice {
@@ -355,7 +422,7 @@ impl Transport for DriverDevice {
     fn plug(&self, slot: u32, mode: DisplayMode) -> Result<Lease> {
         self.transfer(
             wire::PLUG,
-            &wire::Plug {
+            wire::Plug {
                 slot,
                 width: mode.width,
                 height: mode.height,
@@ -366,17 +433,17 @@ impl Transport for DriverDevice {
     }
 
     fn claim(&self, slot: u32, lease: Lease) -> Result<Lease> {
-        self.transfer(wire::CLAIM, &wire::Claim { slot, lease })
+        self.transfer(wire::CLAIM, wire::Claim { slot, lease })
             .with_context(|| format!("Backstage CLAIM display {slot}"))
     }
 
     fn unplug(&self, slot: u32) -> Result<()> {
-        self.transfer(wire::UNPLUG, &slot)
+        self.transfer(wire::UNPLUG, slot)
             .with_context(|| format!("Backstage UNPLUG display {slot}"))
     }
 
     fn set_linger(&self, slot: u32, seconds: u32) -> Result<()> {
-        self.transfer(wire::SET_LINGER, &wire::Linger { slot, seconds })
+        self.transfer(wire::SET_LINGER, wire::Linger { slot, seconds })
             .with_context(|| format!("Backstage SET_LINGER display {slot}"))
     }
 }
