@@ -85,6 +85,8 @@ All three used the native ARM64 console with STA OLE and `mstscax.dll` loaded. M
 
 The class 11 E0 probe records the licensed factory as optional diagnostic evidence and creates the unlicensed control through in-process `CoCreateInstance`, which uses the standard factory. [Class 11 control](https://learn.microsoft.com/en-us/windows/win32/termserv/msrdpclient11notsafeforscripting), [standard instance creation](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-cocreateinstance)
 
+For a separately pinned native diagnostic, compile the viewer with `/DBACKSTAGE_E0_DIAGNOSTIC_RDP_CLASS10`. The viewer reports `native_rdp_control_class` with value 10 at creation and uses class 10 for the same guarded child-session sequence. Compare one limited-token trial at 1024×768 against the same-build class 11 result. The default build selects class 11. [Class 10 control](https://learn.microsoft.com/en-us/windows/win32/termserv/msrdpclient10notsafeforscripting)
+
 Live class 11 `Diagnose` reached the STA message loop and AxHost handle creation on ARM64. Standard `CoCreateInstance` returned `S_OK`. The last checkpoint was `axhost_com_instance_ready` inside the host's handle creation. The stage watchdog stopped the worker before `axhost_handle_ready` or `viewer_diagnosed`. The task skipped the connection. An independent postflight confirmed that the WTS setting was still disabled and the child ID remained empty. Task Scheduler confirmed removal of the temporary task. The child connection and x64 runtime matrix remain unverified.
 
 ### Native OLE viewer

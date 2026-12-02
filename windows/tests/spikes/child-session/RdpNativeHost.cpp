@@ -23,7 +23,11 @@ extern "C" DECLSPEC_IMPORT BOOL WINAPI WTSGetChildSessionId(PULONG childSessionI
 
 namespace {
 
-constexpr CLSID client11 = {0x1DF7C823, 0xB2D4, 0x4B54, {0x97, 0x5A, 0xF2, 0xAC, 0x5D, 0x7C, 0xF8, 0xB8}};
+#ifdef BACKSTAGE_E0_DIAGNOSTIC_RDP_CLASS10
+constexpr CLSID clientClass = {0xA0C63C30, 0xF08D, 0x4AB4, {0x90, 0x7C, 0x34, 0x90, 0x5D, 0x77, 0x0C, 0x7D}};
+#else
+constexpr CLSID clientClass = {0x1DF7C823, 0xB2D4, 0x4B54, {0x97, 0x5A, 0xF2, 0xAC, 0x5D, 0x7C, 0xF8, 0xB8}};
+#endif
 constexpr IID extendedSettings = {0x302D8188, 0x0052, 0x4807, {0x80, 0x6A, 0x36, 0x2B, 0x62, 0x8F, 0x9A, 0xC5}};
 constexpr IID rdpEvents = {0x336D5562, 0xEFA8, 0x482E, {0x8C, 0xB3, 0xC5, 0xC0, 0xFC, 0x7A, 0x7D, 0xB6}};
 constexpr UINT runProbe = WM_APP + 1;
@@ -644,8 +648,11 @@ bool diagnose(HWND window) {
         return false;
     }
     IOleObject* rawControl = nullptr;
+#ifdef BACKSTAGE_E0_DIAGNOSTIC_RDP_CLASS10
+    std::puts("{\"event\":\"native_rdp_control_class\",\"value\":10}");
+#endif
     if (FAILED(step("CoCreateInstance", [&] {
-            return CoCreateInstance(client11, nullptr, CLSCTX_INPROC_SERVER, IID_IOleObject,
+            return CoCreateInstance(clientClass, nullptr, CLSCTX_INPROC_SERVER, IID_IOleObject,
                                     reinterpret_cast<void**>(&rawControl));
         }))) return false;
 
