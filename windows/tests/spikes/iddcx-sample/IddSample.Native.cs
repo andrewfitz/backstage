@@ -479,13 +479,20 @@ namespace BackstageE0
     {
         public const int Offset = 64;
         public const int Edge = 256;
+        private const int CueCellSize = 5;
+        private const int CueColumns = 16;
 
         private static readonly Color[] first = { Color.Red, Color.Lime, Color.Blue, Color.White };
         private static readonly Color[] second = { Color.Aqua, Color.Fuchsia, Color.Yellow, Color.Black };
+        private readonly byte[] cue;
         private int phase, tick;
 
-        public PatternWindow(Rectangle display)
+        public PatternWindow(Rectangle display) : this(display, null) { }
+
+        public PatternWindow(Rectangle display, string frameCue)
         {
+            if (!String.IsNullOrEmpty(frameCue))
+                cue = Guid.ParseExact(frameCue, "N").ToByteArray();
             Text = "Backstage E0 IddCx frame pattern";
             AutoScaleMode = AutoScaleMode.None;
             FormBorderStyle = FormBorderStyle.None;
@@ -526,9 +533,41 @@ namespace BackstageE0
             }
             // Keep desktop composition active while each phase is sampled.
             args.Graphics.FillRectangle(tick % 2 == 0 ? Brushes.Black : Brushes.White, 8, 8, 24, 24);
+            if (cue != null)
+            {
+                for (int bit = 0; bit < cue.Length * 8; bit++)
+                {
+                    args.Graphics.FillRectangle(CueBit(cue, bit, phase) ? Brushes.White : Brushes.Black,
+                        CueCell(bit));
+                }
+            }
+        }
+
+        private static Rectangle CueCell(int bit)
+        {
+            // The grid stays clear of the four quadrant samples and the animated tick.
+            int x = 144 + (bit % CueColumns) * CueCellSize;
+            int y = 210 + (bit / CueColumns) * CueCellSize;
+            return new Rectangle(x, y, CueCellSize, CueCellSize);
+        }
+
+        private static bool CueBit(byte[] frameCue, int bit, int phase)
+        {
+            bool set = (frameCue[bit / 8] & (1 << (bit % 8))) != 0;
+            return phase == 0 ? set : !set;
+        }
+
+        public bool MatchesCapturedFrame(string png, int phase, int width, int height)
+        {
+            return IsPattern(png, phase, width, height, cue);
         }
 
         public static bool IsPattern(string png, int phase, int width, int height)
+        {
+            return IsPattern(png, phase, width, height, null);
+        }
+
+        private static bool IsPattern(string png, int phase, int width, int height, byte[] frameCue)
         {
             using (var image = new Bitmap(png))
             {
@@ -542,6 +581,19 @@ namespace BackstageE0
                     if (Math.Abs(pixel.R - colors[i].R) > 12 || Math.Abs(pixel.G - colors[i].G) > 12 ||
                         Math.Abs(pixel.B - colors[i].B) > 12)
                         return false;
+                }
+                if (frameCue != null)
+                {
+                    for (int bit = 0; bit < frameCue.Length * 8; bit++)
+                    {
+                        Rectangle cell = CueCell(bit);
+                        Color pixel = image.GetPixel(Offset + cell.X + CueCellSize / 2,
+                            Offset + cell.Y + CueCellSize / 2);
+                        int expected = CueBit(frameCue, bit, phase) ? 255 : 0;
+                        if (Math.Abs(pixel.R - expected) > 12 || Math.Abs(pixel.G - expected) > 12 ||
+                            Math.Abs(pixel.B - expected) > 12)
+                            return false;
+                    }
                 }
                 return true;
             }
