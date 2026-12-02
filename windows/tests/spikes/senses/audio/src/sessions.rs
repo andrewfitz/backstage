@@ -127,6 +127,19 @@ impl Sessions {
         self.endpoints.len()
     }
 
+    pub fn endpoint_ids(&self) -> impl Iterator<Item = &str> {
+        self.endpoints.iter().map(|endpoint| endpoint.id.as_str())
+    }
+
+    pub fn require_sole_endpoint(&self, approved: &str) -> Result<()> {
+        if self.len() != 1 || self.endpoints[0].id != approved {
+            return Err(
+                "the approved silent test route is not the sole active render endpoint".into(),
+            );
+        }
+        self.assert_same_endpoints()
+    }
+
     pub fn assert_same_endpoints(&self) -> Result<()> {
         let current = render_endpoints(&self.enumerator)?;
         if !current
@@ -177,13 +190,18 @@ impl Sessions {
     }
 
     pub fn assert_same_session(&self, expected: &Session) -> Result<()> {
+        self.exact_current_session(expected)?;
+        Ok(())
+    }
+
+    fn exact_current_session(&self, expected: &Session) -> Result<Session> {
         let actual = self
             .find_owned(expected.target)?
             .ok_or("owned audio session disappeared during the run")?;
         if actual.endpoint != expected.endpoint || actual.instance != expected.instance {
             return Err("fixture audio session changed during the run".into());
         }
-        Ok(())
+        Ok(actual)
     }
 
     pub fn find_owned(&self, target: u32) -> Result<Option<Session>> {
@@ -244,6 +262,17 @@ impl Session {
         Ok(())
     }
 
+    fn compare_and_restore_mute(&self, written: bool, original: bool) -> Result<()> {
+        if !owned_by(&self.control, self.target) || self.muted()? != written {
+            return Err("fixture mute or ownership changed before compare-and-restore".into());
+        }
+        unsafe { self.volume.SetMute(original, &GUID::zeroed())? };
+        if self.muted()? != original {
+            return Err("the original fixture mute did not read back".into());
+        }
+        Ok(())
+    }
+
     pub fn set_volume(&self, value: f32) -> Result<()> {
         if !owned_by(&self.control, self.target) {
             return Err("refusing to write volume after the session ownership changed".into());
@@ -254,6 +283,7 @@ impl Session {
 }
 
 pub struct Restore<'a> {
+    sessions: &'a Sessions,
     session: &'a Session,
     mute: bool,
     volume: f32,
@@ -262,8 +292,9 @@ pub struct Restore<'a> {
 }
 
 impl<'a> Restore<'a> {
-    pub fn new(session: &'a Session, mute: bool, volume: f32) -> Self {
+    pub fn new(sessions: &'a Sessions, session: &'a Session, mute: bool, volume: f32) -> Self {
         Self {
+            sessions,
             session,
             mute,
             volume,
@@ -272,16 +303,27 @@ impl<'a> Restore<'a> {
         }
     }
 
-    pub fn restore(&mut self) -> Result<()> {
-        if self.mute_written {
-            if self.session.muted()? {
-                self.session.set_mute(self.mute)?;
-            }
-            self.mute_written = false;
+    pub fn restore_mute(&mut self, sessions: &Sessions) -> Result<()> {
+        // Consume the token before checking. A rejected comparison must not
+        // be repeated during Drop after another actor updates the mute again.
+        if std::mem::take(&mut self.mute_written) {
+            sessions.require_sole_endpoint(&self.session.endpoint)?;
+            sessions
+                .exact_current_session(self.session)?
+                .compare_and_restore_mute(true, self.mute)?;
         }
+        Ok(())
+    }
+
+    pub fn restore(&mut self) -> Result<()> {
+        self.restore_mute(self.sessions)?;
         if self.volume_written {
-            if (self.session.volume()? - ATTENUATION).abs() <= f32::EPSILON {
-                self.session.set_volume(self.volume)?;
+            if (self.session.volume()? - ATTENUATION).abs() > f32::EPSILON {
+                return Err("fixture volume changed before compare-and-restore".into());
+            }
+            self.session.set_volume(self.volume)?;
+            if self.session.volume()? != self.volume {
+                return Err("the original fixture volume did not read back".into());
             }
             self.volume_written = false;
         }

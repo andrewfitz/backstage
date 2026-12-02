@@ -39,6 +39,7 @@ struct Options {
     bool childFixture = false;
     bool isChild = false;
     bool captureRefresh = false;
+    bool measureAudio = false;
 };
 
 struct MainWindow {
@@ -51,6 +52,7 @@ struct MainWindow {
     unsigned count = 0;
     bool captureRefresh = false;
     bool refreshLit = false;
+    bool measureAudio = false;
 };
 
 bool ParseOptions(Options& options) {
@@ -74,6 +76,8 @@ bool ParseOptions(Options& options) {
             options.isChild = true;
         } else if (argument == L"--senses-wgc-refresh" && argc == 2) {
             options.captureRefresh = true;
+        } else if (argument == L"--e11-audio" && argc == 2) {
+            options.measureAudio = true;
         } else {
             valid = false;
         }
@@ -102,7 +106,7 @@ bool LaunchChildFixture() {
     return true;
 }
 
-void PlayFixtureTone() {
+bool PlayFixtureTone(DWORD playback) {
     constexpr unsigned sampleRate = 16000;
     constexpr unsigned frames = sampleRate / 5;
     constexpr unsigned pcmBytes = frames * 2;
@@ -134,8 +138,8 @@ void PlayFixtureTone() {
         return bytes;
     }();
 
-    PlaySoundW(reinterpret_cast<LPCWSTR>(wave.data()), nullptr,
-               SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+    return PlaySoundW(reinterpret_cast<LPCWSTR>(wave.data()), nullptr,
+                      SND_MEMORY | playback | SND_NODEFAULT) != FALSE;
 }
 
 HWND CreateControl(HWND parent, const wchar_t* type, const wchar_t* caption,
@@ -317,7 +321,10 @@ LRESULT CALLBACK MainProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
                     state->second = OpenAuxiliaryWindow(state->second, L"Second Window", window, false);
                     return 0;
                 case PlayTone:
-                    PlayFixtureTone();
+                    if (state->measureAudio) {
+                        return PlayFixtureTone(SND_SYNC) ? 1 : 0;
+                    }
+                    PlayFixtureTone(SND_ASYNC);
                     return 0;
             }
             break;
@@ -399,6 +406,7 @@ int RunFixture(HINSTANCE instance, int show, const Options& options, IAccPropSer
     MainWindow state{};
     state.accessibility = accessibility;
     state.captureRefresh = options.captureRefresh;
+    state.measureAudio = options.measureAudio;
     HMENU menu = CreateFixtureMenu();
     if (!menu) {
         return 1;
