@@ -67,27 +67,71 @@ fn luid(value: LUID) -> u64 {
     u64::from(value.LowPart) | (u64::from(value.HighPart as u32) << 32)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ModeIndexes {
-    source: Option<usize>,
-    target: Option<usize>,
+    source: usize,
+    target: usize,
     desktop: Option<usize>,
 }
 
-fn mode_indexes(path: &DISPLAYCONFIG_PATH_INFO) -> ModeIndexes {
+fn mode_indexes(
+    path: &DISPLAYCONFIG_PATH_INFO,
+    modes: &[DISPLAYCONFIG_MODE_INFO],
+) -> Result<ModeIndexes> {
     let source = unsafe { path.sourceInfo.Anonymous.modeInfoIdx };
     let target = unsafe { path.targetInfo.Anonymous.modeInfoIdx };
-    if path.flags & PATH_SUPPORT_VIRTUAL_MODE == 0 {
-        return ModeIndexes {
-            source: (source != u32::MAX).then_some(source as usize),
-            target: (target != u32::MAX).then_some(target as usize),
-            desktop: None,
-        };
+    let endpoint = |index, kind, adapter, id| {
+        modes
+            .get(index)
+            .is_some_and(|mode: &DISPLAYCONFIG_MODE_INFO| {
+                mode.infoType == kind && mode.adapterId == adapter && mode.id == id
+            })
+    };
+    let verify = |indexes: ModeIndexes| {
+        (endpoint(
+            indexes.source,
+            DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
+            path.sourceInfo.adapterId,
+            path.sourceInfo.id,
+        ) && endpoint(
+            indexes.target,
+            DISPLAYCONFIG_MODE_INFO_TYPE_TARGET,
+            path.targetInfo.adapterId,
+            path.targetInfo.id,
+        ) && indexes.desktop.is_none_or(|index| {
+            modes
+                .get(index)
+                .is_some_and(|mode| mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_DESKTOP_IMAGE)
+        }))
+        .then_some(indexes)
+    };
+    let part = |value| (value != u32::from(u16::MAX)).then_some(value as usize);
+    let packed = || {
+        verify(ModeIndexes {
+            source: part(source >> 16)?,
+            target: part(target >> 16)?,
+            desktop: part(target & 0xffff),
+        })
+    };
+    if path.flags & PATH_SUPPORT_VIRTUAL_MODE != 0 {
+        return packed().context("Invalid virtual CCD path modes");
     }
-    let index = |part: u32| (part != 0xffff).then_some(part as usize);
-    ModeIndexes {
-        source: index(source >> 16),
-        target: index(target >> 16),
-        desktop: index(target & 0xffff),
+
+    let legacy = (source != u32::MAX && target != u32::MAX)
+        .then_some(ModeIndexes {
+            source: source as usize,
+            target: target as usize,
+            desktop: None,
+        })
+        .and_then(verify);
+    // Virtual-aware queries can return packed indexes even for paths that
+    // lack SUPPORT_VIRTUAL_MODE. Resolve both interpretations using the
+    // returned mode table and reject ambiguity.
+    match (legacy, packed()) {
+        (Some(indexes), None) | (None, Some(indexes)) => Ok(indexes),
+        (Some(legacy), Some(packed)) if legacy == packed => Ok(legacy),
+        (Some(_), Some(_)) => bail!("Ambiguous CCD path mode indexes"),
+        (None, None) => bail!("CCD path modes do not identify their endpoints"),
     }
 }
 
@@ -160,23 +204,6 @@ impl Config {
         Ok(Snapshot { paths })
     }
 
-    fn mode(
-        &self,
-        index: Option<usize>,
-        expected: DISPLAYCONFIG_MODE_INFO_TYPE,
-        adapter: LUID,
-        id: u32,
-    ) -> Result<&DISPLAYCONFIG_MODE_INFO> {
-        let mode = index
-            .and_then(|index| self.modes.get(index))
-            .context("CCD path is missing its mode")?;
-        ensure!(
-            mode.infoType == expected && mode.adapterId == adapter && mode.id == id,
-            "CCD mode does not identify its path endpoint"
-        );
-        Ok(mode)
-    }
-
     fn path(&self, path: &DISPLAYCONFIG_PATH_INFO) -> Result<Path> {
         ensure!(
             path.flags & PATH_ACTIVE != 0,
@@ -184,52 +211,27 @@ impl Config {
         );
         let source = path.sourceInfo;
         let target = path.targetInfo;
-        let indexes = mode_indexes(path);
-        let source_mode = unsafe {
-            self.mode(
-                indexes.source,
-                DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
-                source.adapterId,
-                source.id,
-            )?
-            .Anonymous
-            .sourceMode
-        };
+        let indexes = mode_indexes(path, &self.modes)?;
+        let source_mode = unsafe { self.modes[indexes.source].Anonymous.sourceMode };
         let signal = unsafe {
-            self.mode(
-                indexes.target,
-                DISPLAYCONFIG_MODE_INFO_TYPE_TARGET,
-                target.adapterId,
-                target.id,
-            )?
-            .Anonymous
-            .targetMode
-            .targetVideoSignalInfo
+            self.modes[indexes.target]
+                .Anonymous
+                .targetMode
+                .targetVideoSignalInfo
         };
 
         // Desktop-image entries describe the image within the source surface.
         // Moving an extended display only edits the source's virtual-screen origin.
-        let desktop: Option<Value> = indexes
-            .desktop
-            .map(|index| -> Result<_> {
-                let mode = self
-                    .modes
-                    .get(index)
-                    .context("Missing CCD desktop-image mode")?;
-                ensure!(
-                    mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_DESKTOP_IMAGE,
-                    "Invalid CCD desktop-image mode"
-                );
-                let value = unsafe { mode.Anonymous.desktopImageInfo };
-                let region = value.DesktopImageRegion;
-                let clip = value.DesktopImageClip;
-                Ok(json!({
-                    "size": [value.PathSourceSize.x, value.PathSourceSize.y],
-                    "region": [region.left, region.top, region.right, region.bottom],
-                    "clip": [clip.left, clip.top, clip.right, clip.bottom]
-                }))
+        let desktop: Option<Value> = indexes.desktop.map(|index| {
+            let value = unsafe { self.modes[index].Anonymous.desktopImageInfo };
+            let region = value.DesktopImageRegion;
+            let clip = value.DesktopImageClip;
+            json!({
+                "size": [value.PathSourceSize.x, value.PathSourceSize.y],
+                "region": [region.left, region.top, region.right, region.bottom],
+                "clip": [clip.left, clip.top, clip.right, clip.bottom]
             })
-            .transpose()?;
+        });
         let (adapter_instance, monitor_path) = target_identity(target)?;
         ensure!(
             source_mode.width > 0 && source_mode.height > 0,
@@ -275,15 +277,13 @@ impl Config {
             .iter()
             .find(|target| (luid(target.targetInfo.adapterId), target.targetInfo.id) == path.target)
             .context("Hidden target vanished before placement")?;
-        let index = mode_indexes(selected)
-            .source
-            .context("Hidden target has no source mode")?;
+        let index = mode_indexes(selected, &self.modes)?.source;
+        let mut references = 0;
+        for path in &self.paths {
+            references += usize::from(mode_indexes(path, &self.modes)?.source == index);
+        }
         ensure!(
-            self.paths
-                .iter()
-                .filter(|path| mode_indexes(path).source == Some(index))
-                .count()
-                == 1,
+            references == 1,
             "The hidden source mode is referenced by another CCD path"
         );
         let mode = self
@@ -301,6 +301,7 @@ impl Config {
     }
 
     fn set(&self, flags: SET_DISPLAY_CONFIG_FLAGS) -> i32 {
+        // Keep the original path unions paired with the virtual-aware query.
         unsafe { SetDisplayConfig(Some(&self.paths), Some(&self.modes), WRITE_FLAGS | flags) }
     }
 }
@@ -434,4 +435,95 @@ pub fn place_smallest_edge(
         }
     }
     bail!("CCD rejected every nonoverlapping edge candidate");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn recorded_config(source: u32, target: u32) -> Config {
+        let adapter = LUID {
+            LowPart: 0x7198,
+            HighPart: 0,
+        };
+        let mut path = DISPLAYCONFIG_PATH_INFO {
+            flags: PATH_ACTIVE,
+            ..Default::default()
+        };
+        path.sourceInfo.adapterId = adapter;
+        path.sourceInfo.Anonymous.modeInfoIdx = source;
+        path.targetInfo.adapterId = adapter;
+        path.targetInfo.Anonymous.modeInfoIdx = target;
+        let mut source_mode = DISPLAYCONFIG_MODE_INFO {
+            adapterId: adapter,
+            infoType: DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
+            ..Default::default()
+        };
+        source_mode.Anonymous.sourceMode.width = 1024;
+        source_mode.Anonymous.sourceMode.height = 768;
+        Config {
+            paths: vec![path],
+            modes: vec![
+                DISPLAYCONFIG_MODE_INFO {
+                    adapterId: adapter,
+                    infoType: DISPLAYCONFIG_MODE_INFO_TYPE_TARGET,
+                    ..Default::default()
+                },
+                source_mode,
+            ],
+        }
+    }
+
+    #[test]
+    fn virtual_aware_arm_capture_keeps_packed_path_words_when_moving_source() {
+        // QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE on the ARM64 console.
+        let mut config = recorded_config(0x0001_ffff, 0x0000_ffff);
+        let selected = Path {
+            adapter_instance: String::new(),
+            monitor_path: String::new(),
+            source: (0x7198, 0),
+            target: (0x7198, 0),
+            bounds: Rect {
+                x: 0,
+                y: 0,
+                width: 1024,
+                height: 768,
+            },
+            mode: Value::Null,
+        };
+        config.move_source(&selected, (1024, 0)).unwrap();
+        let path = config.paths[0];
+        assert_eq!(path.flags, PATH_ACTIVE);
+        assert_eq!(
+            unsafe { path.sourceInfo.Anonymous.modeInfoIdx },
+            0x0001_ffff
+        );
+        assert_eq!(
+            unsafe { path.targetInfo.Anonymous.modeInfoIdx },
+            0x0000_ffff
+        );
+        assert_eq!(
+            unsafe { config.modes[1].Anonymous.sourceMode.position.x },
+            1024
+        );
+        assert_eq!(unsafe { config.modes[1].Anonymous.sourceMode.width }, 1024);
+    }
+
+    #[test]
+    fn accepts_plain_capture_and_rejects_malformed_or_wrong_endpoint_modes() {
+        let mut plain = recorded_config(1, 0);
+        let indexes = mode_indexes(&plain.paths[0], &plain.modes).unwrap();
+        assert_eq!(
+            (indexes.source, indexes.target, indexes.desktop),
+            (1, 0, None)
+        );
+        plain.paths[0].flags |= PATH_SUPPORT_VIRTUAL_MODE;
+        assert!(mode_indexes(&plain.paths[0], &plain.modes).is_err());
+
+        let mut packed = recorded_config(0x0001_ffff, 0x0000_ffff);
+        packed.modes[0].id = 2;
+        assert!(mode_indexes(&packed.paths[0], &packed.modes).is_err());
+        let invalid_desktop = recorded_config(0x0001_ffff, 0x0000_0001);
+        assert!(mode_indexes(&invalid_desktop.paths[0], &invalid_desktop.modes).is_err());
+    }
 }
