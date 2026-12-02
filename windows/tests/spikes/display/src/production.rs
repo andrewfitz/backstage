@@ -1,5 +1,17 @@
 use anyhow::{Result, ensure};
 
+fn additional_slot(primary: u8) -> u8 {
+    // The protected trial uses slots 1 and 4 as primary slots, 2 and 3 for
+    // the independent scale runs, and 8 for the control contract. Keep distinct
+    // monitor identities for the additional-home measurements at 100% and 200%.
+    match primary {
+        1 => 5,
+        4 => 6,
+        2 => 3,
+        _ => 2,
+    }
+}
+
 fn check_mode(
     expected_size: (u32, u32),
     expected_percent: u32,
@@ -23,7 +35,21 @@ fn check_mode(
 
 #[cfg(test)]
 mod tests {
-    use super::check_mode;
+    use super::{additional_slot, check_mode};
+
+    #[test]
+    fn protected_scale_runs_use_fresh_additional_monitors() {
+        let first = additional_slot(1);
+        let second = additional_slot(4);
+        assert_ne!(first, second);
+        assert!(![1, 2, 3, 4, 8].contains(&first));
+        assert!(![1, 2, 3, 4, 8].contains(&second));
+        assert!(
+            (1..=8)
+                .all(|slot| (1..=8).contains(&additional_slot(slot))
+                    && additional_slot(slot) != slot)
+        );
+    }
 
     #[test]
     fn native_mode_requires_exact_dimensions_and_effective_scale() {
@@ -54,6 +80,7 @@ mod native {
     use serde_json::{Value, json};
     use windows::Win32::System::SystemInformation::GetTickCount64;
 
+    use super::additional_slot;
     use crate::device::{DevicePin as ProbePin, GuestPin, Plug, Session, parse_guid};
     use crate::topology::Snapshot;
     use crate::windows_topology::{Config, scale, window_dpi};
@@ -526,7 +553,7 @@ mod native {
         let home = workspace.path().join("primary");
         let other_home = workspace.path().join("additional");
         let slot = u8::try_from(plug.slot)?;
-        let other_slot = if slot == 2 { 3 } else { 2 };
+        let other_slot = additional_slot(slot);
         let mode = DisplayMode {
             width: plug.width,
             height: plug.height,
