@@ -298,9 +298,20 @@ impl Uia {
 /// Extract the top-level window from a reference for routing to an authorized window.
 pub fn reference_window(reference: &str) -> Option<usize> {
     let (window, _) = reference.strip_prefix('w')?.split_once('.')?;
-    usize::from_str_radix(window, 16)
-        .ok()
-        .filter(|window| *window != 0)
+    window.parse::<usize>().ok().filter(|window| *window != 0)
+}
+
+#[cfg(any(windows, test))]
+fn format_reference(hwnd: usize, path: &[usize], birth: u64, runtime_id: &str) -> String {
+    let path = if path.is_empty() {
+        "root".to_string()
+    } else {
+        path.iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(".")
+    };
+    format!("w{hwnd}.{path}@{birth:x}:{runtime_id}")
 }
 
 const LIMIT: Duration = Duration::from_secs(2);
@@ -322,4 +333,17 @@ enum Response {
     Press(Press),
     Menu(Delivery),
     Unit,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_reference, reference_window};
+
+    #[test]
+    fn routes_element_ref_using_the_decimal_window_prefix() {
+        let reference = format_reference(0x1234, &[0, 2], 0xabcdef, "2a-1234");
+        assert_eq!(reference, "w4660.0.2@abcdef:2a-1234");
+        assert_eq!(reference_window(&reference), Some(0x1234));
+        assert_eq!(reference_window("w12ab.root@abcdef:2a-1234"), None);
+    }
 }

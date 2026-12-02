@@ -303,10 +303,10 @@ impl Scope<'_> {
     }
 
     fn begin_mutation(&self, element: Option<&IUIAutomationElement>) -> Result<(), Error> {
-        if let Some(element) = element {
-            if !self.owns(element)? {
-                return Err(Error::Unauthorized);
-            }
+        if let Some(element) = element
+            && !self.owns(element)?
+        {
+            return Err(Error::Unauthorized);
         }
         self.authorize()?;
         self.configure_timeout()?;
@@ -528,15 +528,12 @@ impl Scope<'_> {
         let array = self.call(|| unsafe { element.GetRuntimeId().map(RuntimeId) })?;
         let id = array.text()?;
         let window = &self.job.window;
-        let path = if path.is_empty() {
-            "root".to_string()
-        } else {
-            path.iter()
-                .map(usize::to_string)
-                .collect::<Vec<_>>()
-                .join(".")
-        };
-        Ok(format!("w{:x}.{path}@{:x}:{id}", window.hwnd, window.birth))
+        Ok(super::format_reference(
+            window.hwnd,
+            path,
+            window.birth,
+            &id,
+        ))
     }
 
     fn resolve(
@@ -731,10 +728,10 @@ impl Scope<'_> {
             } else {
                 None
             };
-            if let Some(candidate) = candidate {
-                if found.replace(candidate).is_some() {
-                    return Err(Error::InvalidMenuPath);
-                }
+            if let Some(candidate) = candidate
+                && found.replace(candidate).is_some()
+            {
+                return Err(Error::InvalidMenuPath);
             }
             Ok(true)
         })?;
@@ -931,10 +928,9 @@ fn classic_menu(hwnd: HWND, labels: &[&str]) -> Result<Option<u32>, Error> {
             if len > 0
                 && menu_label(&String::from_utf16_lossy(&buffer[..len as usize]))
                     == menu_label(label)
+                && matched.replace(position).is_some()
             {
-                if matched.replace(position).is_some() {
-                    return Err(Error::InvalidMenuPath);
-                }
+                return Err(Error::InvalidMenuPath);
             }
         }
         let Some(position) = matched else {
