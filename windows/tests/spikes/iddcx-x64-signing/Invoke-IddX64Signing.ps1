@@ -35,7 +35,10 @@ if ($env:COMPUTERNAME -ne $ExpectedComputerName -or $mac.Count -ne 1 -or
 }
 
 $nativeSource = Join-Path $PSScriptRoot '..\iddcx-sample\IddSample.Native.cs'
-Add-Type -Path $nativeSource -ReferencedAssemblies 'System.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll'
+Add-Type -AssemblyName WindowsBase, PresentationCore
+$nativeReferences = @('System.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll',
+    [System.Windows.Int32Rect].Assembly.Location, [System.Windows.Media.Imaging.WmpBitmapDecoder].Assembly.Location)
+Add-Type -Path $nativeSource -ReferencedAssemblies $nativeReferences
 if (-not [BackstageE0.Native]::IsNativeX64()) { throw 'Expected native x64 Windows and native x64 PowerShell.' }
 
 $secureBoot = Confirm-SecureBootUEFI
@@ -139,8 +142,8 @@ function Test-Frames($instance, [string]$captureDirectory) {
             $matchedFrame = $null
             do {
                 $window.PaintFrame($phase)
-                foreach ($file in Get-ChildItem -LiteralPath $captureDirectory -Filter '*.png' -File) {
-                    if ($file.Name -notmatch '^(?<target>S0_Ad(?<luid>[0-9a-f]+)_T[0-9a-f]+)_Frame(?<frame>\d+)_\d+_\d+\.png$' -or
+                foreach ($file in Get-ChildItem -LiteralPath $captureDirectory -File) {
+                    if ($file.Name -notmatch '^(?<target>S0_Ad(?<luid>[0-9a-f]{1,16})_T[0-9a-f]+)_Frame(?<frame>\d+)_\d+_\d+\.(png|jxr)$' -or
                         [Convert]::ToUInt64($Matches.luid, 16) -ne $target.AdapterLuid) { continue }
                     $frameNumber = [uint64]$Matches.frame
                     $targetKey = $Matches.target
