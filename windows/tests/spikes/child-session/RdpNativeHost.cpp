@@ -36,15 +36,19 @@ bool supervised = false;
 bool connecting = false;
 bool limitedViewer = false;
 bool explicitDesktopSize = false;
-std::wstring permit;
+std::wstring permit, limitedScratch;
 limited_viewer::Channel limitedChannel;
 int exitCode = EXIT_FAILURE;
+
+std::wstring output_path(const wchar_t* file) {
+    return limitedScratch.empty() ? file : limitedScratch + L"\\" + file;
+}
 
 bool checkpoint(const char* name, unsigned budget = 20000) {
     std::printf("{\"event\":\"native_host_stage\",\"stage\":\"%s\"}\n", name);
     if (!supervised) return true;
-    HANDLE file = CreateFileW(L"viewer-stage.txt", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE file = CreateFileW(output_path(L"viewer-stage.txt").c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return false;
     char data[128];
     const int size = std::snprintf(data, sizeof(data), "%s\n%u\n", name, budget);
@@ -465,20 +469,32 @@ bool mutex_held(const wchar_t* name) {
     return status == WAIT_TIMEOUT;
 }
 
+bool protected_working_directory() {
+    wchar_t module[MAX_PATH], current[MAX_PATH];
+    const DWORD moduleLength = GetModuleFileNameW(nullptr, module, MAX_PATH);
+    const DWORD currentLength = GetCurrentDirectoryW(MAX_PATH, current);
+    if (!moduleLength || moduleLength >= MAX_PATH || !currentLength || currentLength >= MAX_PATH) return false;
+    wchar_t* baseName = std::wcsrchr(module, L'\\');
+    if (!baseName) return false;
+    *baseName = L'\0';
+    return _wcsicmp(module, current) == 0;
+}
+
 bool supervisor_present() {
-    if (limitedViewer) return limitedChannel.active();
+    if (limitedViewer) return limitedChannel.active() && protected_working_directory();
     return !permit.empty() && mutex_held(gateName) && mutex_held(permit.c_str()) &&
            GetFileType(GetStdHandle(STD_INPUT_HANDLE)) == FILE_TYPE_PIPE;
 }
 
 bool prepare_limited_scratch(const char* id, std::wstring& runId) {
-    if (std::strlen(id) != 32 || std::strspn(id, "0123456789abcdef") != 32) return false;
+    if (std::strlen(id) != 32 || std::strspn(id, "0123456789abcdef") != 32 || !protected_working_directory())
+        return false;
     runId.assign(id, id + 32);
     wchar_t temp[MAX_PATH];
     const DWORD size = GetTempPathW(MAX_PATH, temp);
     if (!size || size >= MAX_PATH) return false;
-    const std::wstring scratch = std::wstring(temp, size) + scratchPrefix + runId;
-    return CreateDirectoryW(scratch.c_str(), nullptr) && SetCurrentDirectoryW(scratch.c_str());
+    limitedScratch = std::wstring(temp, size) + scratchPrefix + runId;
+    return CreateDirectoryW(limitedScratch.c_str(), nullptr) != FALSE;
 }
 
 bool prepare_scratch() {
@@ -599,7 +615,9 @@ bool read_or_connect(HWND window, HWND child, IOleObject* control) {
         std::puts("{\"event\":\"error\",\"stage\":\"native_connect_readback_unverified\"}");
     } else {
         std::puts("{\"event\":\"connect_requested\"}");
-        const HRESULT connected = step("native_connect", [&] { return rdp_diagnostics::connect(client.get()); });
+        const HRESULT connected = step("native_connect", [&] {
+            return rdp_diagnostics::connect(client.get(), output_path(L"native-com-error.json").c_str());
+        });
         if (SUCCEEDED(connected)) {
             std::puts("{\"event\":\"connect_returned\"}");
             passed = wait_for_connection(window, client.get(), *events);
@@ -730,7 +748,7 @@ int main(int argc, char** argv) {
             return EXIT_FAILURE;
         }
         FILE* output = nullptr;
-        if (_wfreopen_s(&output, L"viewer.jsonl", L"wb", stdout) != 0 || !output) return EXIT_FAILURE;
+        if (_wfreopen_s(&output, output_path(L"viewer.jsonl").c_str(), L"wb", stdout) != 0 || !output) return EXIT_FAILURE;
     }
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (limitedViewer && FAILED(step("native_limited_supervisor", [&] {

@@ -24,15 +24,7 @@ $guest = @{
 & $probe -ScheduleInteractive -Mode Connect @guest
 ```
 
-When the setting is disabled, run the temporary-enable mode from the dedicated VM's signed-in administrator PowerShell, or from an administrator SSH session for that same account.
-
-```powershell
-# From the signed-in administrative desktop
-& $probe -Mode EnableTemporarily @guest
-
-# From administrator SSH
-& $probe -ScheduleInteractive -Mode EnableTemporarily @guest
-```
+When WTS is disabled, use the protected prebuilt launcher below from the dedicated VM's elevated interactive console. The source-compiling wrapper supports read-only modes and an unelevated `Connect` when WTS is already enabled.
 
 Add `-OutputPath <path>` to keep the JSON Lines output. Add `-CompileOnly` to check compilation using inbox Windows PowerShell and .NET Framework. A scheduled run uses the caller's existing interactive logon and unregisters its task after the run.
 
@@ -40,7 +32,6 @@ For a prebuilt run, compile `ChildSessionProbe.cs`, `ChildSessionSafety.cs`, and
 
 ```powershell
 .\ChildSessionProbe.exe Connect GUEST-NAME GUEST-GUID GUEST-MAC
-.\ChildSessionProbe.exe EnableTemporarily GUEST-NAME GUEST-GUID GUEST-MAC
 ```
 
 A passing connection has matching child IDs in `owned_child_observed`, `connected`, and `child_cleanup`, a `setting_after` value matching `preflight`, and exit code 0. The `process_machine` and `native_machine` fields identify the actual viewer supervisor and guest architecture (`0xAA64` is ARM64, `0x8664` is x64). The log contains WTS IDs, booleans, and numeric connection or failure codes. [WTS child ID](https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/nf-wtsapi32-wtsgetchildsessionid), [ActiveX events](https://learn.microsoft.com/en-us/windows/win32/termserv/imstscaxevents-interface), [Windows machine codes](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#machine-types)
@@ -110,7 +101,6 @@ Place the same-architecture `RdpNativeHost.exe` alongside the prebuilt C# superv
 
 ```powershell
 .\ChildSessionProbe.exe Diagnose --native-host
-.\ChildSessionProbe.exe EnableTemporarily GUEST-NAME GUEST-GUID GUEST-MAC --native-host
 # On a guest where WTS is already enabled
 .\ChildSessionProbe.exe Connect GUEST-NAME GUEST-GUID GUEST-MAC --native-host
 ```
@@ -141,10 +131,14 @@ Append `--desktop-1024x768` after `--native-host`, or use `-ExplicitDesktopSize`
 
 ### Limited Interactive connection experiment
 
-Place the same-architecture prebuilt `ChildSessionProbe.exe` and `RdpNativeHost.exe` under `%ProgramFiles%\BackstageTests\E0ChildSession` in the dedicated guest. The kit and both executables require administrators or system ownership and write access, with read and execute access for the console account. Run the prebuilt supervisor as the elevated signed-in console account and supply the native executable's SHA-256 from the verified external build. This experiment tests the viewer under a medium token. The earlier result leaves elevation as an untested variable. [Task Scheduler run levels](https://learn.microsoft.com/en-us/windows/win32/taskschd/principal-runlevel)
+Install `Invoke-LinkedChildSessionProbe.ps1` and the same-architecture prebuilt `ChildSessionProbe.exe` and `RdpNativeHost.exe` under `%ProgramFiles%\BackstageTests\E0ChildSession` in the dedicated guest. Use administrators or system ownership and write access for the kit, with read and execute access for the console account. Run the protected launcher from an existing elevated console for the signed-in user. Supply separate SHA-256 digests from the external trusted build. The launcher checks ownership, checks both digests, and holds both binaries open without write or delete sharing before invoking the supervisor. The supervisor independently repeats the checks before launching the viewer.
 
 ```powershell
-.\ChildSessionProbe.exe EnableTemporarily GUEST-NAME GUEST-GUID GUEST-MAC --native-host-limited=NATIVE-SHA256
+$kit = Join-Path $env:ProgramFiles 'BackstageTests\E0ChildSession'
+& (Join-Path $kit 'Invoke-LinkedChildSessionProbe.ps1') @guest `
+    -ExpectedSupervisorSha256 $supervisorSha256 -ExpectedViewerSha256 $viewerSha256
 ```
 
-The supervisor starts one create-only, time-limited InteractiveToken task in the active console. It verifies the channel's client process, executable, session, SID, timing, and actual medium integrity before it enables WTS and authorizes `Connect`. The viewer verifies the channel's elevated server before proceeding. Only the elevated supervisor records WTS ownership and restores the setting. Timeouts stop only the specific Task Scheduler instance, and restoration requires verified task, process, and child cleanup. Recovery records stay in the protected kit's `Recovery` folder if cleanup is uncertain. Use `limited_viewer_diagnostics_retained` to find the viewer's console-user `%TEMP%\BackstageE0Child-<run-id>` output. [Interactive task launch](https://learn.microsoft.com/en-us/windows/win32/taskschd/registeredtask-runex), [named pipe client identity](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getnamedpipeclientprocessid), [task instance stop](https://learn.microsoft.com/en-us/windows/win32/taskschd/runningtask-stop)
+The elevated supervisor obtains the active console account's linked medium token and creates the verified viewer suspended on `winsta0\default` in a private, single-process kill-on-close job. It checks the actual executable, job membership, user SID, console session, integrity, elevation and logon LUID before resuming the exact worker. It then requires the kernel-reported pipe peer PID to match the still-live held process handle before it can enable WTS and authorize `Connect`. The worker checks the elevated server and stays in the protected working directory. The launch uses the caller's existing Windows rights. A token, process creation, job, or channel failure ends the attempt before WTS enable. [Linked token](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-token_linked_token), [process creation](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessasuserw), [job assignment at creation](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute)
+
+The supervisor stops only the process identified by its original creation handle and checks that it exited before WTS cleanup and restoration. Recovery records stay in the protected kit's `Recovery` folder if cleanup is uncertain. Use `limited_viewer_diagnostics_retained` to find the viewer's absolute output under console-user `%TEMP%\BackstageE0Child-<run-id>`. Add `-ExplicitDesktopSize` for the separate size opt-in. [Named pipe client identity](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getnamedpipeclientprocessid), [job limits](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)

@@ -84,15 +84,17 @@ internal static class ChildSessionProbe
             bool explicitDesktopSize = args[args.Length - 1] == explicitSizeOption;
             int argumentCount = args.Length - (explicitDesktopSize ? 1 : 0);
             string hostOption = argumentCount > 0 ? args[argumentCount - 1] : "";
-            string limitedDigest = hostOption.StartsWith(limitedOption, StringComparison.Ordinal) ? hostOption.Substring(limitedOption.Length) : null;
-            bool nativeHost = hostOption == "--native-host" || limitedDigest != null;
+            string[] limitedDigests = hostOption.StartsWith(limitedOption, StringComparison.Ordinal) ?
+                hostOption.Substring(limitedOption.Length).Split(',') : null;
+            bool nativeHost = hostOption == "--native-host" || limitedDigests != null;
             if (explicitDesktopSize && !nativeHost)
                 return Fail("invalid_arguments", null);
             if (nativeHost)
                 --argumentCount;
             bool mutating = args[0] == "Connect" || args[0] == "EnableTemporarily";
-            if (limitedDigest != null && (!mutating || !IsSha256Digest(limitedDigest)))
-                return Fail("invalid_limited_viewer_digest_or_mode", null);
+            if (limitedDigests != null && (!mutating || limitedDigests.Length != 2 ||
+                !IsSha256Digest(limitedDigests[0]) || !IsSha256Digest(limitedDigests[1])))
+                return Fail("invalid_limited_kit_digests_or_mode", null);
             GuestPins expected = null;
             if (mutating)
             {
@@ -119,7 +121,7 @@ internal static class ChildSessionProbe
                     return Fail("previous_probe_interrupted", null);
                 }
 
-                try { return RunProbe(args[0], expected, nativeHost, explicitDesktopSize ? explicitSizeOption : null, limitedDigest); }
+                try { return RunProbe(args[0], expected, nativeHost, explicitDesktopSize ? explicitSizeOption : null, limitedDigests); }
                 finally { gate.ReleaseMutex(); }
             }
         }
@@ -201,7 +203,7 @@ internal static class ChildSessionProbe
         return 0;
     }
 
-    private static int RunProbe(string mode, GuestPins pins, bool nativeHost, string desktopSizeOption, string limitedDigest)
+    private static int RunProbe(string mode, GuestPins pins, bool nativeHost, string desktopSizeOption, string[] limitedDigests)
     {
         uint parent = ParentSession();
         bool wasEnabled = ChildSessionsEnabled();
@@ -234,7 +236,7 @@ internal static class ChildSessionProbe
         bool viewerExited = false;
         bool cleanupVerified = false;
         bool settingVerified = false;
-        bool useLimitedViewer = limitedDigest != null;
+        bool useLimitedViewer = limitedDigests != null;
         bool keepNativeScratch = useLimitedViewer;
         int result = 1;
         string runId = Guid.NewGuid().ToString("N");
@@ -255,7 +257,7 @@ internal static class ChildSessionProbe
                 string attemptPath = Path.Combine(recoveryRoot, runId);
                 if (useLimitedViewer)
                 {
-                    limited = new LimitedNativeViewer(runId, attemptPath, desktopSizeOption, limitedDigest, parent);
+                    limited = new LimitedNativeViewer(runId, attemptPath, desktopSizeOption, limitedDigests, parent);
                     LimitedNativeViewer.CreateRecoveryDirectory(recoveryRoot);
                     LimitedNativeViewer.CreateRecoveryDirectory(attemptPath);
                 }
@@ -294,7 +296,6 @@ internal static class ChildSessionProbe
 
             if (limited != null)
             {
-                viewerStarted = true;
                 limited.Launch();
                 Trace("limited_viewer_verified", "\"integrity\":\"medium\",\"elevated\":false");
                 result = ObserveNativeConnection(poll => WatchLimitedViewer(limited, poll), () => limited.HasExited,
@@ -314,16 +315,17 @@ internal static class ChildSessionProbe
             {
                 try
                 {
-                    viewerExited = limited.StopAndRemove();
-                    if (viewerExited && viewerStarted) Trace("limited_viewer_task_removed", null);
+                    viewerStarted = limited.ProcessCreated;
+                    viewerExited = limited.Stop();
+                    if (viewerExited && viewerStarted) Trace("limited_viewer_process_exited", null);
                 }
-                catch (Exception error) { result = Fail("limited_viewer_task_cleanup", error); }
+                catch (Exception error) { result = Fail("limited_viewer_process_cleanup", error); }
                 finally
                 {
                     try { limited.Dispose(); }
                     catch (Exception error) { result = Fail("limited_viewer_release", error); }
                 }
-                if (viewerStarted) Trace("limited_viewer_diagnostics_retained", "\"run_id\":\"" + runId + "\"");
+                if (limited.Resumed) Trace("limited_viewer_diagnostics_retained", "\"run_id\":\"" + runId + "\"");
             }
             if (viewerPermit != null)
             {

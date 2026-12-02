@@ -1,0 +1,82 @@
+[CmdletBinding()]
+param(
+    [ValidateSet('Connect', 'EnableTemporarily')]
+    [string]$Mode = 'EnableTemporarily',
+    [Parameter(Mandatory)][string]$ExpectedComputerName,
+    [Parameter(Mandatory)][string]$ExpectedMachineGuid,
+    [Parameter(Mandatory)][string]$ExpectedMacAddress,
+    [Parameter(Mandatory)][string]$ExpectedSupervisorSha256,
+    [Parameter(Mandatory)][string]$ExpectedViewerSha256,
+    [switch]$ExplicitDesktopSize
+)
+
+$ErrorActionPreference = 'Stop'
+$kit = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'BackstageTests\E0ChildSession'
+$supervisor = Join-Path $kit 'ChildSessionProbe.exe'
+$viewer = Join-Path $kit 'RdpNativeHost.exe'
+$trustedOwners = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+$modifyMask = [Security.AccessControl.FileSystemRights]'Write, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
+
+function Assert-ProtectedPath([string]$Path) {
+    if ((Get-Item -LiteralPath $Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw 'Protected kit paths cannot contain reparse points.'
+    }
+    $acl = Get-Acl -LiteralPath $Path
+    $sidType = [Security.Principal.SecurityIdentifier]
+    if ($acl.GetOwner($sidType).Value -notin $trustedOwners) { throw 'Protected kit ownership differs.' }
+    foreach ($rule in $acl.GetAccessRules($true, $true, $sidType)) {
+        if ($rule.AccessControlType -eq 'Allow' -and
+            -not ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -and
+            ($rule.FileSystemRights -band $modifyMask) -and $rule.IdentityReference.Value -notin $trustedOwners) {
+            throw 'An untrusted principal has write access to the protected kit.'
+        }
+    }
+}
+
+$supervisorLock = $viewerLock = $sha256 = $null
+$stage = 'protected_kit_preflight'
+$code = 1
+try {
+    if ($PSCommandPath -ine (Join-Path $kit 'Invoke-LinkedChildSessionProbe.ps1')) { throw 'Install the launcher in the protected kit.' }
+    $account = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try {
+        $principal = [Security.Principal.WindowsPrincipal]::new($account)
+        if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            throw 'The supervisor requires an existing elevated console.'
+        }
+    } finally { $account.Dispose() }
+    Assert-ProtectedPath (Split-Path (Split-Path $kit))
+    Assert-ProtectedPath (Split-Path $kit)
+    Assert-ProtectedPath $kit
+    Assert-ProtectedPath $PSCommandPath
+    Assert-ProtectedPath $supervisor
+    Assert-ProtectedPath $viewer
+    if ($ExpectedSupervisorSha256 -cnotmatch '\A[0-9a-fA-F]{64}\z' -or
+        $ExpectedViewerSha256 -cnotmatch '\A[0-9a-fA-F]{64}\z') { throw 'Both external hashes are required.' }
+
+    $stage = 'protected_kit_digest'
+    $supervisorLock = [IO.File]::OpenRead($supervisor)
+    $viewerLock = [IO.File]::OpenRead($viewer)
+    $sha256 = [Security.Cryptography.SHA256]::Create()
+    $supervisorHash = [BitConverter]::ToString($sha256.ComputeHash($supervisorLock)).Replace('-', '')
+    $viewerHash = [BitConverter]::ToString($sha256.ComputeHash($viewerLock)).Replace('-', '')
+    if ($supervisorHash -ine $ExpectedSupervisorSha256 -or $viewerHash -ine $ExpectedViewerSha256) {
+        throw 'A protected executable differs from its external hash.'
+    }
+
+    $stage = 'protected_supervisor_launch'
+    $options = @("--native-host-limited=$ExpectedSupervisorSha256,$ExpectedViewerSha256")
+    if ($ExplicitDesktopSize) { $options += '--desktop-1024x768' }
+    Push-Location -LiteralPath $kit
+    try {
+        & $supervisor $Mode $ExpectedComputerName $ExpectedMachineGuid $ExpectedMacAddress @options
+        $code = $LASTEXITCODE
+    } finally { Pop-Location }
+} catch {
+    [ordered]@{event = 'error'; stage = $stage; hresult = ('0x{0:X8}' -f $_.Exception.HResult)} | ConvertTo-Json -Compress
+} finally {
+    if ($sha256) { $sha256.Dispose() }
+    if ($viewerLock) { $viewerLock.Dispose() }
+    if ($supervisorLock) { $supervisorLock.Dispose() }
+}
+exit $code
