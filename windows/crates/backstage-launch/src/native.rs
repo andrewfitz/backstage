@@ -821,6 +821,14 @@ impl ManagedProcess {
     pub fn hook_ready(&self) -> bool {
         self.hook_ready
     }
+
+    /// Install the authorization checked just before each deferred first reveal.
+    pub fn authorize_deferred_reveal(
+        &self,
+        authority: impl Fn(Monitor) -> bool + Send + Sync + 'static,
+    ) {
+        self.tracker.authorize_deferred_reveal(authority);
+    }
     pub fn identity(&self) -> ProcessIdentity {
         self.identity
     }

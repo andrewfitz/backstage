@@ -1,6 +1,14 @@
 //! Operations implemented by the display daemon and isolated desktop helper.
 
-use std::{collections::BTreeMap, fmt, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -231,6 +239,23 @@ impl<F: Fn() -> bool + Send + Sync> Cancellation for F {
     }
 }
 
+/// The daemon publishes ownership once persistence succeeds and launch cancellation is closed.
+#[derive(Clone)]
+pub struct LaunchCommit(Arc<AtomicBool>);
+
+impl LaunchCommit {
+    pub fn pending() -> (Self, impl FnOnce()) {
+        let published = Arc::new(AtomicBool::new(false));
+        (Self(published.clone()), move || {
+            published.store(true, Ordering::Release);
+        })
+    }
+
+    pub fn is_published(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
 /// Assessment is read-only: it must never start an executable or desktop
 /// session. Launch is invoked once, on the selected backend.
 pub trait Backend: Send + Sync {
@@ -242,6 +267,7 @@ pub trait Backend: Send + Sync {
         request: &LaunchRequest,
         profile: &LaunchProfile,
         cancellation: &dyn Cancellation,
+        commit: LaunchCommit,
     ) -> BackendResult<LaunchOutcome>;
     fn execute(
         &self,

@@ -310,7 +310,8 @@ impl Daemon {
         )?;
         cancellation.check()?;
         let backend = self.backend_required(selected.mode)?;
-        let outcome = backend.launch(&request, &selected.profile, cancellation)?;
+        let (commit, publish) = backstage_backend::LaunchCommit::pending();
+        let outcome = backend.launch(&request, &selected.profile, cancellation, commit)?;
         let mut fields = outcome.result.as_object().cloned().unwrap_or_default();
         let app = outcome.app;
         let audio = str_enum(&selected.profile.audio);
@@ -336,7 +337,16 @@ impl Daemon {
                 .filter(|path| !path.is_empty())
                 .map(Into::into),
         };
-        if let Err(failure) = cancellation.check().and_then(|()| self.insert(record)) {
+        let id = record.identity;
+        let mut persisted = false;
+        let registration = cancellation.check().and_then(|()| {
+            self.insert(record)?;
+            persisted = true;
+            cancellation.check()?;
+            publish();
+            Ok(())
+        });
+        if let Err(failure) = registration {
             let cleanup = self.execute(
                 selected.mode,
                 CommandRequest {
@@ -349,7 +359,12 @@ impl Daemon {
                 &|| false,
             );
             return match cleanup {
-                Ok(result) if result_ok(&result) => Err(failure),
+                Ok(result) if result_ok(&result) => {
+                    if persisted {
+                        self.remove(id)?;
+                    }
+                    Err(failure)
+                }
                 _ => Err(BackendError::new(format!(
                     "{failure}. The backend could not clean up its launch"
                 ))),
