@@ -124,13 +124,13 @@ class DisposableDaemon:
                 f"Backstage could not verify the disposable home: {result}")
         return result
 
-    def preflight(self, status):
+    def preflight(self, status, *, prepared_task=False):
         result = self._checked_status(status)
         require(result["daemon"] is None, "a daemon already owns the new Backstage test home")
         self._task_home = result["home"]
         self._task_executable = self.cli.with_name("backstage-tray.exe").resolve(strict=True)
         self._task_suffix = daemon_task_suffix(self.home.resolve())
-        self._task("Preflight")
+        self._task("Inspect" if prepared_task else "Preflight")
         self.verified = True
 
     def remember(self):
@@ -153,12 +153,13 @@ class DisposableDaemon:
             "-HomeSuffix", self._task_suffix,
             "-SuiteHome", self._task_home, "-Executable", self._task_executable,
         )
-        expected = {"absent"} if operation == "Preflight" else {"absent", "deleted"}
+        expected = {"Preflight": {"absent"}, "Inspect": {"verified"},
+                    "Cleanup": {"absent", "deleted"}}[operation]
         require(state in expected, f"scheduled task {operation} returned unexpected evidence: {state!r}")
         if self._record_task is not None:
             self._record_task(operation=operation, state=state)
 
-    def cleanup(self, status, stop):
+    def cleanup(self, status, stop, *, keep_task=False):
         require(self.verified, "disposable daemon cleanup requires successful preflight")
         self.remember()
         if self._state.is_file() and self._checked_status(status)["daemon"] is not None:
@@ -168,7 +169,7 @@ class DisposableDaemon:
         # The daemon joins its task registration thread after serve drops daemon.json.
         eventually(lambda: all(proc.exited() for proc in self._processes.values()),
                    "disposable daemon processes and task registration to exit", timeout=15)
-        self._task("Cleanup")
+        self._task("Inspect" if keep_task else "Cleanup")
 
     def close(self):
         for proc in self._processes.values():
