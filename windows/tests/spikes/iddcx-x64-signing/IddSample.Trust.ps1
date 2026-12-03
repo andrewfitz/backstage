@@ -8,6 +8,12 @@ function Get-ExistingTrialTrustStores {
     }
 }
 
+function Add-TrialStoreCertificate {
+    param([string]$Store)
+
+    [BackstageE1.CertificateStore]::Add($Store, $certificate)
+}
+
 function Add-TrialTrust {
     param([Collections.Generic.List[string]]$AcquiredStores)
 
@@ -21,10 +27,13 @@ function Add-TrialTrust {
         if (Get-ExistingTrialTrustStores -Stores @($store)) {
             throw "The signer appeared in LocalMachine $store before import. Prepare a fresh trial signer."
         }
-        Import-Certificate -FilePath $certificatePath -CertStoreLocation "Cert:\LocalMachine\$store" -ErrorAction Stop | Out-Null
+        Add-TrialStoreCertificate -Store $store
         $AcquiredStores.Add($store)
         $state.trustedStores += $store
         Save-State
+        if (-not (Get-ExistingTrialTrustStores -Stores @($store))) {
+            throw "The trial signer was added but could not be read back in LocalMachine $store."
+        }
     }
 }
 
@@ -41,7 +50,7 @@ function Remove-TrialTrust {
             $state.trustedStores = @($state.trustedStores | Where-Object { $_ -ne $store })
             Save-State
         } catch {
-            "Remove signer $($state.thumbprint) from LocalMachine function () { [native code] }: $($_.Exception.Message)"
+            "Remove signer $($state.thumbprint) from LocalMachine ${store}: $($_.Exception.Message)"
         }
     }
 }

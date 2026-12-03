@@ -377,6 +377,7 @@ try {
             }
             $keepTrustForReinstall = $Mode -eq 'ExpiredLoad'
         } else {
+            Add-Type -Path (Join-Path $PSScriptRoot 'IddSample.CertificateStore.cs')
             Add-TrialTrust -AcquiredStores $cleanupStores
         }
         $signature = Get-AuthenticodeSignature -LiteralPath (Join-Path $packagePath "$driverName.cat")

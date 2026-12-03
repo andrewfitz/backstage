@@ -2,13 +2,13 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'IddSample.Trust.ps1')
 
-$certificatePath = 'test-signer.cer'
 function Reset-Trial {
     $script:state = [pscustomobject]@{ thumbprint = 'A' * 40; trustedStores = @() }
     $script:fake = @{
         entries = @{}
         calls = [Collections.Generic.List[string]]::new()
         failImport = $null
+        hideReadback = $null
         failPackage = $false
         recorded = @()
     }
@@ -19,16 +19,19 @@ function Reset-Trial {
 
 function Test-Path {
     param([string]$LiteralPath)
+    if ($fake.hideReadback -eq $LiteralPath -and $fake.entries.ContainsKey($LiteralPath)) {
+        $fake.hideReadback = $null
+        return $false
+    }
     $fake.entries.ContainsKey($LiteralPath)
 }
 
-function Import-Certificate {
-    [CmdletBinding()]
-    param([string]$FilePath, [string]$CertStoreLocation)
-    $store = $CertStoreLocation.Substring('Cert:\LocalMachine\'.Length)
+function Add-TrialStoreCertificate {
+    param([string]$Store)
+
     $fake.calls.Add("import $store")
     if ($store -eq $fake.failImport) { throw "Injected $store import failure." }
-    $fake.entries["$CertStoreLocation\$($state.thumbprint)"] = $true
+    $fake.entries["Cert:\LocalMachine\$store\$($state.thumbprint)"] = $true
 }
 
 function Remove-Item {
@@ -79,6 +82,16 @@ Assert-True ($rejection -match 'Injected TrustedPublisher') 'Expected a failure 
 Assert-True (($acquired -join ',') -eq 'Root') 'The failed import was recorded as acquired.'
 Assert-True ($fake.entries.Count -eq 0 -and $fake.recorded.Count -eq 0 -and $cleanupErrors.Count -eq 0) 'Rollback did not clear the first import.'
 Assert-True ($fake.calls -inotcontains "remove $publisher") 'Rollback attempted to remove the failed import.'
+
+Reset-Trial
+$fake.hideReadback = $publisher
+$rejection = $null
+try { Add-TrialTrust -AcquiredStores $acquired }
+catch { $rejection = $_.Exception.Message }
+finally { $cleanupErrors = @(Invoke-TrialCleanup -Stores $acquired) }
+Assert-True ($rejection -match 'could not be read back.*TrustedPublisher') 'Expected a failure to confirm the second import.'
+Assert-True (($acquired -join ',') -eq 'Root,TrustedPublisher') 'Successful imports must be owned before readback.'
+Assert-True ($fake.entries.Count -eq 0 -and $fake.recorded.Count -eq 0 -and $cleanupErrors.Count -eq 0) 'Rollback left a signer after readback failure.'
 
 Reset-Trial
 Add-TrialTrust -AcquiredStores $acquired

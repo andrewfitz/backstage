@@ -61,6 +61,8 @@ Collect each mode's result.json and matched frame images from its subdirectory. 
 
 The root trial records its exact instance after SetupAPI creates it and before persistent registration. Software enumeration closes its device handle before removing any disconnected entry. Both trials remove only the recorded device, verify its absence and compare the resulting console topology with the original baseline. They delete the OEM package only when its INF and stored catalog match. Signer preflight checks both certificate stores before importing anything. The trial records each import in trial.json and rolls back only those entries. Device, package and certificate cleanup are attempted independently.
 
+The x64 control stopped during signer trust when the PowerShell certificate import returned access denied. A follow-up audit opened both logical stores for read/write and found the TrustedPublisher physical certificate key absent. The trial now asks CryptoAPI to open the normal LocalMachine physical stores and add the exact public signer only if a matching entry is absent. It records each successful add before checking readback. A denied add reports the store and native error and stops before staging. Retry the control first and collect its trust, staging, frame, and cleanup results before moving on to Secure Boot. [Microsoft test certificate installation guidance](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/installing-a-test-certificate-on-a-test-computer)
+
 A successful Secure Boot trial explicitly retained for expiry keeps the staged package and public trust for the next boot. For interrupted trials or to discard retained state, run this on the same disposable guest.
 
 ~~~powershell
