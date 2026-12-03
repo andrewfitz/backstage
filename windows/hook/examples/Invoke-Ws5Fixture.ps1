@@ -45,7 +45,11 @@ foreach ($line in (Get-Content -LiteralPath $manifest)) {
     $seen[$name] = $true
 }
 if ($seen.Count -ne $expected.Count) { throw 'WS5 manifest is incomplete.' }
-Add-Type -Path (Join-Path $stage.FullName 'IddSample.Native.cs') -ReferencedAssemblies 'System.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll'
+Add-Type -AssemblyName WindowsBase, PresentationCore, System.Xaml
+$nativeReferences = @('System.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll',
+    [System.Windows.Int32Rect].Assembly.Location, [System.Windows.Media.Imaging.WmpBitmapDecoder].Assembly.Location,
+    [System.Xaml.XamlReader].Assembly.Location)
+Add-Type -Path (Join-Path $stage.FullName 'IddSample.Native.cs') -ReferencedAssemblies $nativeReferences
 $whoami = Join-Path ([Environment]::SystemDirectory) 'whoami.exe'
 $groups = @(& $whoami /groups /fo csv /nh)
 if ($LASTEXITCODE -ne 0 -or @($groups | Where-Object { $_ -match '"S-1-16-8192"' }).Count -ne 1 -or
