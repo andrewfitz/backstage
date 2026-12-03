@@ -1,3 +1,4 @@
+mod causal;
 mod coverage;
 mod guest;
 #[path = "../../src/guest_adapter.rs"]
@@ -88,10 +89,12 @@ struct Recording {
     raw: fs::File,
     name: String,
     trace: RecordingTrace,
+    marker_writer: Option<(PathBuf, String)>,
+    pre_observed: i64,
 }
 
 impl Recording {
-    fn start(exe: &Path, output: &Path, endpoint: &str) -> Result<Self> {
+    fn start(exe: &Path, output: &Path, endpoint: &str, causal: bool) -> Result<Self> {
         let name = output
             .file_name()
             .and_then(|value| value.to_str())
@@ -102,13 +105,17 @@ impl Recording {
             .create_new(true)
             .open(output)?;
         let deadline = Instant::now() + Duration::from_secs(12);
-        let mut child = OwnedChild(
-            Command::new(exe)
-                .args(["4", "440", endpoint])
-                .stdout(Stdio::piped())
-                .spawn()?,
-        );
+        let mut command = Command::new(exe);
+        command.args([if causal { "6" } else { "4" }, "440", endpoint]);
+        if causal {
+            command.arg("--causal");
+        }
+        let mut child = OwnedChild(command.stdout(Stdio::piped()).spawn()?);
         let events = ChildLines::new(child.0.stdout.take().ok_or("missing recorder stdout")?);
+        let mut trace = RecordingTrace::default();
+        if causal {
+            trace.causal = Some(causal::CausalTrace::default());
+        }
         Ok(Self {
             child,
             events,
@@ -116,7 +123,9 @@ impl Recording {
             raw_bytes: 0,
             raw,
             name,
-            trace: RecordingTrace::default(),
+            trace,
+            marker_writer: causal.then(|| (exe.to_owned(), endpoint.to_owned())),
+            pre_observed: 0,
         })
     }
 
@@ -152,6 +161,33 @@ impl Recording {
         Ok(exit)
     }
 
+    fn write_marker(&self, marker: &str) -> Result<i64> {
+        let (exe, endpoint) = self.marker_writer.as_ref().ok_or("missing marker writer")?;
+        let requested = qpc()?;
+        let mut child = OwnedChild(
+            Command::new(exe)
+                .args(["--e11-marker", endpoint, marker])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .spawn()?,
+        );
+        let pid = child.0.id();
+        while Instant::now() < self.deadline {
+            if let Some(exit) = child.0.try_wait()? {
+                emit(
+                    json!({"event":"causal_marker_writer", "recording":self.name, "marker":marker,
+                    "requested_qpc":requested, "pid":pid, "exit":exit.code()}),
+                )?;
+                if !exit.success() {
+                    return Err("endpoint marker writer exited unsuccessfully".into());
+                }
+                return Ok(requested);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Err("endpoint marker writer exceeded the recorder deadline".into())
+    }
+
     fn await_pre_roll(&mut self, frequency: i64) -> Result<i64> {
         let first = self.next_line()?.ok_or("missing recorder readiness")?;
         if !matches!(
@@ -162,6 +198,35 @@ impl Recording {
             }
         ) {
             return Err("recorder did not confirm baseline endpoint coverage".into());
+        }
+        if self.marker_writer.is_some() {
+            let requested = self.write_marker("pre")?;
+            while let Some(line) = self.next_line()? {
+                self.trace.observe(&line, frequency);
+                let trace = self.trace.causal.as_ref().ok_or("missing causal trace")?;
+                if trace.fault.is_some() || self.trace.summary.is_some() || self.trace.done {
+                    return Err(
+                        "recorder ended or reported invalid causal pre-marker evidence".into(),
+                    );
+                }
+                if trace.pre_end != 0 {
+                    if trace.pre_dequeue_before < requested {
+                        return Err(
+                            "pre-marker was acquired before its writer was requested".into()
+                        );
+                    }
+                    self.pre_observed = qpc()?;
+                    if self.child.0.try_wait()?.is_some() {
+                        return Err("recorder exited before causal stimulus authorization".into());
+                    }
+                    emit(
+                        json!({"event":"causal_pre_marker_observed", "recording":self.name,
+                        "observed_qpc":self.pre_observed, "end_frame":trace.pre_end}),
+                    )?;
+                    return Ok(self.pre_observed);
+                }
+            }
+            return Err("recorder reached EOF without a verified pre-marker".into());
         }
         while let Some(line) = self.next_line()? {
             self.trace.observe(&line, frequency);
@@ -194,6 +259,7 @@ impl Recording {
                     "event":"preroll_failed", "recording":self.name, "stimulus_sent":false,
                     "error":error.to_string(), "qpc_frequency":frequency, "packet_records":self.trace.packets,
                     "first_fault":self.trace.first_fault, "native_summary":self.trace.summary,
+                    "causal_fault":self.trace.causal.as_ref().and_then(|trace| trace.fault),
                     "recorder_done":self.trace.done,
                     "recorder_exit":joined.as_ref().ok().and_then(|exit| exit.code()),
                     "drain_error":joined.err().map(|error| error.to_string()),
@@ -204,12 +270,44 @@ impl Recording {
     }
 
     fn finish(mut self, command_qpc: i64, completed_qpc: i64, frequency: i64) -> Result<Vec<u64>> {
+        let post_requested = self
+            .marker_writer
+            .is_some()
+            .then(|| self.write_marker("post"));
         let exit = self.drain_and_join(frequency)?;
         let trace = &self.trace;
 
         let tone_windows = trace.validated_tone_windows();
         let duration_ok =
             (i128::from(completed_qpc) - i128::from(command_qpc)) * 5 >= i128::from(frequency);
+        if let Some(causal) = &trace.causal {
+            let witness = post_requested
+                .as_ref()
+                .and_then(|result| result.as_ref().ok())
+                .and_then(|requested| {
+                    if !exit.success() || !trace.done || trace.summary.is_none() || !duration_ok {
+                        return None;
+                    }
+                    causal.witness(
+                        self.pre_observed,
+                        command_qpc,
+                        completed_qpc,
+                        *requested,
+                        frequency,
+                    )
+                });
+            emit(
+                json!({"event":"experimental_causal_capture_coverage", "recording":self.name,
+                "command_qpc":command_qpc, "completed_qpc":completed_qpc, "qpc_frequency":frequency,
+                "recorder_exit":exit.code(), "recorder_done":trace.done, "packet_records":trace.packets,
+                "native_summary":trace.summary, "native_clock_fault":trace.first_fault,
+                "nonmonotonic_packet_records":trace.nonmonotonic_packets, "causal_fault":causal.fault,
+                "marker_writer_error":post_requested.as_ref().and_then(|result| result.as_ref().err()).map(ToString::to_string),
+                "witness":witness}),
+            )?;
+            let witness = witness.ok_or("no verified experimental causal sample coverage")?;
+            return Ok(vec![witness.tone_windows]);
+        }
         let covered = exit.success()
             && tone_windows.is_some()
             && trace.coverage.covers(command_qpc, completed_qpc, frequency);
@@ -349,10 +447,11 @@ fn measure(
     pid: u32,
     recorder: &Path,
     output: &Path,
+    causal: bool,
 ) -> Result<Vec<u64>> {
     sessions.assert_same_session(session)?;
     sessions.require_sole_endpoint(&session.endpoint)?;
-    let mut recording = Recording::start(recorder, output, &session.endpoint)?;
+    let mut recording = Recording::start(recorder, output, &session.endpoint, causal)?;
     let mute = session.muted()?;
     let volume = session.volume()?;
     let meter: Option<IAudioMeterInformation> = session.control.cast().ok();
@@ -386,7 +485,7 @@ fn measure(
     Ok(detections)
 }
 
-fn run(mode: &str, endpoint: &str, output: PathBuf) -> Result<()> {
+fn run(mode: &str, endpoint: &str, output: PathBuf, causal: bool) -> Result<()> {
     let controller = std::env::current_exe()?;
     let fixture = controller.with_file_name("BackstageWin32Fixture.exe");
     let recorder = controller.with_file_name("audio.exe");
@@ -408,15 +507,25 @@ fn run(mode: &str, endpoint: &str, output: PathBuf) -> Result<()> {
     let pid = fixture.0.id();
     let _ = fixture_window(pid)?;
     let qpc_frequency = sessions::qpc_frequency()?;
+    let reported_mode = if causal {
+        format!("{mode}-causal")
+    } else {
+        mode.to_owned()
+    };
     emit(
-        json!({"event": "ready", "mode": mode, "fixture_pid": pid, "endpoints": sessions.len(), "qpc_frequency": qpc_frequency}),
+        json!({"event": "ready", "mode": reported_mode, "experimental_causal": causal, "fixture_pid": pid, "endpoints": sessions.len(), "qpc_frequency": qpc_frequency}),
     )?;
 
     let notices = sessions.register(pid)?;
     if sessions.find_owned(pid)?.is_some() {
         return Err("fixture created an audio session before the first Play Tone".into());
     }
-    let mut first = Recording::start(&recorder, &output.join("first-tone.jsonl"), endpoint)?;
+    let mut first = Recording::start(
+        &recorder,
+        &output.join("first-tone.jsonl"),
+        endpoint,
+        causal,
+    )?;
     let approved = first.prepare(qpc_frequency)?;
     sessions.require_sole_endpoint(endpoint)?;
     let tone = play(pid, &first.name, qpc_frequency, approved)?;
@@ -488,6 +597,7 @@ fn run(mode: &str, endpoint: &str, output: PathBuf) -> Result<()> {
             pid,
             &recorder,
             &output.join("muted.jsonl"),
+            causal,
         )?;
         if muted.iter().any(|&count| count != 0) {
             return Err("fixture tone reached a render endpoint while session mute was set".into());
@@ -508,6 +618,7 @@ fn run(mode: &str, endpoint: &str, output: PathBuf) -> Result<()> {
             pid,
             &recorder,
             &output.join("attenuated.jsonl"),
+            causal,
         )?;
         if attenuated.iter().any(|&count| count != 0) {
             return Err(
@@ -521,6 +632,7 @@ fn run(mode: &str, endpoint: &str, output: PathBuf) -> Result<()> {
             pid,
             &recorder,
             &output.join("restored.jsonl"),
+            causal,
         )?;
         if after[endpoint_index] < 3
             || after
@@ -550,13 +662,16 @@ fn main() -> Result<()> {
             let sessions = Sessions::new()?;
             emit(json!({"event":"inventory","active_render_endpoints":sessions.endpoint_ids().collect::<Vec<_>>()}))
         }
-        [mode, name, guid, mac, endpoint, output] if mode == "levels" || mode == "race" => {
+        [mode, name, guid, mac, endpoint, output]
+            if mode == "levels" || mode == "race" || mode == "levels-causal" || mode == "race-causal" => {
             require_test_desktop()?;
             verify_pins(name, guid, mac)?;
             let approved = endpoint.to_str().ok_or("invalid approved endpoint identifier")?;
-            run(mode.to_str().unwrap(), approved, output.into())
+            let mode = mode.to_str().ok_or("invalid E11 mode")?;
+            let causal = mode.ends_with("-causal");
+            run(mode.trim_end_matches("-causal"), approved, output.into(), causal)
         }
-        _ => Err("usage: backstage-e11-audio-probe inventory GUEST MACHINE_GUID MAC\n       backstage-e11-audio-probe (levels|race) GUEST MACHINE_GUID MAC APPROVED_ENDPOINT NEW_OUTPUT_DIRECTORY".into()),
+        _ => Err("usage: backstage-e11-audio-probe inventory GUEST MACHINE_GUID MAC\n       backstage-e11-audio-probe (levels|race|levels-causal|race-causal) GUEST MACHINE_GUID MAC APPROVED_ENDPOINT NEW_OUTPUT_DIRECTORY".into()),
     }
 }
 

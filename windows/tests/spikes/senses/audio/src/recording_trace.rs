@@ -1,3 +1,4 @@
+use crate::causal::{CausalTrace, Window};
 use crate::coverage::{Coverage, TICKS_PER_SECOND};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -31,6 +32,12 @@ pub enum RecorderEvent {
         timestamp_valid: bool,
         discontinuity: bool,
     },
+    SampleWindow {
+        first_frame: u64,
+        end_frame: u64,
+        marker: u8,
+        tone: bool,
+    },
     Endpoint {
         index: usize,
         sample_frames: u64,
@@ -45,6 +52,7 @@ pub enum RecorderEvent {
 #[derive(Default)]
 pub struct RecordingTrace {
     pub coverage: Coverage,
+    pub causal: Option<CausalTrace>,
     pub first_fault: Option<Value>,
     pub packets: usize,
     pub nonmonotonic_packets: usize,
@@ -55,9 +63,17 @@ pub struct RecordingTrace {
     lines: usize,
     previous: Option<(u64, u64)>,
     previous_dequeue_after: i64,
+    dequeue_before: i64,
 }
 
 impl RecordingTrace {
+    fn reject_structure(&mut self, kind: &'static str) {
+        if let Some(causal) = &mut self.causal {
+            causal.reject(kind);
+        }
+        self.note(json!({"kind":kind, "line":self.lines}));
+    }
+
     fn note(&mut self, fault: Value) {
         if self.first_fault.is_none() {
             self.first_fault = Some(fault);
@@ -67,11 +83,11 @@ impl RecordingTrace {
     pub fn observe(&mut self, line: &str, frequency: i64) {
         self.lines += 1;
         if self.done {
-            self.note(json!({"kind":"trailing_data", "line":self.lines}));
+            self.reject_structure("trailing_data");
             return;
         }
         let Ok(event) = serde_json::from_str::<RecorderEvent>(line) else {
-            self.note(json!({"kind":"invalid_record", "line":self.lines}));
+            self.reject_structure("invalid_record");
             return;
         };
         match event {
@@ -93,6 +109,17 @@ impl RecordingTrace {
                 discontinuity,
             } if self.summary.is_none() => {
                 self.packets += 1;
+                self.dequeue_before = dequeue_qpc_before;
+                if let Some(causal) = &mut self.causal {
+                    causal.packet(
+                        position,
+                        frames,
+                        sample_rate,
+                        flags,
+                        dequeue_qpc_before,
+                        dequeue_qpc_after,
+                    );
+                }
                 let previous = self.previous.replace((position, qpc_100ns));
                 if let Some((previous_position, previous_qpc_100ns)) = previous
                     && qpc_100ns <= previous_qpc_100ns
@@ -124,6 +151,9 @@ impl RecordingTrace {
                     || timestamp_valid != (flags & TIMESTAMP_ERROR == 0)
                     || discontinuity != (flags & DATA_DISCONTINUITY != 0)
                 {
+                    if let Some(causal) = &mut self.causal {
+                        causal.reject("invalid_packet_flags");
+                    }
                     self.note(json!({"kind":"invalid_packet_flags", "packet":self.packets,
                         "flags":flags, "timestamp_valid":timestamp_valid, "discontinuity":discontinuity}));
                 }
@@ -136,6 +166,24 @@ impl RecordingTrace {
                 {
                     self.note(json!({"kind":"invalid_packet", "packet":self.packets,
                         "position":position, "qpc_100ns":qpc_100ns, "timestamp_valid":timestamp_valid}));
+                }
+            }
+            RecorderEvent::SampleWindow {
+                first_frame,
+                end_frame,
+                marker,
+                tone,
+            } if self.summary.is_none() && self.causal.is_some() => {
+                if let Some(causal) = &mut self.causal {
+                    causal.window(
+                        Window {
+                            first: first_frame,
+                            end: end_frame,
+                            marker,
+                            tone,
+                        },
+                        self.dequeue_before,
+                    );
                 }
             }
             RecorderEvent::Endpoint {
@@ -156,14 +204,17 @@ impl RecordingTrace {
                         && (discontinuities != self.coverage.discontinuities
                             || sample_frames != self.coverage.frames))
                 {
-                    self.note(json!({"kind":"invalid_endpoint_summary", "line":self.lines}));
+                    self.reject_structure("invalid_endpoint_summary");
+                }
+                if let Some(causal) = &mut self.causal {
+                    causal.summary(sample_frames, windows, tone_windows, discontinuities);
                 }
                 self.summary = Some(json!({"index":index, "sample_frames":sample_frames,
                     "windows":windows, "tone_windows":tone_windows,
                     "discontinuities":discontinuities, "peak_tone":peak_tone}));
             }
             RecorderEvent::Done => self.done = true,
-            _ => self.note(json!({"kind":"unexpected_record", "line":self.lines})),
+            _ => self.reject_structure("unexpected_record"),
         }
     }
 
@@ -250,6 +301,31 @@ mod tests {
         row["timestamp_valid"] = json!(false);
         trace.observe(&row.to_string(), FREQUENCY);
         assert_eq!(trace.first_fault.unwrap()["kind"], "invalid_packet");
+    }
+
+    #[test]
+    fn causal_sample_evidence_keeps_native_clock_diagnostics_separate() {
+        let mut trace = RecordingTrace {
+            causal: Some(CausalTrace::default()),
+            ..RecordingTrace::default()
+        };
+        trace.observe(&packet(0, 40_000_000_002), FREQUENCY);
+        trace.observe(&packet(480, 40_000_000_001), FREQUENCY);
+        trace.observe(
+            r#"{"event":"sample_window","first_frame":0,"end_frame":960,"marker":0,"tone":false}"#,
+            FREQUENCY,
+        );
+        assert_eq!(
+            trace.first_fault.as_ref().unwrap()["kind"],
+            "invalid_dequeue_qpc"
+        );
+        assert_eq!(trace.nonmonotonic_packets, 1);
+        assert!(trace.causal.as_ref().unwrap().fault.is_none());
+        trace.observe(
+            r#"{"event":"sample_window","first_frame":960,"end_frame":1920,"marker":0,"tone":false}"#,
+            FREQUENCY,
+        );
+        assert_eq!(trace.causal.unwrap().fault, Some("invalid_causal_window"));
     }
 
     #[test]

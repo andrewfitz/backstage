@@ -16,6 +16,8 @@
 
 using Microsoft::WRL::ComPtr;
 
+static constexpr std::array<unsigned, 2> markerHz{1300, 2300};
+
 enum Operation : LONG {
     startup, capture_start, silent_start, silent_fill, capture_poll, capture_read,
     capture_copy, capture_release, analyze, packet_output, capture_clock, renderer_clock,
@@ -165,7 +167,7 @@ struct Endpoint {
     ComPtr<IAudioClient> silentClient;
     ComPtr<IAudioRenderClient> silentRender;
     UINT32 silentFrames{};
-    std::vector<std::array<Bin, 3>> channels;
+    std::vector<std::array<Bin, 5>> channels;
     UINT32 framesPerWindow{};
     UINT32 sampleRate{};
     UINT32 blockAlign{};
@@ -182,6 +184,7 @@ struct Endpoint {
     unsigned long long discontinuities{};
     double peakTone{};
     bool floatingPoint{};
+    bool causal{};
 
     void initialize(IMMDevice& device, unsigned long frequency, bool pinned, bool clockAnchors) {
         check(device.Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
@@ -213,7 +216,7 @@ struct Endpoint {
         channels.resize(format->nChannels);
         for (auto& bins : channels) {
             for (size_t i = 0; i < bins.size(); ++i) {
-                const auto binFrequency = frequency - 100 + 100 * i;
+                const auto binFrequency = i < 3 ? frequency - 100 + 100 * i : markerHz[i - 3];
                 bins[i].coefficient = 2 * std::cos(2 * std::numbers::pi * binFrequency
                                                    / format->nSamplesPerSec);
             }
@@ -289,6 +292,8 @@ struct Endpoint {
         if (floatingPoint) {
             float value;
             std::memcpy(&value, data, sizeof(value));
+            if (causal && !std::isfinite(value))
+                throw std::runtime_error("non-finite sample in causal capture");
             return std::isfinite(value) ? value : 0.0;
         }
         // PCM valid bits are left-aligned within their sample container.
@@ -309,7 +314,7 @@ struct Endpoint {
         windowFrames = 0;
     }
 
-    void record(const BYTE* data, UINT32 frames, DWORD flags) {
+    void record(const BYTE* data, UINT32 frames, DWORD flags, UINT64 position) {
         if (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) {
             ++discontinuities;
             resetWindow();
@@ -319,8 +324,8 @@ struct Endpoint {
         for (UINT32 frame = 0; frame < frames; ++frame) {
             for (auto& bins : channels) {
                 const double value = silent ? 0.0 : sample(data);
-                for (auto& bin : bins) {
-                    bin.add(value);
+                for (size_t i = 0; i < (causal ? bins.size() : 3); ++i) {
+                    bins[i].add(value);
                 }
                 if (!silent) {
                     data += bytesPerSample;
@@ -328,12 +333,25 @@ struct Endpoint {
             }
             if (++windowFrames == framesPerWindow) {
                 bool detected = false;
+                unsigned marker = 0;
                 for (const auto& bins : channels) {
                     const auto tone = bins[1].amplitude(windowFrames);
                     const auto neighbor = std::max(bins[0].amplitude(windowFrames),
                                                    bins[2].amplitude(windowFrames));
                     detected |= tone >= 0.02 && tone >= 4 * neighbor;
                     peakTone = std::max(peakTone, tone);
+                    if (causal) {
+                        const auto a = bins[3].amplitude(windowFrames);
+                        const auto b = bins[4].amplitude(windowFrames);
+                        if (a >= 0.04 && a >= 6 * b) marker |= 1;
+                        if (b >= 0.04 && b >= 6 * a) marker |= 2;
+                    }
+                }
+                if (causal) {
+                    const auto end = position + frame + 1;
+                    std::printf("{\"event\":\"sample_window\",\"first_frame\":%llu,"
+                                "\"end_frame\":%llu,\"marker\":%u,\"tone\":%s}\n",
+                                end - windowFrames, end, marker, detected ? "true" : "false");
                 }
                 toneWindows += detected;
                 ++windows;
@@ -379,7 +397,8 @@ struct Endpoint {
             if (status != S_OK) throw std::runtime_error("unexpected loopback success status");
             const bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
             const auto bytes = static_cast<UINT64>(frames) * blockAlign;
-            if (!frames || bytes > packetCopy.size() || (!silent && !data)) {
+            if (!frames || bytes > packetCopy.size() || (!silent && !data)
+                || (traceCoverage && position > UINT64_MAX - frames)) {
                 mark(capture_release);
                 check(capture->ReleaseBuffer(0), "release unread malformed packet");
                 throw std::runtime_error("invalid loopback buffer shape");
@@ -390,8 +409,6 @@ struct Endpoint {
             }
             mark(capture_release);
             check(capture->ReleaseBuffer(frames), "release loopback packet");
-            mark(analyze);
-            record(packetCopy.data(), frames, flags);
             if (traceCoverage) {
                 mark(packet_output);
                 std::printf("{\"event\":\"packet\",\"position\":%llu,\"qpc_100ns\":%llu,"
@@ -403,21 +420,121 @@ struct Endpoint {
                             (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) ? "true" : "false");
                 ++packetsDrained;
             }
+            mark(analyze);
+            record(packetCopy.data(), frames, flags, position);
             mark(capture_poll);
             check(capture->GetNextPacketSize(&pending), "get loopback packet size");
         }
     }
 };
 
+static ComPtr<IMMDeviceCollection> renderEndpoints() {
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    check(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                           IID_PPV_ARGS(&enumerator)), "create endpoint enumerator");
+    ComPtr<IMMDeviceCollection> collection;
+    check(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &collection),
+          "enumerate render endpoints");
+    return collection;
+}
+
+static void requireEndpoint(IMMDevice& endpoint, const wchar_t* expected) {
+    LPWSTR id = nullptr;
+    check(endpoint.GetId(&id), "read render endpoint identity");
+    const bool matches = id && std::wcscmp(id, expected) == 0;
+    CoTaskMemFree(id);
+    if (!matches) throw std::runtime_error("active render endpoint differs from the approved route");
+}
+
+static void writeMarker(const wchar_t* route, const wchar_t* sequence) {
+    const std::wstring_view code(sequence);
+    if (code != L"pre" && code != L"post") throw std::runtime_error("invalid marker sequence");
+    Apartment apartment;
+    const auto collection = renderEndpoints();
+    UINT count = 0;
+    check(collection->GetCount(&count), "count marker render endpoints");
+    if (count != 1) throw std::runtime_error("marker requires a sole active render endpoint");
+    ComPtr<IMMDevice> endpoint;
+    check(collection->Item(0, &endpoint), "get marker render endpoint");
+    requireEndpoint(*endpoint.Get(), route);
+    ComPtr<IAudioClient> client;
+    check(endpoint->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                             reinterpret_cast<void**>(client.GetAddressOf())), "activate marker writer");
+    WAVEFORMATEX* raw = nullptr;
+    check(client->GetMixFormat(&raw), "get marker mix format");
+    const std::unique_ptr<WAVEFORMATEX, decltype(&CoTaskMemFree)> format(raw, CoTaskMemFree);
+    const auto extended = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(format.get());
+    const bool floating = format->wFormatTag == WAVE_FORMAT_IEEE_FLOAT
+        || (format->wFormatTag == WAVE_FORMAT_EXTENSIBLE
+            && format->cbSize >= sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX)
+            && extended->SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT);
+    const auto rate = format->nSamplesPerSec;
+    if (!floating || format->wBitsPerSample != 32 || !format->nChannels
+        || format->nBlockAlign != format->nChannels * sizeof(float)
+        || rate < 8000 || rate > 192000 || rate % 50)
+        throw std::runtime_error("marker writer requires an aligned float mix format");
+    check(client->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1000000, 0,
+                             format.get(), nullptr), "initialize endpoint marker writer");
+    ComPtr<IAudioRenderClient> renderer;
+    check(client->GetService(IID_PPV_ARGS(&renderer)), "get endpoint marker renderer");
+    UINT32 capacity = 0;
+    check(client->GetBufferSize(&capacity), "get endpoint marker capacity");
+    if (!capacity) throw std::runtime_error("empty marker buffer");
+    // A silent lead, three 100 ms symbols, and a 60 ms silent tail.
+    const UINT32 symbol = rate / 10;
+    const UINT32 fade = rate / 500;
+    const UINT32 total = 4 * symbol + 3 * (rate / 50);
+    const auto began = GetTickCount64();
+    bool started = false;
+    for (UINT32 submitted = 0;;) {
+        if (elapsed(began) >= 2000) throw std::runtime_error("endpoint marker timed out");
+        UINT32 padding = 0;
+        check(client->GetCurrentPadding(&padding), "get marker render padding");
+        if (padding > capacity) throw std::runtime_error("invalid marker render padding");
+        if (submitted == total && !padding) break;
+        const auto frames = std::min(total - submitted, capacity - padding);
+        if (frames) {
+            BYTE* data = nullptr;
+            check(renderer->GetBuffer(frames, &data), "get marker render buffer");
+            for (UINT32 i = 0; i < frames; ++i) {
+                const auto frame = submitted + i;
+                const auto section = frame / symbol;
+                const auto offset = frame % symbol;
+                const auto hz = markerHz[((code == L"post") + section + 1) % 2];
+                const auto edge = std::min({fade, offset, symbol - 1 - offset});
+                const float sample = section >= 1 && section <= 3
+                    ? static_cast<float>(0.20 * edge / fade
+                        * std::sin(2 * std::numbers::pi * hz * offset / rate))
+                    : 0.0f;
+                for (UINT16 channel = 0; channel < format->nChannels; ++channel) {
+                    std::memcpy(data, &sample, sizeof(sample));
+                    data += sizeof(sample);
+                }
+            }
+            check(renderer->ReleaseBuffer(frames, 0), "submit endpoint marker frames");
+            submitted += frames;
+            if (!started) {
+                check(client->Start(), "start marker playback");
+                started = true;
+            }
+        }
+        Sleep(2);
+    }
+    check(client->Stop(), "stop marker playback");
+}
+
 int wmain(int argc, wchar_t** argv) {
     try {
+        if (argc == 4 && std::wcscmp(argv[1], L"--e11-marker") == 0) {
+            writeMarker(argv[2], argv[3]);
+            return 0;
+        }
         const bool pinned = argc >= 4;
         const bool clockAnchors = argc == 5 && std::wcscmp(argv[4], L"--clock-anchors") == 0;
-        if (argc < 3 || (argc > 4 && !clockAnchors)) {
-            throw std::runtime_error("usage: audio SECONDS FIXTURE_TONE_HZ [SOLE_RENDER_ENDPOINT_ID [--clock-anchors]]");
+        const bool causal = argc == 5 && std::wcscmp(argv[4], L"--causal") == 0;
+        if (argc < 3 || (argc > 4 && !clockAnchors && !causal)) {
+            throw std::runtime_error("usage: audio SECONDS FIXTURE_TONE_HZ [SOLE_RENDER_ENDPOINT_ID [--clock-anchors|--causal]]");
         }
-        // Keep the Ready row buffered until the first independent clock
-        // brackets have been sampled. The controller may dispatch on Ready.
         if (pinned && std::setvbuf(stdout, nullptr, _IOFBF, 8192) != 0) {
             throw std::runtime_error("could not buffer initial E11 clock evidence");
         }
@@ -429,12 +546,7 @@ int wmain(int argc, wchar_t** argv) {
         const auto duration = number(argv[1], 1, 600) * 1000;
         const auto frequency = number(argv[2], 300, 8000);
         Apartment apartment;
-        ComPtr<IMMDeviceEnumerator> enumerator;
-        check(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                               IID_PPV_ARGS(&enumerator)), "create endpoint enumerator");
-        ComPtr<IMMDeviceCollection> collection;
-        check(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &collection),
-              "enumerate render endpoints");
+        const auto collection = renderEndpoints();
         UINT count = 0;
         check(collection->GetCount(&count), "count render endpoints");
         if (!count) {
@@ -447,15 +559,8 @@ int wmain(int argc, wchar_t** argv) {
         for (UINT index = 0; index < count; ++index) {
             ComPtr<IMMDevice> device;
             check(collection->Item(index, &device), "get render endpoint");
-            if (pinned) {
-                LPWSTR id = nullptr;
-                check(device->GetId(&id), "read render endpoint identity");
-                const bool matches = id && std::wcscmp(id, argv[3]) == 0;
-                CoTaskMemFree(id);
-                if (!matches) {
-                    throw std::runtime_error("active render endpoint identity differs from the approved route");
-                }
-            }
+            if (pinned) requireEndpoint(*device.Get(), argv[3]);
+            endpoints[index].causal = causal;
             endpoints[index].initialize(*device.Get(), frequency, pinned, clockAnchors);
         }
         for (auto& endpoint : endpoints) {
