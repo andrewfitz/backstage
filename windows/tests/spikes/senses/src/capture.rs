@@ -27,7 +27,7 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, factory};
 
-use crate::capture_baseline::{Sample, Stability};
+use crate::capture_baseline::{Sample, Stability, same_fixture_after_gate};
 use crate::capture_worker::{
     Transcript, approved_case_shape, approved_covered_case, approved_framework_case,
 };
@@ -43,7 +43,11 @@ const TRACE_RESULTS: &str = r"C:\BackstageE0\senses-wgc-trace-results";
 const FRAMEWORK_KIT: &str = r"C:\Program Files\BackstageSensesFrameworks";
 const FRAMEWORK_RESULTS: &str = r"C:\BackstageE0\senses-framework-results";
 
-pub struct LiveTrace(PathBuf, &'static str);
+pub struct LiveTrace {
+    gate: PathBuf,
+    filename: &'static str,
+    verify_electron_tree: bool,
+}
 
 impl LiveTrace {
     pub fn prove_framework(
@@ -60,7 +64,8 @@ impl LiveTrace {
             .and_then(Path::parent)
             .context("witnessed framework capture requires a fresh case")?;
         ensure!(
-            desktop::same_path(&probe, &kit.join("senses-framework-capture-probe.exe"))
+            (desktop::same_path(&probe, &kit.join("senses-framework-capture-probe.exe"))
+                || desktop::same_path(&probe, &kit.join("senses-framework-ancestry-probe.exe")))
                 && approved_framework_case(gate, profile, source)
                 && run
                     .parent()
@@ -103,7 +108,11 @@ impl LiveTrace {
         ] {
             desktop::ordinary_path(path)?;
         }
-        Ok(Self(gate.to_path_buf(), "capture-worker.jsonl"))
+        Ok(Self {
+            gate: gate.to_path_buf(),
+            filename: "capture-worker.jsonl",
+            verify_electron_tree: profile == "electron",
+        })
     }
 
     pub fn prove(fixture: &Path, gate: &Path, refresh: bool) -> Result<Self> {
@@ -128,19 +137,23 @@ impl LiveTrace {
         for path in [&running, fixture, case] {
             desktop::ordinary_path(path)?;
         }
-        Ok(Self(gate.to_path_buf(), "wgc-worker.jsonl"))
+        Ok(Self {
+            gate: gate.to_path_buf(),
+            filename: "wgc-worker.jsonl",
+            verify_electron_tree: false,
+        })
     }
 
     fn create(&self) -> Result<File> {
-        desktop::ordinary_path(&self.0)?;
-        ensure!(self.0.is_file(), "durable trace gate is not a file");
+        desktop::ordinary_path(&self.gate)?;
+        ensure!(self.gate.is_file(), "durable trace gate is not a file");
         OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
             .share_mode(FILE_SHARE_READ.0)
             .custom_flags(FILE_FLAG_WRITE_THROUGH.0)
-            .open(self.0.with_file_name(self.1))
+            .open(self.gate.with_file_name(self.filename))
             .context("create the fresh write-through capture worker trace")
     }
 }
@@ -186,7 +199,11 @@ impl CoveredGates {
                 done,
                 repaint,
             },
-            LiveTrace(go.to_path_buf(), "capture-worker.jsonl"),
+            LiveTrace {
+                gate: go.to_path_buf(),
+                filename: "capture-worker.jsonl",
+                verify_electron_tree: false,
+            },
         ))
     }
 }
@@ -599,6 +616,7 @@ struct BaselineObservation {
     center_on_monitor: bool,
     center_hit: HWND,
     center_pid: u32,
+    center_in_fixture_tree: bool,
     foreground: HWND,
 }
 
@@ -617,6 +635,10 @@ impl BaselineObservation {
         let center_hit = center
             .map(|point| unsafe { WindowFromPoint(point) })
             .unwrap_or_default();
+        let center_pid = desktop::window_pid(center_hit);
+        let center_in_fixture_tree = !center_hit.is_invalid()
+            && center_pid == fixture.pid
+            && (center_hit == window || unsafe { IsChild(window, center_hit) }.as_bool());
         let mut cloaked = 0_u32;
         let cloak_known = unsafe {
             DwmGetWindowAttribute(
@@ -638,7 +660,8 @@ impl BaselineObservation {
             center,
             center_on_monitor,
             center_hit,
-            center_pid: desktop::window_pid(center_hit),
+            center_pid,
+            center_in_fixture_tree,
             foreground: unsafe { GetForegroundWindow() },
         }
     }
@@ -672,6 +695,7 @@ impl BaselineObservation {
             "centerOnMonitor": self.center_on_monitor,
             "centerHit": self.center_hit.0.addr(),
             "centerPid": self.center_pid,
+            "centerInFixtureTree": self.center_in_fixture_tree,
             "foreground": self.foreground.0.addr(),
             "foregroundPid": desktop::window_pid(self.foreground),
         })
@@ -785,8 +809,26 @@ pub fn run(
 
     desktop::wait_for_evidence(gate)?;
     let current = BaselineObservation::read(fixture, window);
+    let at_ready = baseline.positive(fixture);
+    let after_gate = current.positive(fixture);
+    let same_target = if trace
+        .as_ref()
+        .is_some_and(|trace| trace.verify_electron_tree)
+    {
+        let verified = same_fixture_after_gate(
+            at_ready,
+            after_gate,
+            baseline.center_in_fixture_tree,
+            current.center_in_fixture_tree,
+        );
+        emit(json!({"event":"post-gate-fixture-tree","verified":verified,
+            "ready":baseline.diagnostic(),"current":current.diagnostic()}))?;
+        verified
+    } else {
+        at_ready == after_gate
+    };
     ensure!(
-        current.positive(fixture) == baseline.positive(fixture),
+        same_target,
         "fixture changed after capture setup: {}",
         current.diagnostic()
     );

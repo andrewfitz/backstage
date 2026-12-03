@@ -7,6 +7,18 @@ pub struct Sample {
     pub center_hit: usize,
 }
 
+pub fn same_fixture_after_gate(
+    ready: Option<Sample>,
+    current: Option<Sample>,
+    ready_hit_in_fixture: bool,
+    current_hit_in_fixture: bool,
+) -> bool {
+    ready_hit_in_fixture
+        && current_hit_in_fixture
+        && matches!((ready, current), (Some(ready), Some(current))
+        if ready.window == current.window && ready.bounds == current.bounds)
+}
+
 #[derive(Default)]
 pub struct Stability(Option<(Sample, Duration, usize)>);
 
@@ -74,5 +86,56 @@ mod tests {
             assert!(!stable.observe(Duration::from_millis(235), Some(FIXTURE)));
             assert!(stable.observe(Duration::from_millis(310), Some(FIXTURE)));
         }
+    }
+
+    #[test]
+    fn a_proven_child_hit_can_change_at_the_framework_gate() {
+        let paint_ready = Sample {
+            center_hit: 3,
+            ..FIXTURE
+        };
+        assert!(same_fixture_after_gate(
+            Some(FIXTURE),
+            Some(paint_ready),
+            true,
+            true
+        ));
+        assert!(!same_fixture_after_gate(
+            Some(FIXTURE),
+            Some(paint_ready),
+            true,
+            false
+        ));
+        assert!(!same_fixture_after_gate(
+            Some(FIXTURE),
+            Some(paint_ready),
+            false,
+            true
+        ));
+        assert!(!same_fixture_after_gate(Some(FIXTURE), None, true, false));
+        assert!(!same_fixture_after_gate(
+            None,
+            Some(paint_ready),
+            false,
+            true
+        ));
+        assert!(!same_fixture_after_gate(
+            Some(FIXTURE),
+            Some(Sample {
+                window: 3,
+                ..paint_ready
+            }),
+            true,
+            true,
+        ));
+        assert!(!same_fixture_after_gate(
+            Some(FIXTURE),
+            Some(Sample {
+                bounds: [1, 0, 101, 100],
+                ..paint_ready
+            }),
+            true,
+            true,
+        ));
     }
 }
