@@ -30,6 +30,7 @@ use windows::core::{Interface, factory};
 use crate::capture_baseline::{Sample, Stability, same_fixture_after_gate};
 use crate::capture_worker::{
     Transcript, approved_case_shape, approved_covered_case, approved_framework_case,
+    approved_toolkit_wgc_case, toolkit_wgc_executable,
 };
 use crate::desktop::{self, FOREIGN_RGB, emit, wait};
 
@@ -46,7 +47,7 @@ const FRAMEWORK_RESULTS: &str = r"C:\BackstageE0\senses-framework-results";
 pub struct LiveTrace {
     gate: PathBuf,
     filename: &'static str,
-    verify_electron_tree: bool,
+    verify_framework_tree: bool,
 }
 
 impl LiveTrace {
@@ -59,14 +60,20 @@ impl LiveTrace {
     ) -> Result<Self> {
         let kit = Path::new(FRAMEWORK_KIT);
         let probe = std::env::current_exe()?;
+        let toolkit_wgc = desktop::same_path(&probe, &kit.join("senses-toolkit-wgc-probe.exe"));
+        let approved_case = if toolkit_wgc {
+            approved_toolkit_wgc_case(gate, profile, source)
+        } else {
+            (desktop::same_path(&probe, &kit.join("senses-framework-capture-probe.exe"))
+                || desktop::same_path(&probe, &kit.join("senses-framework-ancestry-probe.exe")))
+                && approved_framework_case(gate, profile, source)
+        };
         let run = gate
             .parent()
             .and_then(Path::parent)
             .context("witnessed framework capture requires a fresh case")?;
         ensure!(
-            (desktop::same_path(&probe, &kit.join("senses-framework-capture-probe.exe"))
-                || desktop::same_path(&probe, &kit.join("senses-framework-ancestry-probe.exe")))
-                && approved_framework_case(gate, profile, source)
+            approved_case
                 && run
                     .parent()
                     .is_some_and(|root| { desktop::same_path(root, Path::new(FRAMEWORK_RESULTS)) }),
@@ -95,10 +102,14 @@ impl LiveTrace {
             desktop::ordinary_path(&temp_dir)?;
             desktop::ordinary_path(&app)?;
         } else {
+            let entry = if toolkit_wgc {
+                toolkit_wgc_executable(profile).context("unrecognized toolkit WGC fixture")?
+            } else {
+                "BackstageWpfFixture.exe"
+            };
             ensure!(
-                desktop::same_path(fixture, &fixture_dir.join("BackstageWpfFixture.exe"))
-                    && arguments.is_empty(),
-                "WPF launch differs from the pinned fixture case"
+                desktop::same_path(fixture, &fixture_dir.join(entry)) && arguments.is_empty(),
+                "framework launch differs from the pinned fixture case"
             );
         }
         for path in [
@@ -111,7 +122,7 @@ impl LiveTrace {
         Ok(Self {
             gate: gate.to_path_buf(),
             filename: "capture-worker.jsonl",
-            verify_electron_tree: profile == "electron",
+            verify_framework_tree: profile == "electron" || toolkit_wgc,
         })
     }
 
@@ -140,7 +151,7 @@ impl LiveTrace {
         Ok(Self {
             gate: gate.to_path_buf(),
             filename: "wgc-worker.jsonl",
-            verify_electron_tree: false,
+            verify_framework_tree: false,
         })
     }
 
@@ -202,7 +213,7 @@ impl CoveredGates {
             LiveTrace {
                 gate: go.to_path_buf(),
                 filename: "capture-worker.jsonl",
-                verify_electron_tree: false,
+                verify_framework_tree: false,
             },
         ))
     }
@@ -902,7 +913,7 @@ pub fn run(
     let after_gate = current.positive(fixture, secure);
     let same_target = if trace
         .as_ref()
-        .is_some_and(|trace| trace.verify_electron_tree)
+        .is_some_and(|trace| trace.verify_framework_tree)
     {
         let verified = same_fixture_after_gate(
             at_ready,

@@ -25,6 +25,21 @@ pub fn approved_framework_case(go: &Path, profile: &str, source: &str) -> bool {
         && case_shape(go, &format!("{profile}-{source}-witnessed"))
 }
 
+pub fn toolkit_wgc_executable(profile: &str) -> Option<&'static str> {
+    match profile {
+        "qt-widgets" => Some("backstage_qt_widgets.exe"),
+        "qt-quick" => Some("backstage_qt_quick.exe"),
+        "flutter" => Some("backstage_flutter.exe"),
+        _ => None,
+    }
+}
+
+pub fn approved_toolkit_wgc_case(go: &Path, profile: &str, source: &str) -> bool {
+    toolkit_wgc_executable(profile).is_some()
+        && source == "wgc"
+        && case_shape(go, &format!("{profile}-wgc-witnessed"))
+}
+
 fn case_shape(go: &Path, case: &str) -> bool {
     go.file_name().is_some_and(|name| name == "go")
         && go
@@ -128,6 +143,36 @@ mod tests {
             "wpf",
             "wgc"
         ));
+    }
+
+    #[test]
+    fn toolkit_wgc_cases_are_exact_and_separate_from_other_framework_traces() {
+        let run = Path::new("results").join("run-0123456789abcdef0123456789abcdef");
+        for (profile, executable) in [
+            ("qt-widgets", "backstage_qt_widgets.exe"),
+            ("qt-quick", "backstage_qt_quick.exe"),
+            ("flutter", "backstage_flutter.exe"),
+        ] {
+            let gate = run.join(format!("{profile}-wgc-witnessed")).join("go");
+            assert_eq!(toolkit_wgc_executable(profile), Some(executable));
+            assert!(approved_toolkit_wgc_case(&gate, profile, "wgc"));
+            assert!(!approved_toolkit_wgc_case(&gate, profile, "printwindow"));
+            assert!(!approved_toolkit_wgc_case(&gate, "electron", "wgc"));
+            assert!(!approved_toolkit_wgc_case(&gate, "wpf", "wgc"));
+            assert!(!approved_toolkit_wgc_case(
+                &gate.with_file_name("done"),
+                profile,
+                "wgc"
+            ));
+            assert!(!approved_framework_case(&gate, profile, "wgc"));
+        }
+        let qt_quick_gate = run.join("qt-quick-wgc-witnessed").join("go");
+        assert!(!approved_toolkit_wgc_case(
+            &qt_quick_gate,
+            "qt-widgets",
+            "wgc"
+        ));
+        assert!(!approved_toolkit_wgc_case(&qt_quick_gate, "flutter", "wgc"));
     }
 
     #[test]
