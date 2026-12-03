@@ -103,6 +103,23 @@ mod native {
         Config::active()?.snapshot()
     }
 
+    fn report_two_home_topology(phase: &str) -> Result<()> {
+        let active = match snapshot() {
+            Ok(snapshot) => json!({"snapshot":snapshot}),
+            Err(error) => json!({"error":format!("{error:#}")}),
+        };
+        // The saved query is independent of the active query. Its result
+        // belongs to the set of connected monitors at the time of that query.
+        let saved = match Config::saved().and_then(|config| config.snapshot()) {
+            Ok(snapshot) => json!({"snapshot":snapshot}),
+            Err(error) => json!({"error":format!("{error:#}")}),
+        };
+        emit(
+            "production-two-home-topology",
+            json!({"phase":phase,"active":active,"saved":saved}),
+        )
+    }
+
     fn all_free(inspector: &DriverDevice) -> Result<bool> {
         Ok(inspector.state()?.slots.iter().all(|slot| slot.is_free()))
     }
@@ -297,6 +314,7 @@ mod native {
                 "The primary layout changed before additional-home PLUG"
             );
             report_targets(driver, slot, other_slot, "before-additional", &mut None)?;
+            report_two_home_topology("before-additional")?;
             let baseline = self.other_topology.capture_baseline(driver)?;
             let other = self
                 .other
@@ -359,6 +377,7 @@ mod native {
                 anyhow::bail!("The verified two-home CCD layout has not stabilized")
             })
             .context("Wait for both homes' distinct CCD desktops")?;
+            report_two_home_topology("additional-arrived")?;
             let primary_bounds = both.bounds(slot);
             ensure!(
                 primary_bounds == placed.bounds(slot),
@@ -380,6 +399,7 @@ mod native {
                     && checked_layout(&self.topology, driver, slot)?.bounds(slot) == primary_bounds,
                 "Additional-home placement changed the primary display"
             );
+            report_two_home_topology("additional-placed")?;
             measure_mode(&other_layout, driver, other_slot, self.mode)?;
             self.check_originals()?;
             self.other
@@ -405,6 +425,22 @@ mod native {
                 ensure!(
                     snapshot()?.paths.len() == self.initial.paths.len() + 1,
                     "Additional desktop is still active"
+                );
+                Ok(())
+            })?;
+            report_two_home_topology("additional-departed")?;
+            wait_until(DISPLAY_WAIT, || {
+                ensure!(
+                    checked_layout(&self.topology, driver, slot)? == placed,
+                    "Unplugging the additional display changed the primary layout"
+                );
+                ensure!(
+                    self.primary
+                        .as_ref()
+                        .context("Missing primary handle")?
+                        .owned_mode(u32::from(slot))?
+                        == Some(self.mode),
+                    "Unplugging the additional display changed primary ownership"
                 );
                 self.check_originals()
             })?;
