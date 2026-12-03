@@ -20,6 +20,45 @@ struct Bstr {
     Bstr& operator=(const Bstr&) = delete;
 };
 
+struct Value {
+    VARIANT data;
+    Value() { VariantInit(&data); }
+    ~Value() { VariantClear(&data); }
+    Value(const Value&) = delete;
+    Value& operator=(const Value&) = delete;
+};
+
+inline HRESULT invoke(IDispatch* object, const wchar_t* name, WORD flags, VARIANT* value = nullptr) {
+    LPOLESTR member = const_cast<LPOLESTR>(name);
+    DISPID id = DISPID_UNKNOWN;
+    HRESULT hr = object->GetIDsOfNames(IID_NULL, &member, 1, LOCALE_USER_DEFAULT, &id);
+    if (FAILED(hr)) return hr;
+    const bool put = flags == DISPATCH_PROPERTYPUT;
+    DISPID propertyPut = DISPID_PROPERTYPUT;
+    DISPPARAMS args = {put ? value : nullptr, put ? &propertyPut : nullptr, put ? 1u : 0u, put ? 1u : 0u};
+    return object->Invoke(id, IID_NULL, LOCALE_USER_DEFAULT, flags, &args, put ? nullptr : value, nullptr, nullptr);
+}
+
+inline constexpr wchar_t credSspSupport[] = L"EnableCredSspSupport";
+
+inline HRESULT read_credssp(IDispatch* advanced, bool& enabled) {
+    Value current;
+    const HRESULT hr = invoke(advanced, credSspSupport, DISPATCH_PROPERTYGET, &current.data);
+    if (FAILED(hr)) return hr;
+    if (current.data.vt != VT_BOOL) return DISP_E_TYPEMISMATCH;
+    if (current.data.boolVal != VARIANT_FALSE && current.data.boolVal != VARIANT_TRUE)
+        return DISP_E_TYPEMISMATCH;
+    enabled = current.data.boolVal == VARIANT_TRUE;
+    return S_OK;
+}
+
+inline HRESULT enable_credssp(IDispatch* advanced) {
+    Value value;
+    value.data.vt = VT_BOOL;
+    value.data.boolVal = VARIANT_TRUE;
+    return invoke(advanced, credSspSupport, DISPATCH_PROPERTYPUT, &value.data);
+}
+
 struct ExceptionInfo {
     EXCEPINFO value{};
     ~ExceptionInfo() {

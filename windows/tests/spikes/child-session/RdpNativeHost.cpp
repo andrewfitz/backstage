@@ -184,24 +184,8 @@ struct ExtendedSettings : IUnknown {
     virtual HRESULT STDMETHODCALLTYPE GetProperty(BSTR name, VARIANT* value) = 0;
 };
 
-struct Value {
-    VARIANT data;
-    Value() { VariantInit(&data); }
-    ~Value() { VariantClear(&data); }
-    Value(const Value&) = delete;
-    Value& operator=(const Value&) = delete;
-};
-
-HRESULT invoke(IDispatch* object, const wchar_t* name, WORD flags, VARIANT* value = nullptr) {
-    LPOLESTR member = const_cast<LPOLESTR>(name);
-    DISPID id = DISPID_UNKNOWN;
-    HRESULT hr = object->GetIDsOfNames(IID_NULL, &member, 1, LOCALE_USER_DEFAULT, &id);
-    if (FAILED(hr)) return hr;
-    const bool put = flags == DISPATCH_PROPERTYPUT;
-    DISPID propertyPut = DISPID_PROPERTYPUT;
-    DISPPARAMS args = {put ? value : nullptr, put ? &propertyPut : nullptr, put ? 1u : 0u, put ? 1u : 0u};
-    return object->Invoke(id, IID_NULL, LOCALE_USER_DEFAULT, flags, &args, put ? nullptr : value, nullptr, nullptr);
-}
+using rdp_diagnostics::Value;
+using rdp_diagnostics::invoke;
 
 HRESULT set_extended(ExtendedSettings* settings, const wchar_t* name, bool verify) {
     rdp_diagnostics::Bstr property;
@@ -266,6 +250,15 @@ HRESULT get_advanced_settings(IDispatch* client, Value& advanced) {
     const HRESULT hr = invoke(client, L"AdvancedSettings9", DISPATCH_PROPERTYGET, &advanced.data);
     if (FAILED(hr)) return hr;
     return advanced.data.vt == VT_DISPATCH && advanced.data.pdispVal ? S_OK : E_NOINTERFACE;
+}
+
+HRESULT report_credssp(IDispatch* advanced, bool required) {
+    bool enabled = false;
+    const HRESULT hr = rdp_diagnostics::read_credssp(advanced, enabled);
+    if (FAILED(hr)) return hr;
+    std::printf("{\"event\":\"native_control_property\",\"name\":\"EnableCredSspSupport\","
+                "\"value\":%s}\n", enabled ? "true" : "false");
+    return required && !enabled ? E_UNEXPECTED : S_OK;
 }
 
 HRESULT read_integer(IDispatch* object, const wchar_t* name, LONG& number) {
@@ -354,6 +347,11 @@ bool verify_preconnect(HWND host, HWND control, IDispatch* client) {
            }));
     if (!verified) return false;
     report_client_geometry(host, control, client);
+    if (FAILED(step("native_preconnect_EnableCredSspSupport", [&] {
+            Value advanced;
+            const HRESULT hr = get_advanced_settings(client, advanced);
+            return FAILED(hr) ? hr : report_credssp(advanced.data.pdispVal, true);
+        }))) return false;
     return SUCCEEDED(step("native_preconnect_wts", check_wts_before_connect));
 }
 
@@ -379,6 +377,10 @@ bool configure(IDispatch* client) {
     Value advanced;
     if (FAILED(step("native_get_AdvancedSettings9", [&] { return get_advanced_settings(client, advanced); }))) return false;
     IDispatch* properties = advanced.data.pdispVal;
+    if (FAILED(step("native_initial_EnableCredSspSupport", [&] { return report_credssp(properties, false); })) ||
+        FAILED(step("native_set_EnableCredSspSupport", [&] { return rdp_diagnostics::enable_credssp(properties); })) ||
+        FAILED(step("native_verify_EnableCredSspSupport", [&] { return report_credssp(properties, true); })))
+        return false;
 
     Value audio;
     audio.data.vt = VT_UI4;
@@ -590,6 +592,11 @@ bool read_or_connect(HWND window, HWND child, IOleObject* control) {
     if (FAILED(dispatchHr) || (explicitDesktopSize && !set_explicit_desktop_size(client.get()))) return false;
     if (!connecting) {
         report_client_geometry(window, child, client.get());
+        step("native_read_EnableCredSspSupport", [&] {
+            Value advanced;
+            const HRESULT hr = get_advanced_settings(client.get(), advanced);
+            return FAILED(hr) ? hr : report_credssp(advanced.data.pdispVal, false);
+        });
         return true;
     }
     if (!configure(client.get())) return false;

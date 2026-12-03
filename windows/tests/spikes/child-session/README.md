@@ -131,6 +131,33 @@ The current native host reports the host and contained control's client dimensio
 
 Append `--desktop-1024x768` after `--native-host`, or use `-ExplicitDesktopSize` with `-NativeHost` in the PowerShell wrapper, for a separate size experiment. The host logs `native_desktop_size_opt_in` before setting both documented desktop dimensions and requires exact readback of the chosen 1024 × 768 size. Diagnose still skips the connection in this mode. The default path measures the class defaults.
 
+### CredSSP connection trial
+
+The native viewer now reads the control's initial `EnableCredSspSupport` value and sets it to
+`VARIANT_TRUE` through `AdvancedSettings9` after configuring the loopback child session. It
+requires a strict boolean readback before requesting authorization and again immediately before
+the final WTS check and `Connect`. `Diagnose` records the initial property without setting it.
+The viewer still accepts no credentials. [CredSSP property](https://learn.microsoft.com/en-us/windows/win32/termserv/imsrdpclientadvancedsettings6-enablecredsspsupport)
+
+Build and run the settings test with the guest's architecture. Its simulated `IDispatch` validates
+the boolean setter argument and checks false, true, malformed and failed readbacks without
+creating the RDP control or touching WTS.
+
+```bat
+cl /nologo /std:c++17 /EHsc /W4 /WX /MT RdpConnectionSettings.Tests.cpp /link oleaut32.lib uuid.lib
+RdpConnectionSettings.Tests.exe
+```
+
+In the guarded trial, expect `native_initial_EnableCredSspSupport`,
+`native_set_EnableCredSspSupport`, `native_verify_EnableCredSspSupport` and
+`native_preconnect_EnableCredSspSupport`. Match the boolean `native_control_property` records to
+those stages. Keep the same protected scheduled worker, native class and 1024 × 768 geometry for
+comparison. If the viewer reaches `Connect`, collect its HRESULT, the first RDP event, any owned
+child ID and the independent postflight. The Windows API also documents a credential-prompt
+exception when the parent user signs in before child sessions are enabled. If temporary enable
+still fails, a separate experiment would need a dedicated clone signed in after WTS enable and a
+guarded run for that baseline. [Child session sign-in](https://learn.microsoft.com/en-us/windows/win32/termserv/child-sessions)
+
 ### Limited Interactive connection experiment
 
 Install `Invoke-LinkedChildSessionProbe.ps1` and the same-architecture prebuilt `ChildSessionProbe.exe` and `RdpNativeHost.exe` under `%ProgramFiles%\BackstageTests\E0ChildSession` in the dedicated guest. Use administrators or system ownership and write access for the kit, with read and execute access for the console account. Run the protected launcher from an existing elevated console for the signed-in user. Supply separate SHA-256 digests from the external trusted build. The launcher checks ownership, checks both digests, and holds both binaries open without write or delete sharing before invoking the supervisor. The supervisor independently repeats the checks before launching the viewer.
