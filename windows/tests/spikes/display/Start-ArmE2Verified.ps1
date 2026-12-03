@@ -32,7 +32,9 @@ param(
     [int[]]$E3SlotBounds,
     [ValidateSet('same-output', 'lease-edge', 'lease-edge-setup', 'lease-edge-guarded-reset', 'lease-edge-64-guarded-reset')][string]$E3CalibrationMode,
     [int[]]$E3ExpectedDisplacement,
-    [int]$E3MaximumPhysicalDelta
+    [int]$E3MaximumPhysicalDelta,
+    [ValidateSet('cursor-repeat-baseline-1', 'cursor-repeat-guarded-smoke-2')][string]$E3PilotMode,
+    [string]$E3PilotGrant
 )
 
 Set-StrictMode -Version Latest
@@ -280,6 +282,38 @@ if ($FirstPartyE1Doctor) {
 }
 $e3 = $null
 $wideEdge = $E3CalibrationMode -ceq 'lease-edge-64-guarded-reset'
+if ($E3PilotMode) {
+    if (!$E3Cursor -or !$wideEdge -or $E3SealKey -or ![IO.Path]::IsPathRooted($E3PilotGrant)) {
+        throw 'The E3 repeat pilot requires the wide owned lease and independent one-use transport pins.'
+    }
+    $grantPath = [IO.FileInfo]::new($E3PilotGrant)
+    $grantPhase = if ($E3PilotMode -ceq 'cursor-repeat-baseline-1') { 'baseline' } else { 'guarded-smoke' }
+    if ($grantPath.Directory.Parent.FullName -ine $programFiles.FullName -or
+        $grantPath.Name -cnotmatch "^e3-pilot-$grantPhase-[a-z0-9-]{1,48}\.json$") {
+        throw 'The phase-specific E3 repeat grant must be staged in the protected Program Files launcher directory.'
+    }
+    Assert-TrustedFile $grantPath.FullName
+    for ($ancestor = $grantPath.Directory; $ancestor; $ancestor = $ancestor.Parent) {
+        Assert-TrustedDirectory $ancestor ($ancestor.FullName -ieq $programFiles.FullName -or !$ancestor.Parent)
+    }
+    $grantStream = [IO.File]::OpenRead($grantPath.FullName)
+    try { $grantBytes = Read-BoundedBytes $grantStream 512 }
+    finally { $grantStream.Dispose() }
+    $grant = [Text.Encoding]::ASCII.GetString($grantBytes) | ConvertFrom-Json
+    $grantFields = @($grant.PSObject.Properties.Name)
+    if ($grantFields.Count -ne 3 -or
+        @('loopbackKey', 'operatorNonce', 'rawMouseDeviceSha256' | Where-Object { $_ -cnotin $grantFields }).Count -or
+        $grant.loopbackKey -isnot [string] -or $grant.loopbackKey -cnotmatch '^[0-9a-f]{64}$' -or
+        $grant.loopbackKey -ceq ('0' * 64) -or
+        $grant.operatorNonce -isnot [string] -or $grant.operatorNonce -cnotmatch '^[0-9a-f]{32}$' -or
+        $grant.operatorNonce -ceq ('0' * 32) -or
+        $grant.rawMouseDeviceSha256 -isnot [string] -or $grant.rawMouseDeviceSha256 -cnotmatch '^[0-9a-f]{64}$' -or
+        $grant.rawMouseDeviceSha256 -ceq ('0' * 64)) {
+        throw 'The E3 repeat grant requires one transport key, one operator nonce, and the independent RawInput pin.'
+    }
+} elseif ($E3PilotGrant) {
+    throw 'The E3 repeat grant requires an explicit pilot mode.'
+}
 $ownedSetup = $wideEdge -or $E3CalibrationMode -cin @('lease-edge-setup', 'lease-edge-guarded-reset')
 if (($E3CalibrationMode -and !$E3Cursor) -or
     ($E3ExpectedDisplacement -and $E3CalibrationMode -cne 'lease-edge') -or
@@ -290,7 +324,7 @@ if ($E3Cursor) {
     $maxRawStep = if ($E3CalibrationMode) { 16 } else { 1 }
     if (!$E3Archive -or $E3VmUuid -eq [guid]::Empty -or $E3LauncherPid -le 0 -or
         $E3QemuName -cnotmatch '^backstage-e3-[0-9a-f]{12}$' -or
-        $E3SealKey -cnotmatch '^[0-9a-f]{64}$' -or $E3SealKey -eq ('0' * 64) -or
+        (!$E3PilotMode -and ($E3SealKey -cnotmatch '^[0-9a-f]{64}$' -or $E3SealKey -eq ('0' * 64))) -or
         @($E3CrossDelta).Count -ne 2 -or @($E3CrossDelta | Where-Object { $_ -ne 0 }).Count -ne 1 -or
         ($E3CrossDelta | Where-Object { [Math]::Abs([long]$_) -gt $maxRawStep }) -or
         @($E3FocusOrigin).Count -ne 2 -or @($E3PrimaryBounds).Count -ne 4 -or
@@ -332,6 +366,11 @@ if ($E3Cursor) {
             }
         }
     }
+    if ($E3PilotMode) {
+        $e3Names += @('run_e3_cursor_repeat.py', 'e3_loopback_guest.py')
+        $e3ArchiveHash = '__E3_PILOT_WORKER_SHA256__'
+        if ($e3ArchiveHash -cnotmatch '^[0-9a-f]{64}$') { throw 'Seal the exact E3 pilot worker archive before staging.' }
+    }
     $e3 = Read-PinnedArchive $E3Archive $e3ArchiveHash $e3Names
     $e3Stage = Join-Path $programFiles.FullName ($run.Name -ireplace '^Backstage-E2-', 'Backstage-E3-')
     if (Test-Path -LiteralPath $e3Stage) { throw 'Expected a fresh E3 stage.' }
@@ -344,6 +383,16 @@ if ($E3Cursor) {
         focusOrigin = $E3FocusOrigin; primaryBounds = $E3PrimaryBounds; slotBounds = $E3SlotBounds
         calibrationMode = $E3CalibrationMode; expectedDisplacement = $E3ExpectedDisplacement
         maximumPhysicalDelta = $E3MaximumPhysicalDelta
+    }
+    if ($E3PilotMode) {
+        $loopbackPort = if ($E3PilotMode -ceq 'cursor-repeat-baseline-1') { 54231 } else { 54232 }
+        $e3Pin.pilot = @{
+            repeatMode = $E3PilotMode
+            loopbackKey = $grant.loopbackKey
+            operatorNonce = $grant.operatorNonce
+            loopbackPort = $loopbackPort
+            rawMouseDeviceSha256 = $grant.rawMouseDeviceSha256
+        }
     }
 }
 

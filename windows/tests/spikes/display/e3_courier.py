@@ -64,7 +64,10 @@ def read_route(pin):
     with pin.open("rb") as source:
         payload = source.read(16_385)
     require(0 < len(payload) <= 16_384, "invalid operator route record size")
-    data = json.loads(payload)
+    return parse_route(json.loads(payload), live=True)
+
+
+def parse_route(data, *, live):
     fields = {"bundle", "disk", "socket", "vmUuid", "nonce", "launcherPid", "sshWrapper", "sshWrapperSha256"}
     require(type(data) is dict and set(data) == fields and type(data["launcherPid"]) is int
             and 0 < data["launcherPid"] < 2**31
@@ -75,7 +78,9 @@ def read_route(pin):
     require(vm.int != 0, "invalid pinned VM UUID")
     bundle, disk, endpoint, wrapper = (Path(data[field]) for field in ("bundle", "disk", "socket", "sshWrapper"))
     require(all(path.is_absolute() and path.resolve(strict=True) == path
-                for path in (bundle, disk, endpoint, wrapper)), "operator route paths must be absolute and canonical")
+                for path in (bundle, disk, wrapper))
+            and endpoint.is_absolute() and endpoint.resolve(strict=live) == endpoint,
+            "operator route paths must be absolute and canonical")
     app_group = Path.home() / "Library/Group Containers/WDNLXAD4W8.com.utmapp.UTM"
     require(bundle.suffix == ".utm" and bundle.is_dir() and disk.suffix == ".qcow2"
             and disk.is_file() and disk.is_relative_to(bundle / "Data")
@@ -84,6 +89,8 @@ def read_route(pin):
     route = OperatorRoute(bundle, disk, endpoint, vm, f'backstage-e3-{data["nonce"]}',
                           data["launcherPid"], wrapper, data["sshWrapperSha256"])
     route.verify_wrapper()
+    if not live:
+        return route
     try:
         name, _, _ = prove_local(route)
     except subprocess.SubprocessError as error:

@@ -254,6 +254,17 @@ function Remove-FrameDumps {
 function Save-ConsoleConfig {
     $pending = "$config.pending"
     $topology = if ($report.console.Contains('Baseline')) { $report.console.Baseline.topology }
+    $e3Cursor = $null
+    if ($E3CursorPin) {
+        $e3Cursor = @{
+            stage = $E3CursorPin.stage; python = $E3CursorPin.python; config = $e3Config
+            archiveSha256 = $E3CursorPin.archiveSha256; calibrationMode = $E3CursorPin.calibrationMode
+        }
+        if ($E3CursorPin.ContainsKey('pilot')) {
+            $e3Cursor.repeatMode = $E3CursorPin.pilot.repeatMode
+            $e3Cursor.operatorNonce = $E3CursorPin.pilot.operatorNonce
+        }
+    }
     [ordered]@{
         output = $consoleOutput; consoleSid = $consoleSid.Value
         computer = $ExpectedComputerName; machineGuid = $machineGuid; mac = $mac
@@ -263,10 +274,7 @@ function Save-ConsoleConfig {
         baselineTopology = $topology; firstPartyE1 = $FirstPartyE1.IsPresent
         firstPartyE1Doctor = $FirstPartyE1Doctor.IsPresent
         frameCaptureDirectory = $captureDirectory; frameTriggers = $frameTriggers; frameMailbox = $frameMailbox
-        e3Cursor = if ($E3CursorPin) {
-            @{ stage = $E3CursorPin.stage; python = $E3CursorPin.python; config = $e3Config
-                archiveSha256 = $E3CursorPin.archiveSha256; calibrationMode = $E3CursorPin.calibrationMode }
-        }
+        e3Cursor = $e3Cursor
     } | ConvertTo-Json -Depth 30 | Set-Content -LiteralPath $pending -Encoding UTF8
     if ([IO.File]::Exists($config)) { [IO.File]::Replace($pending, $config, [NullString]::Value) }
     else { [IO.File]::Move($pending, $config) }
@@ -281,7 +289,7 @@ function Save-E3CursorConfig {
     $interfaceGuid = '75af3b33-656e-4d8b-b70a-2b58b93ebb38'
     $primary = $E3CursorPin.primaryBounds
     $slot = $E3CursorPin.slotBounds
-    [ordered]@{
+    $phaseConfig = [ordered]@{
         output = (Join-Path $consoleOutput 'E3Cursor')
         computer = $ExpectedComputerName; machineGuid = $machineGuid; mac = $mac
         devicePath = '\\?\ROOT#BACKSTAGEDISPLAY#0000#{' + $interfaceGuid + '}'
@@ -295,7 +303,16 @@ function Save-E3CursorConfig {
         calibrationMode = $E3CursorPin.calibrationMode
         expectedDisplacement = $E3CursorPin.expectedDisplacement
         maximumPhysicalDelta = $E3CursorPin.maximumPhysicalDelta
-    } | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $e3Config -Encoding ASCII
+    }
+    if ($E3CursorPin.ContainsKey('pilot')) {
+        foreach ($field in @('repeatMode', 'loopbackKey', 'operatorNonce', 'loopbackPort')) {
+            $phaseConfig[$field] = $E3CursorPin.pilot[$field]
+        }
+        if ($phaseConfig.repeatMode -ceq 'cursor-repeat-baseline-1') {
+            $phaseConfig.rawMouseDeviceSha256 = $E3CursorPin.pilot.rawMouseDeviceSha256
+        }
+    }
+    $phaseConfig | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $e3Config -Encoding ASCII
     Assert-TrustedFile $e3Config
 }
 function Invoke-LoggedNative([string]$Name, [string]$Program, [string[]]$NativeArguments) {
@@ -438,7 +455,16 @@ function Invoke-ConsolePhase([string]$Phase) {
                 Save-Report
                 throw 'Doctor observer process or task cleanup could not be verified.'
             }
-            if ($Phase -eq 'Exercise') { $report.exerciseProcessExit = 'verified' }
+            if ($Phase -eq 'Exercise') {
+                if ($E3CursorPin -and $E3CursorPin.ContainsKey('pilot')) {
+                    $recovery = $result.PSObject.Properties['e3PilotRecoveryRequired']
+                    if (!$recovery -or $recovery.Value -isnot [bool] -or $recovery.Value) {
+                        Save-Report
+                        throw 'E3 repeat lease or replay disposition remains unverified. Preserve the protected run.'
+                    }
+                }
+                $report.exerciseProcessExit = 'verified'
+            }
             Save-Report
             if ($triggerError) { throw "First-party frame trigger failed. $triggerError" }
             if (-not $result.ok) { throw "Console phase $Phase failed. $($result.error)" }
@@ -555,9 +581,10 @@ $instance = 'ROOT\BACKSTAGEDISPLAY\0000'
 $powerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $pnputil = Join-Path $env:SystemRoot 'System32\pnputil.exe'
 $reportPath = Join-Path $protected 'result.json'
+$trialName = if ($FirstPartyE1Doctor) { 'e1-firstparty-doctor' } elseif ($FirstPartyE1) { 'e1-firstparty' } else { 'e2' }
 $report = [ordered]@{
     ok = $false; phase = 'preflight'; runId = $runId; platform = 'ARM64'; kitVersion = $KitVersion
-    trial = if ($FirstPartyE1Doctor) { 'e1-firstparty-doctor' } elseif ($FirstPartyE1) { 'e1-firstparty' } else { 'e2' }
+    trial = $trialName
     archiveSha256 = $ArchiveSha256; inputs = $PinnedInputs
     signToolSha256 = $ExpectedSignToolSha256; inf2CatSha256 = $ExpectedInf2CatSha256
     infSha256 = $expectedInfSha256; unsignedDllSha256 = $expectedDllSha256; catalogSha256 = $null
@@ -588,6 +615,11 @@ if ($FirstPartyE1) {
     }
     $report.exercise = if ($E3CursorPin.calibrationMode) { 'E3Calibration' } else { 'E3Cursor' }
     $report.e3ArchiveSha256 = $E3CursorPin.archiveSha256
+    if ($E3CursorPin.ContainsKey('pilot')) {
+        $report.exercise = 'E3Cursor'
+        $report.e3PilotMode = $E3CursorPin.pilot.repeatMode
+        $report.e3PilotOperatorNonce = $E3CursorPin.pilot.operatorNonce
+    }
 }
 $stageAttempted = $false
 $success = $false

@@ -37,6 +37,7 @@ use windows::Win32::{
     },
     System::{
         Com::CoTaskMemFree,
+        Performance::{QueryPerformanceCounter, QueryPerformanceFrequency},
         RemoteDesktop::ProcessIdToSessionId,
         Threading::{
             CREATE_NO_WINDOW, GetCurrentProcess, GetCurrentProcessId, GetProcessTimes, OpenProcess,
@@ -53,6 +54,10 @@ use windows::Win32::{
     },
 };
 use windows::core::{PCWSTR, PWSTR};
+
+#[path = "../../senses/guard/cursor_repeat_protocol.rs"]
+mod cursor_repeat_protocol;
+use cursor_repeat_protocol::{Mode as CursorRepeat, ORIGIN, bounded_crossing};
 
 const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
 const LIMIT: u32 = 10_000;
@@ -74,6 +79,7 @@ enum Phase {
     CursorSetupCalibration,
     CursorSetupCommission,
     CursorWideCommission,
+    CursorRepeat(CursorRepeat),
     Intrusion,
     Elevation,
 }
@@ -96,6 +102,9 @@ impl Case {
             (MEDIUM, "cursor-owned-setup-64-guarded") => Phase::CursorWideCommission,
             (MEDIUM, "intrusion") => Phase::Intrusion,
             (HIGH, "elevation") => Phase::Elevation,
+            (MEDIUM, phase) => Phase::CursorRepeat(
+                CursorRepeat::parse(phase).context("Unsupported ordinary E3 phase")?,
+            ),
             _ => bail!("Unsupported combination of foreground integrity and E3 phase"),
         };
         Ok(Self {
@@ -105,7 +114,10 @@ impl Case {
     }
 
     pub(crate) fn wider_diagnostic(&self) -> bool {
-        self.phase == Phase::CursorWideCommission
+        matches!(
+            self.phase,
+            Phase::CursorWideCommission | Phase::CursorRepeat(_)
+        )
     }
 }
 
@@ -252,9 +264,13 @@ impl Commands {
     }
 
     fn next(&self) -> Result<String> {
+        self.next_within(ACTION_TIMEOUT)
+    }
+
+    fn next_within(&self, duration: Duration) -> Result<String> {
         let input = self
             .0
-            .recv_timeout(ACTION_TIMEOUT)
+            .recv_timeout(duration)
             .context("E3 operator command")??;
         ensure!(input.is_ascii() && input.len() <= 64, "Invalid E3 command");
         Ok(input)
@@ -262,6 +278,21 @@ impl Commands {
 
     fn expect(&self, command: &str) -> Result<()> {
         ensure!(self.next()? == command, "Expected {command}");
+        Ok(())
+    }
+
+    fn expect_by(&self, command: &str, deadline: Instant) -> Result<()> {
+        let timeout = deadline
+            .checked_duration_since(Instant::now())
+            .context("Cursor repetition deadline expired")?;
+        ensure!(
+            self.next_within(timeout.min(ACTION_TIMEOUT))? == command,
+            "Expected {command}"
+        );
+        ensure!(
+            Instant::now() < deadline,
+            "Cursor repetition deadline expired"
+        );
         Ok(())
     }
 }
@@ -583,6 +614,228 @@ impl Drop for Lease {
     }
 }
 
+fn qpc() -> Result<i64> {
+    let mut stamp = 0;
+    unsafe { QueryPerformanceCounter(&mut stamp)? };
+    ensure!(stamp > 0, "The guest performance counter is unavailable");
+    Ok(stamp)
+}
+
+struct CursorScope<'a> {
+    mode: CursorRepeat,
+    slot: Monitor,
+    sink: &'a Fixture,
+    fixture: &'a Fixture,
+    run_nonce: &'a str,
+    lease: &'a Lease,
+}
+
+fn repeat_cursor(
+    scope: CursorScope<'_>,
+    monitored: GuardScope,
+    commands: &Commands,
+    check: impl Fn(bool) -> Result<Monitor>,
+    finish_fixture: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let CursorScope {
+        mode,
+        slot,
+        sink,
+        fixture,
+        run_nonce,
+        lease,
+    } = scope;
+    let expected = crate::topology::DIAGNOSTIC_LEASE;
+    ensure!(
+        (slot.left, slot.top, slot.right, slot.bottom)
+            == (
+                expected.x,
+                expected.y,
+                expected.x + expected.width as i32,
+                expected.y + expected.height as i32
+            ),
+        "Cursor repetition requires the exact temporary wide lease"
+    );
+    let mut frequency = 0i64;
+    unsafe { QueryPerformanceFrequency(&mut frequency)? };
+    ensure!(
+        frequency > 0,
+        "The guest performance frequency is unavailable"
+    );
+    let common = json!({
+        "run_nonce":run_nonce, "qpc_frequency":frequency, "cursor_mode":mode.label(),
+        "trial_count":mode.count(), "front_integrity":MEDIUM, "probe_integrity":MEDIUM,
+        "sink_pid":sink.pid, "sink_birth_100ns":sink.birth, "sink_window":sink.hwnd.0 as usize,
+        "sink_thread":sink.thread,
+        "fixture_pid":fixture.pid, "fixture_birth_100ns":fixture.birth,
+        "fixture_window":fixture.hwnd.0 as usize, "fixture_thread":fixture.thread,
+    });
+    let record = |mut event: Value| {
+        event
+            .as_object_mut()
+            .context("Invalid cursor evidence record")?
+            .extend(common.as_object().unwrap().clone());
+        emit(event)
+    };
+    let check_point = || -> Result<POINT> {
+        check(true)?;
+        physical_cursor()
+    };
+    let exact_origin = |point: POINT| -> Result<()> {
+        ensure!(
+            (point.x, point.y) == ORIGIN,
+            "Cursor changed from the exact origin"
+        );
+        Ok(())
+    };
+    exact_origin(check_point()?)?;
+    let timing = CursorTrial::timed();
+    let actor = if mode.guarded() {
+        Some(
+            GuardActor::start_e3(
+                monitored,
+                sink.hwnd.0 as usize,
+                ProcessIdentity {
+                    pid: sink.pid,
+                    created_at: sink.birth,
+                },
+                timing.clone(),
+            )
+            .map_err(|error| anyhow::anyhow!(error))?,
+        )
+    } else {
+        None
+    };
+    let check_active = || -> Result<()> {
+        if let Some(actor) = &actor {
+            ensure!(
+                actor.status() == GuardActorStatus::Active,
+                "Cursor guard lost authority"
+            );
+            timing
+                .verify_timed()
+                .map_err(|error| anyhow::anyhow!("Cursor timing: {error:?}"))?;
+        }
+        Ok(())
+    };
+    // Leave time for protected process join and native topology readback within the
+    // independently bounded recorder lifetime.
+    let deadline = Instant::now() + Duration::from_secs(mode.budget_secs());
+    check_active()?;
+    record(json!({"event":"ready", "qpc":qpc()?}))?;
+    let mut durations = Vec::with_capacity(if mode.guarded() {
+        mode.count() as usize
+    } else {
+        0
+    });
+    for trial in 1..=mode.count() {
+        commands.expect_by(&format!("arm {trial}"), deadline)?;
+        let origin = check_point()?;
+        exact_origin(origin)?;
+        check_active()?;
+        let armed_qpc = qpc()?;
+        if actor.is_some() {
+            timing
+                .arm()
+                .map_err(|error| anyhow::anyhow!("Cursor trial: {error:?}"))?;
+        }
+        record(
+            json!({"event":"cursor-armed", "trial":trial, "qpc":armed_qpc,
+            "x":origin.x,"y":origin.y}),
+        )?;
+        commands.expect_by(&format!("crossing {trial}"), deadline)?;
+        let sample = if actor.is_some() {
+            let callback_deadline = deadline.min(Instant::now() + Duration::from_millis(250));
+            while !timing.has_observation() && Instant::now() < callback_deadline {
+                check_active()?;
+                thread::sleep(Duration::from_millis(1));
+            }
+            Some(
+                timing
+                    .finish_timed()
+                    .map_err(|error| anyhow::anyhow!("Cursor trial: {error:?}"))?,
+            )
+        } else {
+            None
+        };
+        let point = check_point()?;
+        check_active()?;
+        let observed_qpc = qpc()?;
+        ensure!(
+            mode.position_matches((point.x, point.y))
+                && contains(slot, point.x, point.y) != mode.guarded(),
+            "Cursor did not demonstrate the required bounded physical outcome at {trial} ({},{})",
+            point.x,
+            point.y,
+        );
+        if let Some(sample) = sample {
+            ensure!(
+                bounded_crossing((sample.target_x, sample.target_y)),
+                "Native hook target was outside the owned seam crossing"
+            );
+            ensure!(
+                armed_qpc < sample.qpc
+                    && sample.qpc < sample.qpc_end
+                    && sample.qpc_end < observed_qpc,
+                "Native hook stamps are outside the owned attempt"
+            );
+            let nanos = u64::try_from(
+                (sample.qpc_end - sample.qpc) as u128 * 1_000_000_000 / frequency as u128,
+            )?;
+            ensure!(
+                nanos > 0,
+                "The native hook sample has no measurable duration"
+            );
+            durations.push(nanos);
+            record(json!({"event":"mouse_hook","trial":trial,"qpc":sample.qpc,
+                "qpc_end":sample.qpc_end,"suppressed":true,"duration_ns":nanos,
+                "target_x":sample.target_x,"target_y":sample.target_y}))?;
+        }
+        record(
+            json!({"event":"cursor-crossing","trial":trial,"qpc":observed_qpc,
+            "x":point.x,"y":point.y,"inside_hidden":!mode.guarded()}),
+        )?;
+        if !mode.guarded() {
+            commands.expect_by(&format!("reset {trial}"), deadline)?;
+            ensure!(
+                check_point()? == point,
+                "Physical cursor changed before owned baseline reset"
+            );
+            record(
+                json!({"event":"cursor-reset-ready","trial":trial,"qpc":qpc()?,
+                "x":point.x,"y":point.y,"guard_armed":false}),
+            )?;
+            commands.expect_by(&format!("returned {trial}"), deadline)?;
+            let restored = check_point()?;
+            exact_origin(restored)?;
+            record(
+                json!({"event":"cursor-reset-observed","trial":trial,"qpc":qpc()?,
+                "x":restored.x,"y":restored.y,"guard_armed":false}),
+            )?;
+        }
+    }
+    commands.expect_by("done", deadline)?;
+    exact_origin(check_point()?)?;
+    check_active()?;
+    lease.0.revoke();
+    drop(actor);
+    let p99 = if mode.guarded() {
+        // Joining the native actor before this final check catches a callback
+        // that arrived after the last attempt was closed.
+        timing
+            .verify_timed()
+            .map_err(|error| anyhow::anyhow!("Cursor timing: {error:?}"))?;
+        durations.sort_unstable();
+        Some(durations[(durations.len() * 99).div_ceil(100) - 1])
+    } else {
+        None
+    };
+    record(json!({"event":"cursor-repeat-summary","qpc":qpc()?,
+        "count":mode.count(),"hook_p99_ns":p99,"cursor_only":true}))?;
+    finish_fixture()?;
+    record(json!({"event":"done","qpc":qpc()?}))
+}
+
 pub(crate) fn run(case: Case, path: &Path, verify: impl Fn() -> Result<()>) -> Result<()> {
     use windows::core::w;
     let slot = Monitor {
@@ -690,6 +943,24 @@ pub(crate) fn run(case: Case, path: &Path, verify: impl Fn() -> Result<()>) -> R
             }],
         }],
     };
+    if let Phase::CursorRepeat(mode) = case.phase {
+        return repeat_cursor(
+            CursorScope {
+                mode,
+                slot,
+                sink: &sink,
+                fixture: &fixture,
+                lease: &lease,
+                run_nonce: ready["run_nonce"]
+                    .as_str()
+                    .context("Missing cursor run nonce")?,
+            },
+            monitored,
+            &commands,
+            check,
+            || launcher.finish(&ready),
+        );
+    }
     let commission = matches!(
         case.phase,
         Phase::CursorCommission | Phase::CursorSetupCommission | Phase::CursorWideCommission

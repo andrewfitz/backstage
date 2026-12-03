@@ -12,6 +12,8 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+#[cfg(feature = "e3-probe")]
+use windows_sys::Win32::System::Performance::QueryPerformanceCounter;
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM},
     Graphics::Gdi::{
@@ -554,25 +556,52 @@ unsafe extern "system" fn cursor_event(code: i32, event: WPARAM, data: LPARAM) -
 fn observe_crossing(session: &mut Session, event: &MSLLHOOKSTRUCT) -> bool {
     #[cfg(feature = "e3-probe")]
     let started = session.probe.as_ref().and_then(|probe| {
-        probe
-            .timing
-            .generation()
-            .map(|generation| (generation, Instant::now()))
+        let generation = probe.timing.generation();
+        let captures_clock = probe.timing.captures_clock();
+        let qpc = (captures_clock && generation.is_some())
+            .then(probe_qpc)
+            .flatten();
+        let instant = (!captures_clock && generation.is_some()).then(Instant::now);
+        (captures_clock || generation.is_some()).then_some((
+            generation,
+            captures_clock,
+            qpc,
+            instant,
+        ))
     });
     let suppressed = suppress_crossing(session, event);
     #[cfg(feature = "e3-probe")]
-    if let (Some((generation, started)), Some(probe)) = (started, &session.probe)
-        && event.flags & LLMHF_INJECTED == 0
+    if let (Some((generation, captures_clock, qpc, instant)), Some(probe)) =
+        (started, &session.probe)
         && session.slots.iter().any(|slot| slot.contains(event.pt))
     {
-        let elapsed = started.elapsed().as_nanos();
-        probe.timing.record(
-            generation,
-            u64::try_from(elapsed).unwrap_or(u64::MAX),
-            suppressed,
-        );
+        let physical = event.flags & LLMHF_INJECTED == 0;
+        if captures_clock {
+            let times = qpc.filter(|_| physical).and_then(|qpc| {
+                probe_qpc().map(|qpc_end| super::CursorTrialTiming {
+                    qpc,
+                    qpc_end,
+                    target_x: event.pt.x,
+                    target_y: event.pt.y,
+                })
+            });
+            probe.timing.record_timed(generation, times, suppressed);
+        } else if let (Some(generation), Some(instant), true) = (generation, instant, physical) {
+            let elapsed = instant.elapsed().as_nanos();
+            probe.timing.record(
+                generation,
+                u64::try_from(elapsed).unwrap_or(u64::MAX),
+                suppressed,
+            );
+        }
     }
     suppressed
+}
+
+#[cfg(feature = "e3-probe")]
+fn probe_qpc() -> Option<i64> {
+    let mut sample = 0;
+    (unsafe { QueryPerformanceCounter(&mut sample) } != 0).then_some(sample)
 }
 
 fn suppress_crossing(session: &mut Session, event: &MSLLHOOKSTRUCT) -> bool {

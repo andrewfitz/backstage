@@ -1,4 +1,6 @@
 #include "common.h"
+#include "finish_input.h"
+#include <optional>
 
 static DWORD fixturePid;
 static DWORD sinkPid;
@@ -202,19 +204,24 @@ struct ScopedRun {
 
 int wmain(int argc, wchar_t** argv) {
     try {
-        if (argc < 3 || argc > 5) {
-            throw std::runtime_error("usage: events SECONDS FIXTURE_PID [RUN_NONCE [SINK_PID]]");
+        const bool privateFinish = argc == 6 && std::wstring_view(argv[5]) == L"--finish-stdin";
+        if (argc < 3 || (argc > 5 && !privateFinish)) {
+            throw std::runtime_error("usage: events SECONDS FIXTURE_PID [RUN_NONCE [SINK_PID [--finish-stdin]]]");
         }
-        const auto duration = number(argv[1], 1, 600) * 1000;
+        const auto duration = number(argv[1], 1, privateFinish ? finishMaximumSeconds : 600) * 1000;
         fixturePid = number(argv[2], 1, MAXDWORD);
         runNonce = argc >= 4 ? argv[3] : nullptr;
-        if (argc == 5) {
+        if (argc >= 5) {
             sinkPid = number(argv[4], 1, MAXDWORD);
             if (sinkPid == fixturePid) {
                 throw std::runtime_error("fixture and key sink must be different processes");
             }
         }
         ScopedRun run(runNonce);
+        std::optional<FinishInput> finish;
+        if (privateFinish) {
+            finish.emplace(runNonce);
+        }
         EventHook windows(EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, fixturePid);
         EventHook location(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, fixturePid);
         EventHook foreground(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, 0);
@@ -240,17 +247,37 @@ int wmain(int argc, wchar_t** argv) {
         }
         std::puts("}");
         std::fflush(stdout);
+        bool finishRequested = false;
         for (;;) {
             if (sinkPid) {
                 run.verify_alive();
             }
-            // Drain the event queue and sample the cursor after the final bound.
-            const auto finished = elapsed(started) >= duration;
-            const auto observedThrough = finished ? run.timestamp() : 0;
+            if (finish) {
+                check_finish_deadline(started, duration);
+                finishRequested |= finish->poll();
+            }
+            // Preserve the timer profile's established pre-drain bound.
+            bool finished = !finish && elapsed(started) >= duration;
+            auto observedThrough = finished ? run.timestamp() : 0;
             MSG message{};
             while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                if (finish) {
+                    check_finish_deadline(started, duration);
+                    if (message.message == WM_QUIT) {
+                        throw std::runtime_error("event recorder quit before private finish");
+                    }
+                }
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
+            }
+            if (finishRequested && finish_queue_idle(finishQuietMs)) {
+                check_finish_deadline(started, duration);
+                if (!PeekMessageW(&message, nullptr, 0, 0, PM_NOREMOVE)) {
+                    // Every delivered callback above precedes the private done boundary.
+                    finish->poll();
+                    observedThrough = run.timestamp();
+                    finished = true;
+                }
             }
             CURSORINFO current{};
             current.cbSize = sizeof(current);
@@ -287,9 +314,16 @@ int wmain(int argc, wchar_t** argv) {
                     run.append_sink(finalForeground);
                 }
                 std::puts("}");
+                std::fflush(stdout);
                 return 0;
             }
-            MsgWaitForMultipleObjects(0, nullptr, FALSE, 8, QS_ALLINPUT);
+            if (finish) {
+                if (!finishRequested) {
+                    finish_queue_idle(finishPollMs);
+                }
+            } else {
+                MsgWaitForMultipleObjects(0, nullptr, FALSE, 8, QS_ALLINPUT);
+            }
         }
     } catch (const std::exception& error) {
         std::fprintf(stderr, "event recorder: %s\n", error.what());

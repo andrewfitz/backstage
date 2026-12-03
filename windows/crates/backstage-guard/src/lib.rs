@@ -11,7 +11,7 @@ use std::fmt;
 
 mod actor;
 #[cfg(feature = "e3-probe")]
-pub use actor::{CursorTrial, CursorTrialError};
+pub use actor::{CursorTrial, CursorTrialError, CursorTrialTiming};
 pub use actor::{
     GuardActor, GuardActorStatus, GuardLease, GuardScope, GuardSlot, ManagedIntrusion,
 };

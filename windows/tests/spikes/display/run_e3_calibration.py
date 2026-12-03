@@ -41,9 +41,10 @@ class RawPacket(ctypes.Structure):
 
 
 class RawMouse:
-    def __init__(self, setup, winapi):
+    def __init__(self, setup, winapi, *, clock=None):
         self.target = None
         self.setup = setup
+        self.clock = clock
         self.devices = {}
         user = ctypes.WinDLL("user32", use_last_error=True)
         point = ctypes.POINTER
@@ -109,9 +110,12 @@ class RawMouse:
                 if packet.x == packet.y == packet.buttons == 0:
                     continue
                 require(len(frames) < 8, "unexpected raw mouse activity during calibration")
-                frames.append(dict(delta=[packet.x, packet.y], buttonFlags=packet.buttons,
-                                   flags=packet.flags, observedUnixNs=time.time_ns(),
-                                   device=self.device(packet.header.device)))
+                frame = dict(delta=[packet.x, packet.y], buttonFlags=packet.buttons,
+                             flags=packet.flags, observedUnixNs=time.time_ns(),
+                             device=self.device(packet.header.device))
+                if self.clock is not None:
+                    frame.update(messageTick32Ms=int(message.time), **self.clock())
+                frames.append(frame)
             finally:
                 self.cleanup_message(self.target, message.message, message.wParam, message.lParam)
         raise RuntimeError("raw mouse stream did not drain")

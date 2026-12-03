@@ -12,7 +12,7 @@ mod native;
 #[cfg(feature = "e3-probe")]
 mod timing;
 #[cfg(feature = "e3-probe")]
-pub use timing::{CursorTrial, CursorTrialError};
+pub use timing::{CursorTrial, CursorTrialError, CursorTrialTiming};
 
 #[cfg(all(windows, feature = "e3-probe"))]
 struct ProbeScope {

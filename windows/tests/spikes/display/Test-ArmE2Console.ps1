@@ -151,6 +151,7 @@ $consoleOutput = '.'
 $taskPrefix = 'trial'
 $consoleSid = [pscustomobject]@{ Value = 'sid' }
 $TaskWaitSeconds = 1
+$E3CursorPin = $null
 $plannedTasks = [Collections.Generic.List[string]]::new()
 $report = @{
     exerciseProcessExit = 'not-started'; nativeProcessExit = 'not-started'; plannedTasks = @(); cleanupErrors = @()
@@ -237,6 +238,32 @@ foreach ($observerState in 'unverified', 'verified', 'not-started') {
 }
 $FirstPartyE1Doctor = $false
 Write-Output 'ARM E1 retains protected resources if doctor observer cleanup is unverified.'
+
+$E3CursorPin = @{ pilot = @{} }
+$completion.ok = $true
+foreach ($case in @(
+    @{ recoveryRequired = $null; authorized = $false },
+    @{ recoveryRequired = $true; authorized = $false },
+    @{ recoveryRequired = 'false'; authorized = $false },
+    @{ recoveryRequired = $false; authorized = $true }
+)) {
+    $completion.Remove('e3PilotRecoveryRequired')
+    if ($null -ne $case.recoveryRequired) {
+        $completion.e3PilotRecoveryRequired = $case.recoveryRequired
+    }
+    $scheduler = @{ reads = 0; lastRun = 1; exitCode = 0x2E21 }
+    $report.exerciseProcessExit = 'not-started'
+    $report.cleanupErrors = @()
+    $calls = [Collections.Generic.List[string]]::new()
+    try { $null = Invoke-ConsolePhase 'Exercise' } catch { }
+    Invoke-ProtectedTeardown { $calls.Add('remove') }
+    if (($report.exerciseProcessExit -eq 'verified') -ne $case.authorized -or
+        ($calls.Count -eq 1) -ne $case.authorized) {
+        throw 'E3 pilot protected teardown did not require a resolved lease and replay disposition.'
+    }
+}
+$E3CursorPin = $null
+Write-Output 'ARM E3 pilot retains protected resources until its lease and replay disposition are verified.'
 
 $report.exerciseProcessExit = 'verified'
 $report.nativeProcessExit = 'verified'

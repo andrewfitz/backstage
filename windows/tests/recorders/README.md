@@ -72,6 +72,33 @@ foreground state and emitting `done`. Its `done` QPC bound is taken
 before this final drain. Read both streams through EOF and require exit
 code zero and their final `done` records before accepting the evidence.
 
+## Private E3 finish profile
+
+For a protected repeat pilot that owns both processes, opt in with
+`keys SECONDS RUN_NONCE --finish-stdin` and
+`events SECONDS FIXTURE_PID RUN_NONCE SINK_PID --finish-stdin`. Supply one
+inherited stdin pipe per recorder. Wait for both `ready` lines, then send
+exactly `finish RUN_NONCE` followed by LF or CRLF when that recorder's work
+is complete. Keep the pipe open until the original process exits.
+
+Finish the event recorder while the exact sink and fixture are still live.
+It drains delivered WinEvents before its final QPC and foreground sample.
+Read through both streams' EOF, require each matching `done` record and join
+each retained process handle with exit code zero. The key recorder keeps
+the same owned, focused-window key filter. An early EOF, a foreign nonce,
+a malformed signal or an elapsed deadline produces a failed recording.
+
+`SECONDS` is a hard cutoff of 1 through 1,800 seconds in this test profile.
+The 30-minute ceiling bounds the pilot. Full E3 repeat duration still needs
+native measurement. Timed mode retains its 1 through 600 second limit.
+
+Run the portable finish-line test with a C++20 compiler from this directory.
+
+```sh
+c++ -std=c++20 test_finish_input.cpp -o /tmp/test_finish_input
+/tmp/test_finish_input
+```
+
 ## Check coverage in the guest
 
 1. Confirm the display names and desktop rectangles with `pixels --list`. Record

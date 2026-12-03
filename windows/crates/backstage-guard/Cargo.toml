@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [features]
-e3-probe = []
+e3-probe = ["windows-sys/Win32_System_Performance"]
 
 [dependencies]
 backstage-launch = { path = "../backstage-launch" }

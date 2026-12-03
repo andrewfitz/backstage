@@ -1,4 +1,6 @@
 #include "common.h"
+#include "finish_input.h"
+#include <optional>
 
 static ULONGLONG started;
 static bool timedOut;
@@ -85,17 +87,51 @@ static LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wparam
     }
 }
 
+static void run_private_finish(FinishInput& finish, HWND window, unsigned long duration) {
+    bool requested = false;
+    for (;;) {
+        check_finish_deadline(started, duration);
+        requested |= finish.poll();
+        MSG message{};
+        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+            check_finish_deadline(started, duration);
+            if (message.message == WM_QUIT) {
+                throw std::runtime_error("key sink quit before private finish");
+            }
+            DispatchMessageW(&message);
+        }
+        if (requested && finish_queue_idle(finishQuietMs)) {
+            check_finish_deadline(started, duration);
+            if (!PeekMessageW(&message, nullptr, 0, 0, PM_NOREMOVE)) {
+                finish.poll();
+                ended = timestamp();
+                if (!DestroyWindow(window)) {
+                    throw std::runtime_error("could not close the owned key sink after finish");
+                }
+                return;
+            }
+        } else if (!requested) {
+            finish_queue_idle(finishPollMs);
+        }
+    }
+}
+
 int wmain(int argc, wchar_t** argv) {
     try {
-        if (argc != 2 && argc != 3) {
-            throw std::runtime_error("usage: keys SECONDS [RUN_NONCE]");
+        const bool privateFinish = argc == 4 && std::wstring_view(argv[3]) == L"--finish-stdin";
+        if (argc != 2 && argc != 3 && !privateFinish) {
+            throw std::runtime_error("usage: keys SECONDS [RUN_NONCE [--finish-stdin]]");
         }
-        const auto duration = number(argv[1], 1, 600) * 1000;
+        const auto duration = number(argv[1], 1, privateFinish ? finishMaximumSeconds : 600) * 1000;
         unsigned long long birth = 0;
-        if (argc == 3) {
+        std::optional<FinishInput> finish;
+        if (argc >= 3) {
             runNonce = argv[2];
             validate_nonce(runNonce);
             birth = process_birth(GetCurrentProcess(), "could not identify key sink process");
+            if (privateFinish) {
+                finish.emplace(runNonce);
+            }
         }
         const auto instance = GetModuleHandleW(nullptr);
         WNDCLASSW cls{};
@@ -114,7 +150,7 @@ int wmain(int argc, wchar_t** argv) {
             throw std::runtime_error("CreateWindowEx failed");
         }
         started = GetTickCount64();
-        if (!SetTimer(window, 1, duration, nullptr)) {
+        if (!finish && !SetTimer(window, 1, duration, nullptr)) {
             DestroyWindow(window);
             throw std::runtime_error("SetTimer failed");
         }
@@ -126,16 +162,20 @@ int wmain(int argc, wchar_t** argv) {
         }
         std::fflush(stdout);
 
-        MSG message{};
-        BOOL status;
-        while ((status = GetMessageW(&message, nullptr, 0, 0)) > 0) {
-            DispatchMessageW(&message);
+        if (finish) {
+            run_private_finish(*finish, window, duration);
+        } else {
+            MSG message{};
+            BOOL status;
+            while ((status = GetMessageW(&message, nullptr, 0, 0)) > 0) {
+                DispatchMessageW(&message);
+            }
+            if (!invalidStream && (status < 0 || !timedOut)) {
+                throw std::runtime_error("key sink closed before the recording interval ended");
+            }
         }
         if (invalidStream) {
             throw std::runtime_error("invalid key stream");
-        }
-        if (status < 0 || !timedOut) {
-            throw std::runtime_error("key sink closed before the recording interval ended");
         }
         if (timestampFailed) {
             throw std::runtime_error("QueryPerformanceCounter failed");

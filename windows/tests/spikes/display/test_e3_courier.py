@@ -79,6 +79,16 @@ class OperatorRouteTests(unittest.TestCase):
                 guest.call("request", 1)
             invoke.assert_not_called()
 
+    def test_offline_route_keeps_the_canonical_socket_binding_without_a_live_vm(self):
+        endpoint = Path(self.values["socket"])
+        endpoint.rename(endpoint.with_suffix(".expired"))
+        route = courier.parse_route(self.values, live=False)
+        self.assertEqual(route.socket, endpoint)
+        self.assertEqual(route.name, self.name)
+        self.prove.assert_not_called()
+        with self.assertRaises(FileNotFoundError):
+            courier.parse_route(self.values, live=True)
+
 
 class EdgeWindowTests(unittest.TestCase):
     def test_diagnostic_window_is_limited_to_the_exact_wide_baseline(self):

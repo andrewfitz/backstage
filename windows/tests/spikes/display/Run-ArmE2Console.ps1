@@ -324,6 +324,46 @@ function Read-DoctorLog([string]$Path) {
     return [ordered]@{ records = $records.ToArray(); invalidLines = $invalidLines }
 }
 
+function Get-E3PilotResult([string]$Mode) {
+    $path = Join-Path $config.output 'E3Cursor\result.json'
+    $file = Get-Item -LiteralPath $path
+    if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        $file.Length -le 0 -or $file.Length -gt 64KB) {
+        throw 'Unexpected E3 repeat evidence.'
+    }
+    $measurement = Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json
+    if ($measurement.cursorRepeatComplete -isnot [bool] -or $measurement.leaseRestored -isnot [bool] -or
+        $measurement.allChildrenJoined -isnot [bool] -or $measurement.signature -cnotmatch '^[0-9a-f]{64}$') {
+        throw 'Malformed E3 repeat disposition.'
+    }
+    if (!$measurement.leaseRestored -or !$measurement.allChildrenJoined) {
+        throw 'The E3 repeat process or lease needs recovery.'
+    }
+    if ($measurement.cursorRepeatComplete) {
+        $expectedPhase, $expectedTrials = if ($Mode -ceq 'cursor-repeat-baseline-1') {
+            'baseline', 1
+        } else {
+            'guarded-smoke', 2
+        }
+        $processNames = @($measurement.processes | ForEach-Object { $_.name } | Sort-Object)
+        if ($measurement.identity.phase -cne $expectedPhase -or $measurement.identity.trials -ne $expectedTrials -or
+            $measurement.identity.runNonce -cnotmatch '^[0-9a-f]{32}$' -or
+            $measurement.identity.leaseNonce -cnotmatch '^[0-9a-f]{32}$' -or
+            $measurement.guestRawInputWitness -isnot [bool] -or
+            $measurement.guestRawInputWitness -ne ($expectedPhase -ceq 'baseline') -or
+            ($expectedPhase -ceq 'baseline' -and $measurement.baselineRawInputSha256 -cnotmatch '^[0-9a-f]{64}$') -or
+            $measurement.transcriptSha256 -cnotmatch '^[0-9a-f]{64}$' -or
+            ($processNames -join ',') -cne 'control,events,observer,sink' -or
+            @($measurement.processes | Where-Object {
+                $_.joined -isnot [bool] -or !$_.joined -or $_.forced -isnot [bool] -or $_.forced -or
+                $null -eq $_.exit -or $_.exit -ne 0 -or @($_.errors).Count
+            }).Count) {
+            throw 'The E3 repeat positive result lacks exact phase and joined process evidence.'
+        }
+    }
+    return $measurement
+}
+
 function Invoke-Exercise {
     if ($config.firstPartyE1Doctor -and -not $config.firstPartyE1) {
         throw 'FirstPartyE1Doctor requires FirstPartyE1.'
@@ -348,6 +388,23 @@ function Invoke-Exercise {
     Assert-Baseline 'control-contract'
     if ($config.e3Cursor) {
         $e3 = $config.e3Cursor
+        $repeat = $e3.PSObject.Properties['repeatMode']
+        if ($repeat -and $repeat.Value) {
+            $result.e3PilotRecoveryRequired = $true
+            $result.e3Cursor = [ordered]@{ archiveSha256 = $e3.archiveSha256
+                mode = $repeat.Value; operatorNonce = $e3.operatorNonce; measurement = $null }
+            $cursor = Join-Path $e3.stage 'run_e3_cursor_repeat.py'
+            try {
+                Invoke-LoggedProbe 'e3-cursor-repeat' $e3.python @('-I', '-B', $cursor, $e3.config)
+            } finally {
+                $measurement = Get-E3PilotResult $repeat.Value
+                Assert-Baseline 'e3-cursor-repeat'
+                $result.e3Cursor.measurement = $measurement
+                $result.e3PilotRecoveryRequired = $false
+            }
+            if (!$measurement.cursorRepeatComplete) { throw 'E3 repeat did not reach its final authenticated acknowledgement.' }
+            return
+        }
         $runnerName = if ($e3.calibrationMode) { 'run_e3_calibration.py' } else { 'run_e3_cursor.py' }
         $cursor = Join-Path $e3.stage $runnerName
         Invoke-LoggedProbe 'e3-cursor' $e3.python @('-I', '-B', $cursor, $e3.config)

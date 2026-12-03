@@ -9,7 +9,7 @@ publish = false
 [features]
 e1-frames = []
 e1-doctor = ["e1-frames", "dep:backstage-ipc", "dep:sha2", "windows/Win32_System_TaskScheduler", "windows/Win32_System_Variant", "windows/Win32_System_Ole"]
-e3-probe = ["dep:backstage-guard", "dep:backstage-launch"]
+e3-probe = ["dep:backstage-guard", "dep:backstage-launch", "windows/Win32_System_Performance"]
 e4-signals = ["windows/Win32_System_LibraryLoader", "windows/Win32_System_Power",
               "windows/Win32_System_SystemServices"]
 

@@ -8,6 +8,9 @@ type Handle = *mut c_void;
 type Window = *mut c_void;
 type Monitor = *mut c_void;
 
+mod cursor_repeat_observer;
+mod cursor_repeat_protocol;
+
 #[repr(C)]
 #[derive(Default)]
 struct Point {
@@ -192,6 +195,11 @@ fn run() -> io::Result<()> {
     const MONITORINFOF_PRIMARY: u32 = 1;
 
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [flag, repeat @ ..] = args.as_slice()
+        && flag == "--e3-cursor-repeat"
+    {
+        return cursor_repeat_observer::run(repeat);
+    }
     let (front_pid, challenger_pid, challenger_class) = match args.as_slice() {
         [front, challenger] => (front, challenger, "BackstageWin32Fixture"),
         [flag, front, challenger] if flag == "--e8-challenger" => {
