@@ -64,10 +64,10 @@ mod tests {
 
 #[cfg(all(windows, feature = "e1-frames"))]
 pub(crate) use native::e1_firstparty;
-#[cfg(all(windows, feature = "e3-probe"))]
-pub(crate) use native::e3_owned;
 #[cfg(windows)]
 pub(crate) use native::execute;
+#[cfg(all(windows, feature = "e3-probe"))]
+pub(crate) use native::{e3_owned, e8_pre_show};
 
 #[cfg(windows)]
 mod native {
@@ -602,6 +602,26 @@ mod native {
         phase: &str,
     ) -> Result<()> {
         let case = crate::e3::Case::parse(case, phase)?;
+        owned_fixture(guest, pin, private_home_root, case)
+    }
+
+    #[cfg(feature = "e3-probe")]
+    pub(crate) fn e8_pre_show(
+        guest: &GuestPin,
+        pin: &ProbePin,
+        private_home_root: &Path,
+    ) -> Result<()> {
+        owned_fixture(guest, pin, private_home_root, crate::e3::Case::pre_show())?;
+        emit("complete", json!({"ok":true}))
+    }
+
+    #[cfg(feature = "e3-probe")]
+    fn owned_fixture(
+        guest: &GuestPin,
+        pin: &ProbePin,
+        private_home_root: &Path,
+        case: crate::e3::Case,
+    ) -> Result<()> {
         let plug = Plug {
             slot: 1,
             width: 1920,

@@ -5,6 +5,7 @@ pub enum Mode {
     Baseline,
     Unguarded,
     Guarded,
+    PreShow,
 }
 
 impl Mode {
@@ -13,7 +14,12 @@ impl Mode {
             Self::Baseline => "baseline",
             Self::Unguarded => "unguarded",
             Self::Guarded => "guarded",
+            Self::PreShow => "pre-show",
         }
+    }
+
+    pub fn cooperative(self) -> bool {
+        matches!(self, Self::Guarded | Self::PreShow)
     }
 }
 
@@ -45,6 +51,7 @@ pub fn config(args: &[String]) -> io::Result<Config> {
         "baseline" => Mode::Baseline,
         "unguarded" => Mode::Unguarded,
         "guarded" => Mode::Guarded,
+        "pre-show" => Mode::PreShow,
         _ => return Err(bad_config()),
     };
     Ok(Config {
@@ -58,7 +65,7 @@ pub fn config(args: &[String]) -> io::Result<Config> {
 fn bad_config() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "usage: e8-fixture --run-nonce NONCE --mode baseline|unguarded|guarded --x X --y Y",
+        "usage: e8-fixture --run-nonce NONCE --mode baseline|unguarded|guarded|pre-show --x X --y Y",
     )
 }
 
@@ -68,7 +75,12 @@ mod tests {
 
     #[test]
     fn explicit_modes_and_coordinates() {
-        for mode in [Mode::Baseline, Mode::Unguarded, Mode::Guarded] {
+        for mode in [
+            Mode::Baseline,
+            Mode::Unguarded,
+            Mode::Guarded,
+            Mode::PreShow,
+        ] {
             let arguments = [
                 "--run-nonce",
                 "trial-01",
@@ -87,5 +99,6 @@ mod tests {
             );
         }
         assert!(config(&[]).is_err());
+        assert!(Mode::PreShow.cooperative());
     }
 }

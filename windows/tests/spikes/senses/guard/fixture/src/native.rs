@@ -22,7 +22,7 @@ use windows_sys::Win32::UI::HiDpi::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE,
-    GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
+    GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
     MONITORINFOF_PRIMARY, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW,
     SW_SHOWNOACTIVATE, SetForegroundWindow, ShowWindow, TranslateMessage, WM_CHAR, WM_CLOSE,
     WM_KEYDOWN, WM_KEYUP, WM_QUIT, WNDCLASSW, WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW,
@@ -165,7 +165,7 @@ impl<'a> Evidence<'a> {
             || pid != std::process::id()
             || verified_output(self.window)? != self.output
             || (unsafe { GetWindowLongW(self.window, GWL_EXSTYLE) } as u32 & WS_EX_NOACTIVATE != 0)
-                != (self.config.mode == Mode::Guarded)
+                != self.config.mode.cooperative()
         {
             return Err(io::Error::other(
                 "owned fixture window or test output changed",
@@ -218,7 +218,7 @@ impl<'a> Evidence<'a> {
                 "key_downs": occupancy.downs,
                 "key_ups": occupancy.ups,
                 "attempt_count": attempt_count,
-                "cooperative_placement": self.config.mode == Mode::Guarded,
+                "cooperative_placement": self.config.mode.cooperative(),
             }))
         })?;
         self.emit(out, "done", qpc()?, fields)
@@ -284,7 +284,6 @@ fn create_window(config: &Config) -> io::Result<HWND> {
         return Err(io::Error::last_os_error());
     }
     verified_output(window)?;
-    unsafe { ShowWindow(window, SW_SHOWNOACTIVATE) };
     Ok(window)
 }
 
@@ -308,22 +307,56 @@ pub fn run() -> io::Result<()> {
     if unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    let mut hook =
-        match config.mode {
-            Mode::Guarded => Some(FixtureHook::from_inherited_channel()?.ok_or_else(|| {
+    let mut hook = match config.mode {
+        mode if mode.cooperative() => {
+            Some(FixtureHook::from_inherited_channel()?.ok_or_else(|| {
                 io::Error::other("guarded mode requires the inherited hook channel")
-            })?),
-            _ if std::env::var_os(backstage_fixture_hook::CHANNEL_ENV).is_some() => {
-                return Err(io::Error::other(
-                    "control mode cannot inherit the hook channel",
-                ));
-            }
-            _ => None,
-        };
+            })?)
+        }
+        _ if std::env::var_os(backstage_fixture_hook::CHANNEL_ENV).is_some() => {
+            return Err(io::Error::other(
+                "control mode cannot inherit the hook channel",
+            ));
+        }
+        _ => None,
+    };
     let window = create_window(&config)?;
+    if config.mode != Mode::PreShow {
+        unsafe { ShowWindow(window, SW_SHOWNOACTIVATE) };
+    }
     let evidence = Evidence::new(&config, window)?;
     evidence.verify_window()?;
     let mut out = io::stdout().lock();
+    let commands = stdin_commands();
+    if config.mode == Mode::PreShow {
+        if unsafe { IsWindowVisible(window) } != 0 {
+            return Err(io::Error::other(
+                "the owned fixture was visible before the show gate",
+            ));
+        }
+        evidence.emit(
+            &mut out,
+            "pre-show",
+            qpc()?,
+            json!({"cooperative_placement":true}),
+        )?;
+        let command = commands
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(io::Error::other)??;
+        if command != "show" || unsafe { IsWindowVisible(window) } != 0 {
+            return Err(io::Error::other(
+                "expected an explicit show of the same hidden fixture",
+            ));
+        }
+        evidence.verify_window()?;
+        unsafe { ShowWindow(window, SW_SHOWNOACTIVATE) };
+        evidence.verify_window()?;
+        if unsafe { IsWindowVisible(window) } == 0 || unsafe { GetForegroundWindow() } == window {
+            return Err(io::Error::other(
+                "the contained fixture did not show without activating",
+            ));
+        }
+    }
     evidence.emit(
         &mut out,
         "ready",
@@ -333,7 +366,6 @@ pub fn run() -> io::Result<()> {
             "cooperative_placement": hook.is_some(),
         }),
     )?;
-    let commands = stdin_commands();
     let mut attempts = 0;
     loop {
         let mut message = MSG::default();

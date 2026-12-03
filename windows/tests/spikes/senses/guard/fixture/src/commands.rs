@@ -11,7 +11,7 @@ pub fn command(line: &str, mode: Mode, next_id: u32) -> io::Result<Command> {
     if line == "done" {
         return Ok(Command::Done);
     }
-    if mode != Mode::Baseline
+    if matches!(mode, Mode::Unguarded | Mode::Guarded)
         && next_id <= 10_000
         && let Some(id) = line.strip_prefix("attempt ")
         && id == next_id.to_string()
@@ -37,6 +37,7 @@ mod tests {
             assert!(command("attempt 10001", mode, 10001).is_err());
         }
         assert!(command("attempt 1", Mode::Baseline, 1).is_err());
+        assert!(command("attempt 1", Mode::PreShow, 1).is_err());
         assert_eq!(command("done", Mode::Baseline, 1).unwrap(), Command::Done);
     }
 }

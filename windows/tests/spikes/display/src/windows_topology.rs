@@ -427,7 +427,7 @@ fn verified_monitor(path: &Path) -> Result<HMONITOR> {
     Ok(monitor)
 }
 
-#[cfg(feature = "e1-frames")]
+#[cfg(any(feature = "e1-frames", feature = "e3-probe"))]
 pub(crate) fn require_nonprimary_monitor(path: &Path) -> Result<()> {
     use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
     let monitor = verified_monitor(path)?;
@@ -438,7 +438,7 @@ pub(crate) fn require_nonprimary_monitor(path: &Path) -> Result<()> {
     unsafe { GetMonitorInfoW(monitor, &mut info).ok()? };
     ensure!(
         info.dwFlags & MONITORINFOF_PRIMARY == 0,
-        "The IddCx frame capture target is the primary monitor"
+        "The verified output is the primary monitor"
     );
     Ok(())
 }

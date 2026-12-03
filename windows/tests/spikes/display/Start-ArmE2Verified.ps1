@@ -21,6 +21,7 @@ param(
     [switch]$FirstPartyE1,
     [switch]$FirstPartyE1Doctor,
     [switch]$E3Cursor,
+    [switch]$E8PreShow,
     [string]$E3Archive,
     [guid]$E3VmUuid,
     [string]$E3QemuName,
@@ -41,6 +42,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if ($FirstPartyE1Doctor -and -not $FirstPartyE1) { throw 'FirstPartyE1Doctor requires FirstPartyE1.' }
 if ($FirstPartyE1 -and $E3Cursor) { throw 'Select only one protected first-party E1 or E3 exercise.' }
+if ($E8PreShow -and ($FirstPartyE1 -or $E3Cursor)) { throw 'Select the protected E8 fixture separately.' }
 if (-not $E3Cursor -and @($PSBoundParameters.Keys | Where-Object { $_ -like 'E3*' -and $_ -ne 'E3Cursor' }).Count) {
     throw 'E3 pins require the separate E3Cursor exercise.'
 }
@@ -183,6 +185,7 @@ if ((Test-Path -LiteralPath $run.FullName) -or (Test-Path -LiteralPath $bundle))
 $archiveNames = @('Invoke-ArmE2.ps1', 'Run-ArmE2Console.ps1', 'IddSample.Native.cs',
     'backstage-display-probe.exe', 'control-contract.exe', 'BackstageDisplay.inf', 'BackstageDisplay.dll')
 if ($FirstPartyE1Doctor) { $archiveNames += @($doctorPins.Keys) }
+if ($E8PreShow) { $archiveNames += @('e8-launch.exe', 'e8-fixture.exe', 'backstage_fixture_hook.dll') }
 Add-Type -AssemblyName System.IO.Compression
 function Read-PinnedArchive([string]$Path, [string]$Hash, [string[]]$Names) {
     $archivePath = (Resolve-Path -LiteralPath $Path).ProviderPath
@@ -436,6 +439,7 @@ $entryArgs = @{
     ExpectedComputerName = $ExpectedComputerName; ExpectedMachineGuid = $ExpectedMachineGuid
     ExpectedMacAddress = $ExpectedMacAddress; TaskWaitSeconds = $TaskWaitSeconds
     FirstPartyE1 = $FirstPartyE1; FirstPartyE1Doctor = $FirstPartyE1Doctor
+    E8PreShow = $E8PreShow
 }
 if ($E3Cursor) { $entryArgs.E3CursorPin = $e3Pin }
 $entryScript = Join-Path $bundle 'Invoke-ArmE2.ps1'

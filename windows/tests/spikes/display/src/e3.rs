@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail, ensure};
 use backstage_guard::{
     CursorTrial, GuardActor, GuardActorStatus, GuardLease, GuardScope, GuardSlot,
 };
-use backstage_launch::{Monitor, ProcessIdentity, Window};
+use backstage_launch::{AdoptedWindow, Monitor, ProcessIdentity, Window};
 use serde_json::{Value, json};
 use std::{
     io::{self, BufRead, Write},
@@ -82,9 +82,17 @@ enum Phase {
     CursorRepeat(CursorRepeat),
     Intrusion,
     Elevation,
+    PreShow,
 }
 
 impl Case {
+    pub(crate) fn pre_show() -> Self {
+        Self {
+            front_integrity: MEDIUM,
+            phase: Phase::PreShow,
+        }
+    }
+
     pub(crate) fn parse(case: &str, phase: &str) -> Result<Self> {
         let front_integrity = match case {
             "ordinary" => MEDIUM,
@@ -122,6 +130,14 @@ impl Case {
 }
 
 pub(crate) fn verify_stage() -> Result<()> {
+    verify_protected_stage(false)
+}
+
+pub(crate) fn verify_pre_show_stage() -> Result<()> {
+    verify_protected_stage(true)
+}
+
+fn verify_protected_stage(pre_show: bool) -> Result<()> {
     let raw = unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None)? };
     let directory = unsafe { raw.to_string() };
     unsafe { CoTaskMemFree(Some(raw.0.cast())) };
@@ -132,16 +148,21 @@ pub(crate) fn verify_stage() -> Result<()> {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or_default();
-    ensure!(
+    let suffix = if pre_show {
         stage_name
-            .strip_prefix("Backstage-E3-")
-            .is_some_and(|suffix| (1..=70).contains(&suffix.len())
-                && suffix
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+            .strip_prefix("Backstage-E2-")
+            .and_then(|name| name.strip_suffix(".inputs"))
+    } else {
+        stage_name.strip_prefix("Backstage-E3-")
+    };
+    ensure!(
+        suffix.is_some_and(|suffix| (1..=70).contains(&suffix.len())
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
             && std::fs::canonicalize(stage)?.parent() == Some(&program_files)
             && std::fs::symlink_metadata(stage)?.file_attributes() & 0x400 == 0,
-        "Use the administrator-staged Backstage-E3 directory under native Program Files"
+        "Use the administrator-staged trial directory under native Program Files"
     );
     let mut primary = Default::default();
     unsafe {
@@ -162,7 +183,11 @@ pub(crate) fn verify_stage() -> Result<()> {
     check_read_only(stage, &token)?;
     for file in [
         &image,
-        &stage.join("keys.exe"),
+        &stage.join(if pre_show {
+            "backstage_fixture_hook.dll"
+        } else {
+            "keys.exe"
+        }),
         &stage.join("e8-launch.exe"),
         &stage.join("e8-fixture.exe"),
     ] {
@@ -313,6 +338,10 @@ struct Launcher {
 
 impl Launcher {
     fn spawn(slot: Monitor) -> Result<(Self, Value)> {
+        Self::spawn_fixture(slot, "unguarded", "ready")
+    }
+
+    fn spawn_fixture(slot: Monitor, mode: &str, first_event: &str) -> Result<(Self, Value)> {
         let mut random = [0; 16];
         unsafe { BCryptGenRandom(None, &mut random, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }.ok()?;
         let nonce: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -322,7 +351,7 @@ impl Launcher {
                 "--run-nonce",
                 &nonce,
                 "--mode",
-                "unguarded",
+                mode,
                 "--x",
                 &(slot.left + 100).to_string(),
                 "--y",
@@ -363,14 +392,27 @@ impl Launcher {
                     }
                 }
             })?;
+        // The launcher records the suspension count before releasing the
+        // cooperative initialization pipe in the gated test.
+        let resume = (mode == "pre-show")
+            .then(|| launcher.receive())
+            .transpose()?;
         let ready = launcher.receive()?;
         ensure!(
-            ready["event"] == "ready"
-                && ready["mode"] == "unguarded"
-                && ready["run_nonce"] == nonce,
+            ready["event"] == first_event && ready["mode"] == mode && ready["run_nonce"] == nonce,
             "Challenger failed to start with the exact trial nonce"
         );
         let pid = fixture_pid(&ready)?;
+        if let Some(resume) = resume {
+            ensure!(
+                resume["event"] == "launcher-resumed"
+                    && resume["run_nonce"] == nonce
+                    && resume["fixture_pid"] == pid
+                    && resume["previous_suspend_count"] == 1
+                    && resume["private_job"] == true,
+                "Fixture suspension and job receipt did not match"
+            );
+        }
         launcher.fixture = Some(Handle(unsafe {
             OpenProcess(PROCESS_SYNCHRONIZE, false, pid)?
         }));
@@ -491,6 +533,16 @@ fn token_integrity(token: &Handle) -> Result<u32> {
 
 impl Fixture {
     fn open(pid: u32, class: PCWSTR, executable: &str, expected: u32) -> Result<Self> {
+        Self::open_at_visibility(pid, class, executable, expected, true)
+    }
+
+    fn open_at_visibility(
+        pid: u32,
+        class: PCWSTR,
+        executable: &str,
+        expected: u32,
+        visible: bool,
+    ) -> Result<Self> {
         let mut own_session = 0;
         let mut session = 0;
         unsafe {
@@ -554,11 +606,15 @@ impl Fixture {
             process,
             birth,
         };
-        fixture.check(class)?;
+        fixture.check_visibility(class, visible)?;
         Ok(fixture)
     }
 
     fn check(&self, class: PCWSTR) -> Result<Monitor> {
+        self.check_visibility(class, true)
+    }
+
+    fn check_visibility(&self, class: PCWSTR, visible: bool) -> Result<Monitor> {
         let mut pid = 0;
         let mut name = [0; 64];
         let length = unsafe { GetClassNameW(self.hwnd, &mut name) };
@@ -569,7 +625,8 @@ impl Fixture {
                 && length > 0
                 && &name[..length as usize] == unsafe { class.as_wide() }
                 && unsafe {
-                    IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool()
+                    IsWindowVisible(self.hwnd).as_bool() == visible
+                        && !IsIconic(self.hwnd).as_bool()
                 },
             "Fixture identity or visibility changed"
         );
@@ -607,6 +664,74 @@ fn cursor_inside(bounds: Monitor) -> Result<bool> {
 }
 
 struct Lease(GuardLease);
+
+fn pre_show_fixture(slot: Monitor, verify: impl Fn() -> Result<()>) -> Result<()> {
+    let class = windows::core::w!("BackstageE8Challenger");
+    verify()?;
+    let (mut launcher, pre) = Launcher::spawn_fixture(slot, "pre-show", "pre-show")?;
+    let pid = fixture_pid(&pre)?;
+    let fixture = Fixture::open_at_visibility(pid, class, "e8-fixture.exe", MEDIUM, false)?;
+    let hwnd = fixture.hwnd.0 as usize;
+    let identity = ProcessIdentity {
+        pid,
+        created_at: fixture.birth,
+    };
+    let window_record = format!("{hwnd:#x}");
+    let before = fixture.check_visibility(class, false)?;
+    ensure!(
+        pre["fixture_birth_100ns"] == fixture.birth
+            && pre["fixture_window"] == window_record
+            && pre["cooperative_placement"] == true
+            && wholly_inside(before, slot)
+            && unsafe { GetForegroundWindow() } != fixture.hwnd,
+        "The exact fixture is not hidden inside the leased nonprimary output"
+    );
+    // Adoption accepts a visible, restored HWND only. Preserve that production boundary.
+    ensure!(
+        AdoptedWindow::prepare(hwnd).is_err(),
+        "A hidden fixture was eligible for adoption"
+    );
+    emit(
+        json!({"event":"e8-hidden-verified","fixturePid":pid,"fixtureBirth":fixture.birth,
+        "fixtureWindow":window_record,"windowBounds":before,"slotBounds":slot,"qpc":pre["qpc"]}),
+    )?;
+    verify()?;
+    launcher.send("show")?;
+    let shown = launcher.receive()?;
+    let after = fixture.check(class)?;
+    ensure!(
+        shown["event"] == "ready"
+            && shown["mode"] == "pre-show"
+            && shown["run_nonce"] == pre["run_nonce"]
+            && shown["fixture_pid"] == pid
+            && shown["fixture_birth_100ns"] == fixture.birth
+            && shown["fixture_window"] == window_record
+            && shown["cooperative_placement"] == true
+            && shown["fixture_foreground"] == false
+            && shown["qpc"]
+                .as_i64()
+                .zip(pre["qpc"].as_i64())
+                .is_some_and(|(second, first)| second > first)
+            && after == before
+            && unsafe { GetForegroundWindow() } != fixture.hwnd,
+        "The same fixture did not show without a move or activation"
+    );
+    verify()?;
+    let adoption = AdoptedWindow::prepare(hwnd)?;
+    ensure!(
+        adoption.identity() == identity && adoption.ownership().owns_window(hwnd, identity)?,
+        "Visible adoption preflight did not preserve the owned fixture identity"
+    );
+    launcher.finish(&pre)?;
+    verify()?;
+    emit(
+        json!({"event":"e8-pre-show-proof","slotBounds":slot,"windowBounds":after,
+        "fixturePid":pid,"fixtureBirth":fixture.birth,"fixtureWindow":window_record,
+        "preShowQpc":pre["qpc"],"shownQpc":shown["qpc"],"runNonce":pre["run_nonce"],
+        "previousSuspendCount":1,"privateJob":true,
+        "hiddenVerified":true,"fixtureNotForegroundAtShow":true,"adoptionPrepared":true,"processesJoined":true}),
+    )
+}
 
 impl Drop for Lease {
     fn drop(&mut self) {
@@ -852,6 +977,21 @@ pub(crate) fn run(case: Case, path: &Path, verify: impl Fn() -> Result<()>) -> R
             .checked_add(i32::try_from(path.bounds.height)?)
             .context("bounds overflow")?,
     };
+    if case.phase == Phase::PreShow {
+        crate::windows_topology::require_nonprimary_monitor(path)?;
+        return pre_show_fixture(slot, || {
+            verify()?;
+            ensure!(
+                crate::windows_topology::Config::active()?
+                    .snapshot()?
+                    .paths
+                    .len()
+                    == 2,
+                "E8 requires one original output and one leased nonprimary output"
+            );
+            crate::windows_topology::require_nonprimary_monitor(path)
+        });
+    }
     let (mut launcher, ready) = Launcher::spawn(slot)?;
     let challenger = fixture_pid(&ready)?;
     let commands = Commands::start()?;

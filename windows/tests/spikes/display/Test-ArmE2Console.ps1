@@ -23,6 +23,11 @@ function Invoke-LoggedProbe([string]$Name, [string]$Program, [string[]]$ProbeArg
 }
 
 function Get-Content([string]$LiteralPath) {
+    if ((Split-Path -Leaf $LiteralPath) -eq 'e8-pre-show.stdout.txt') {
+        '{"event":"e8-pre-show-proof","previousSuspendCount":1,"privateJob":true,"hiddenVerified":true,"fixtureNotForegroundAtShow":true,"adoptionPrepared":true,"processesJoined":true}'
+        '{"event":"production-cleanup","data":{"allSlotsFree":true,"originalTopologyRestored":true,"originalSavedTopologyRestored":true,"releaseErrors":[]}}'
+        return
+    }
     if ((Split-Path -Leaf $LiteralPath) -eq 'result.json' -and $config.e3Cursor) {
         return ($e3Result | ConvertTo-Json -Compress)
     }
@@ -63,6 +68,28 @@ foreach ($failure in 'probe', 'completion', 'baseline') {
     }
 }
 Write-Output 'ARM E2 stops after a probe, completion or topology failure.'
+
+function New-Item([string]$Path, [string]$ItemType) {
+    if ((Split-Path -Leaf $Path) -ne 'e8-home' -or $ItemType -ne 'Directory') {
+        throw 'Unexpected private directory in the E8 fixture test.'
+    }
+}
+$config = [pscustomobject]@{ firstPartyE1 = $false; firstPartyE1Doctor = $false; e3Cursor = $null; e8PreShow = $true }
+$calls.Clear()
+Invoke-Exercise
+if (($calls -join ',') -cne 'discover,e8-pre-show' -or $result.e8PreShow.hiddenVerified -ne $true) {
+    throw 'Optional E8 did not follow the exact one-lease fixture sequence.'
+}
+$calls.Clear()
+$config.firstPartyE1 = $true
+$message = $null
+try { Invoke-Exercise }
+catch { $message = $_.Exception.Message }
+if ($message -ne 'Select the protected E8 fixture separately.' -or $calls.Count) {
+    throw 'Combined E8 and E1 selection reached the fixture launcher.'
+}
+$config = [pscustomobject]@{ firstPartyE1 = $false; firstPartyE1Doctor = $false; e3Cursor = $null }
+Write-Output 'ARM E2 keeps the optional E8 fixture separate from install and input scenarios.'
 
 $calls = [Collections.Generic.List[string]]::new()
 $config.firstPartyE1Doctor = $true

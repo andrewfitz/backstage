@@ -304,7 +304,9 @@ pub fn run() -> io::Result<()> {
         stdout.as_raw_handle(),
         stderr.as_raw_handle(),
     ];
-    let hook = (config.mode == Mode::Guarded)
+    let hook = config
+        .mode
+        .cooperative()
         .then(|| -> io::Result<_> { Ok((pipe(false)?, pipe(true)?)) })
         .transpose()?;
     let child_hook = hook
@@ -372,8 +374,22 @@ pub fn run() -> io::Result<()> {
     {
         return Err(io::Error::other("unexpected fixture image or architecture"));
     }
-    if unsafe { ResumeThread(thread.as_raw_handle()) } != 1 {
+    let previous_suspend_count = unsafe { ResumeThread(thread.as_raw_handle()) };
+    if previous_suspend_count != 1 {
         return Err(io::Error::other("expected a suspended fixture thread"));
+    }
+    if config.mode == Mode::PreShow {
+        let mut stdout = io::stdout().lock();
+        writeln!(
+            stdout,
+            "{}",
+            serde_json::json!({
+                "event":"launcher-resumed", "run_nonce":config.nonce,
+                "fixture_pid":info.dwProcessId,"previous_suspend_count":previous_suspend_count,
+                "private_job":true,
+            })
+        )?;
+        stdout.flush()?;
     }
     let _channel = if let Some(((command, child_command), (reply, child_reply))) = hook {
         drop((child_command, child_reply));

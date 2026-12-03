@@ -365,6 +365,10 @@ function Get-E3PilotResult([string]$Mode) {
 }
 
 function Invoke-Exercise {
+    $e8PreShow = $config.PSObject.Properties['e8PreShow'] -and $config.e8PreShow
+    if ($e8PreShow -and ($config.firstPartyE1 -or $config.e3Cursor)) {
+        throw 'Select the protected E8 fixture separately.'
+    }
     if ($config.firstPartyE1Doctor -and -not $config.firstPartyE1) {
         throw 'FirstPartyE1Doctor requires FirstPartyE1.'
     }
@@ -384,6 +388,28 @@ function Invoke-Exercise {
         throw 'Discovery did not identify the exact trial devnode and control interface.'
     }
     $result.device = $device
+    $pinnedInterface = $pins + @($device.devicePath, $device.instanceId, $device.interfaceGuid)
+    if ($e8PreShow) {
+        $name = 'e8-pre-show'
+        $privateHome = Join-Path $out 'e8-home'
+        New-Item -Path $privateHome -ItemType Directory | Out-Null
+        Invoke-LoggedProbe $name $probe (@($name) + $pinnedInterface + @($privateHome))
+        Assert-Complete $name
+        Assert-Baseline $name
+        $records = @(Get-Content -LiteralPath (Join-Path $out "$name.stdout.txt") | ConvertFrom-Json)
+        $proof = @($records | Where-Object event -ceq 'e8-pre-show-proof')
+        $cleanup = @($records | Where-Object event -ceq 'production-cleanup')
+        if ($proof.Count -ne 1 -or $proof[0].previousSuspendCount -ne 1 -or $proof[0].privateJob -ne $true -or
+            $proof[0].hiddenVerified -ne $true -or
+            $proof[0].fixtureNotForegroundAtShow -ne $true -or $proof[0].adoptionPrepared -ne $true -or
+            $proof[0].processesJoined -ne $true -or $cleanup.Count -ne 1 -or
+            $cleanup[0].data.allSlotsFree -ne $true -or $cleanup[0].data.originalTopologyRestored -ne $true -or
+            $cleanup[0].data.originalSavedTopologyRestored -ne $true -or $cleanup[0].data.releaseErrors.Count) {
+            throw 'E8 did not verify its fixed fixture stages and lease cleanup.'
+        }
+        $result.e8PreShow = $proof[0]
+        return
+    }
     Invoke-LoggedProbe 'control-contract' $contract @($device.devicePath)
     Assert-Baseline 'control-contract'
     if ($config.e3Cursor) {
@@ -437,7 +463,6 @@ function Invoke-Exercise {
         $result.e3Cursor = [ordered]@{ archiveSha256 = $e3.archiveSha256; measurement = $measurement }
         return
     }
-    $pinnedInterface = $pins + @($device.devicePath, $device.instanceId, $device.interfaceGuid)
     if ($config.firstPartyE1) {
         $name = 'e1-firstparty'
         $privateHome = Join-Path $out 'firstparty-home'

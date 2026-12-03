@@ -16,6 +16,7 @@ param(
     [ValidateRange(45, 1200)][int]$TaskWaitSeconds = 420,
     [switch]$FirstPartyE1,
     [switch]$FirstPartyE1Doctor,
+    [switch]$E8PreShow,
     [hashtable]$E3CursorPin
 )
 
@@ -24,6 +25,9 @@ $ErrorActionPreference = 'Stop'
 if ($FirstPartyE1Doctor -and -not $FirstPartyE1) { throw 'FirstPartyE1Doctor requires FirstPartyE1.' }
 if ($FirstPartyE1 -and $PSBoundParameters.ContainsKey('E3CursorPin')) {
     throw 'Select only one protected first-party E1 or E3 exercise.'
+}
+if ($E8PreShow -and ($FirstPartyE1 -or $PSBoundParameters.ContainsKey('E3CursorPin'))) {
+    throw 'Select the protected E8 fixture separately.'
 }
 $entry = Join-Path $TrustedBundle 'Invoke-ArmE2.ps1'
 $run = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RunDirectory)
@@ -40,6 +44,7 @@ if ($FirstPartyE1Doctor) {
         if ($PinnedInputs[$name] -ine $doctorPins[$name]) { throw "Unexpected doctor binary pin: $name." }
     }
 }
+if ($E8PreShow) { $inputNames += @('e8-launch.exe', 'e8-fixture.exe', 'backstage_fixture_hook.dll') }
 if ($PinnedInputs.Count -ne $inputNames.Count) { throw 'Expected the complete authenticated input set.' }
 foreach ($name in $inputNames) {
     $path = Join-Path $TrustedBundle $name
@@ -273,6 +278,7 @@ function Save-ConsoleConfig {
         signedPackage = $consolePackage
         baselineTopology = $topology; firstPartyE1 = $FirstPartyE1.IsPresent
         firstPartyE1Doctor = $FirstPartyE1Doctor.IsPresent
+        e8PreShow = $E8PreShow.IsPresent
         frameCaptureDirectory = $captureDirectory; frameTriggers = $frameTriggers; frameMailbox = $frameMailbox
         e3Cursor = $e3Cursor
     } | ConvertTo-Json -Depth 30 | Set-Content -LiteralPath $pending -Encoding UTF8
@@ -524,6 +530,11 @@ $sourceDll = Join-Path $TrustedBundle 'BackstageDisplay.dll'
 $nodeProbe = Join-Path $TrustedBundle 'backstage-display-probe.exe'
 $contract = Join-Path $TrustedBundle 'control-contract.exe'
 foreach ($path in $sourceDll, $nodeProbe, $contract) { Assert-Arm64File $path }
+if ($E8PreShow) {
+    foreach ($name in 'e8-launch.exe', 'e8-fixture.exe', 'backstage_fixture_hook.dll') {
+        Assert-Arm64File (Join-Path $TrustedBundle $name)
+    }
+}
 if ($FirstPartyE1Doctor) {
     foreach ($name in $doctorPins.Keys) { Assert-Arm64File (Join-Path $TrustedBundle $name) }
 }
@@ -581,7 +592,7 @@ $instance = 'ROOT\BACKSTAGEDISPLAY\0000'
 $powerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $pnputil = Join-Path $env:SystemRoot 'System32\pnputil.exe'
 $reportPath = Join-Path $protected 'result.json'
-$trialName = if ($FirstPartyE1Doctor) { 'e1-firstparty-doctor' } elseif ($FirstPartyE1) { 'e1-firstparty' } else { 'e2' }
+$trialName = if ($E8PreShow) { 'e8-pre-show' } elseif ($FirstPartyE1Doctor) { 'e1-firstparty-doctor' } elseif ($FirstPartyE1) { 'e1-firstparty' } else { 'e2' }
 $report = [ordered]@{
     ok = $false; phase = 'preflight'; runId = $runId; platform = 'ARM64'; kitVersion = $KitVersion
     trial = $trialName

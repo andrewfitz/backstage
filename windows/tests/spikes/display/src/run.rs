@@ -706,6 +706,28 @@ pub fn execute() -> Result<()> {
             };
             crate::production::e3_owned(&guest, &device, directory.as_ref(), case, phase)
         }
+        #[cfg(feature = "e3-probe")]
+        [mode, name, guid, mac, path, instance, class, directory] if mode == "e8-pre-show" => {
+            ensure!(
+                instance.eq_ignore_ascii_case(backstage_driver_setup::INSTANCE_ID),
+                "E8 requires the exact Backstage trial devnode"
+            );
+            let guest = GuestPin {
+                name: name.clone(),
+                machine_guid: guid.clone(),
+                mac: mac.clone(),
+            };
+            let device = DevicePin {
+                path: path.clone(),
+                instance: instance.clone(),
+                class: class.clone(),
+            };
+            guest.verify()?;
+            Session::read()?.require_console()?;
+            crate::e3::verify_pre_show_stage()?;
+            let _lock = ExperimentLock::acquire()?;
+            crate::production::e8_pre_show(&guest, &device, directory.as_ref())
+        }
         [mode, rest @ ..]
             if (mode == "e2" && rest.len() == 10)
                 || (mode == "production-e2" && rest.len() == 11) =>
