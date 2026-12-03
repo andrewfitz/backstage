@@ -14,10 +14,18 @@ function Add-TrialStoreCertificate {
     [BackstageE1.CertificateStore]::Add($Store, $certificate)
 }
 
+function Initialize-TrialTrustStores {
+    foreach ($store in $trialTrustStores) {
+        [BackstageE1.CertificateStore]::Initialize($store)
+    }
+}
+
 function Add-TrialTrust {
     param([Collections.Generic.List[string]]$AcquiredStores)
 
     if ($state.trustedStores.Count) { throw 'The trial has recorded signer trust. Run Cleanup before starting another trial.' }
+    # Initialize the normal physical stores before the certificate provider opens their logical views.
+    Initialize-TrialTrustStores
     $existing = @(Get-ExistingTrialTrustStores -Stores $trialTrustStores)
     if ($existing.Count) {
         throw "The signer already exists in LocalMachine $($existing -join ', '). Prepare a fresh trial signer."

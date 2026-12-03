@@ -7,6 +7,7 @@ function Reset-Trial {
     $script:fake = @{
         entries = @{}
         calls = [Collections.Generic.List[string]]::new()
+        initialized = $false
         failImport = $null
         hideReadback = $null
         failPackage = $false
@@ -19,6 +20,7 @@ function Reset-Trial {
 
 function Test-Path {
     param([string]$LiteralPath)
+    if (-not $fake.initialized) { throw 'The certificate provider was read before physical-store initialization.' }
     if ($fake.hideReadback -eq $LiteralPath -and $fake.entries.ContainsKey($LiteralPath)) {
         $fake.hideReadback = $null
         return $false
@@ -29,9 +31,14 @@ function Test-Path {
 function Add-TrialStoreCertificate {
     param([string]$Store)
 
+    if (-not $fake.initialized) { throw 'The store was not initialized before import.' }
     $fake.calls.Add("import $store")
     if ($store -eq $fake.failImport) { throw "Injected $store import failure." }
     $fake.entries["Cert:\LocalMachine\$store\$($state.thumbprint)"] = $true
+}
+
+function Initialize-TrialTrustStores {
+    $fake.initialized = $true
 }
 
 function Remove-Item {
@@ -60,6 +67,7 @@ try { Add-TrialTrust -AcquiredStores $acquired }
 catch { $rejection = $_.Exception.Message }
 finally { $cleanupErrors = @(Invoke-TrialCleanup -Stores $acquired) }
 Assert-True ($rejection -match 'already exists.*TrustedPublisher') 'Expected a signer preflight rejection.'
+Assert-True $fake.initialized 'Expected physical-store initialization before the first logical read.'
 Assert-True ($acquired.Count -eq 0 -and $state.trustedStores.Count -eq 0) 'Preflight recorded unexpected ownership.'
 Assert-True ((Test-Path -LiteralPath $publisher) -and -not (Test-Path -LiteralPath $root)) 'Preflight rollback changed existing trust.'
 Assert-True (($fake.calls -join ',') -eq 'remove device,remove package') 'Preflight attempted a certificate mutation.'

@@ -24,7 +24,7 @@ namespace BackstageE1
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool CertCloseStore(IntPtr store, uint flags);
 
-        public static void Add(string name, X509Certificate2 certificate)
+        private static IntPtr Open(string name)
         {
             if (name != "Root" && name != "TrustedPublisher")
                 throw new ArgumentException("Unexpected trial certificate store.", "name");
@@ -33,7 +33,17 @@ namespace BackstageE1
             IntPtr store = CertOpenStore(SystemRegistryUnicode, 0, IntPtr.Zero, LocalMachine, name);
             if (store == IntPtr.Zero)
                 throw StoreError("Open", name, Marshal.GetLastWin32Error());
+            return store;
+        }
 
+        public static void Initialize(string name)
+        {
+            CertCloseStore(Open(name), 0);
+        }
+
+        public static void Add(string name, X509Certificate2 certificate)
+        {
+            IntPtr store = Open(name);
             try
             {
                 bool added = CertAddCertificateContextToStore(store, certificate.Handle, AddNew, IntPtr.Zero);
