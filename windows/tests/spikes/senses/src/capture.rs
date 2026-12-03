@@ -607,6 +607,7 @@ fn collect(
 
 struct BaselineObservation {
     window: HWND,
+    window_pid: u32,
     owned: bool,
     visible: bool,
     iconic: bool,
@@ -615,6 +616,7 @@ struct BaselineObservation {
     center: Option<POINT>,
     center_on_monitor: bool,
     center_hit: HWND,
+    center_root: HWND,
     center_pid: u32,
     center_in_fixture_tree: bool,
     foreground: HWND,
@@ -635,6 +637,7 @@ impl BaselineObservation {
         let center_hit = center
             .map(|point| unsafe { WindowFromPoint(point) })
             .unwrap_or_default();
+        let window_pid = desktop::window_pid(window);
         let center_pid = desktop::window_pid(center_hit);
         let center_in_fixture_tree = !center_hit.is_invalid()
             && center_pid == fixture.pid
@@ -651,8 +654,8 @@ impl BaselineObservation {
         .is_ok();
         Self {
             window,
-            owned: desktop::window_pid(window) == fixture.pid
-                && desktop::window_title(window) == fixture.title,
+            window_pid,
+            owned: window_pid == fixture.pid && desktop::window_title(window) == fixture.title,
             visible: unsafe { IsWindowVisible(window) }.as_bool(),
             iconic: unsafe { IsIconic(window) }.as_bool(),
             cloaked: cloak_known.then_some(cloaked),
@@ -660,6 +663,7 @@ impl BaselineObservation {
             center,
             center_on_monitor,
             center_hit,
+            center_root: unsafe { GetAncestor(center_hit, GA_ROOT) },
             center_pid,
             center_in_fixture_tree,
             foreground: unsafe { GetForegroundWindow() },
@@ -674,18 +678,22 @@ impl BaselineObservation {
             && self.center_on_monitor
     }
 
-    fn positive(&self, fixture: &desktop::Fixture) -> Option<Sample> {
+    fn positive(&self, fixture: &desktop::Fixture, secure: bool) -> Option<Sample> {
         let rect = self.bounds?;
-        (self.drawable() && self.center_pid == fixture.pid).then_some(Sample {
-            window: self.window.0.addr(),
-            bounds: [rect.left, rect.top, rect.right, rect.bottom],
-            center_hit: self.center_hit.0.addr(),
-        })
+        (self.drawable()
+            && self.center_pid == fixture.pid
+            && (!secure || self.center_root == self.window))
+            .then_some(Sample {
+                window: self.window.0.addr(),
+                bounds: [rect.left, rect.top, rect.right, rect.bottom],
+                center_hit: self.center_hit.0.addr(),
+            })
     }
 
     fn diagnostic(&self) -> Value {
         json!({
             "hwnd": self.window.0.addr(),
+            "windowPid": self.window_pid,
             "owned": self.owned,
             "visible": self.visible,
             "minimized": self.iconic,
@@ -694,6 +702,8 @@ impl BaselineObservation {
             "center": self.center.map(|point| [point.x, point.y]),
             "centerOnMonitor": self.center_on_monitor,
             "centerHit": self.center_hit.0.addr(),
+            "centerRoot": self.center_root.0.addr(),
+            "centerRootPid": desktop::window_pid(self.center_root),
             "centerPid": self.center_pid,
             "centerInFixtureTree": self.center_in_fixture_tree,
             "foreground": self.foreground.0.addr(),
@@ -702,19 +712,29 @@ impl BaselineObservation {
     }
 }
 
-fn capture_baseline(fixture: &desktop::Fixture) -> Result<(BaselineObservation, Option<String>)> {
+fn capture_baseline(
+    fixture: &desktop::Fixture,
+    secure: bool,
+) -> Result<(BaselineObservation, Option<String>)> {
     let started = Instant::now();
     let mut stable = Stability::default();
     let mut last = None;
     let mut raise = None;
+    let mut placement = None;
     let baseline = wait(Duration::from_secs(12), || {
+        if secure {
+            ensure!(
+                desktop::input_desktop()? == "Default",
+                "input left Default before the fixture baseline"
+            );
+        }
         let Some(window) = fixture.find_window(false)? else {
             stable.observe(started.elapsed(), None);
             last = None;
             return Ok(None);
         };
         let observation = BaselineObservation::read(fixture, window);
-        let positive = observation.positive(fixture);
+        let positive = observation.positive(fixture, secure);
         if stable.observe(started.elapsed(), positive) {
             return Ok(Some(observation));
         }
@@ -747,28 +767,96 @@ fn capture_baseline(fixture: &desktop::Fixture) -> Result<(BaselineObservation, 
                 Err(error) => error.to_string(),
             });
         }
+        if secure
+            && placement.is_none()
+            && started.elapsed() >= Duration::from_secs(1)
+            && positive.is_none()
+            && observation.drawable()
+            && !observation.center_root.is_invalid()
+            && observation.center_root != observation.window
+        {
+            placement = Some(avoid_baseline_occluder(&observation));
+        }
         last = Some(observation);
         Ok(None)
     })
     .with_context(|| {
         format!(
             "probe fixture baseline; last observation: {}",
-            baseline_diagnostic(&last, &raise)
+            baseline_diagnostic(&last, &raise, placement)
         )
     })?;
     let baseline = baseline.with_context(|| {
         format!(
             "fixture did not reach a stable visible center hit within 12 s; last observation: {}",
-            baseline_diagnostic(&last, &raise)
+            baseline_diagnostic(&last, &raise, placement)
         )
     })?;
     Ok((baseline, raise))
 }
 
-fn baseline_diagnostic(last: &Option<BaselineObservation>, raise: &Option<String>) -> Value {
+fn avoid_baseline_occluder(observation: &BaselineObservation) -> &'static str {
+    let (Some(bounds), Some(center)) = (observation.bounds, observation.center) else {
+        return "missing-fixture-geometry";
+    };
+    let Ok(occluder) = desktop::window_rect(observation.center_root) else {
+        return "missing-occluder-geometry";
+    };
+    let monitor = unsafe { MonitorFromPoint(center, MONITOR_DEFAULTTONULL) };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if monitor.is_invalid() || !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        return "missing-work-area";
+    }
+    let work = info.rcWork;
+    let width = bounds.right - bounds.left;
+    let height = bounds.bottom - bounds.top;
+    let left = work.left + 16;
+    let top = work.top + 16;
+    let right = work.right - width - 16;
+    let bottom = work.bottom - height - 16;
+    if right < left || bottom < top {
+        return "fixture-does-not-fit";
+    }
+    for (x, y) in [(right, top), (left, bottom), (right, bottom), (left, top)] {
+        if x < occluder.right
+            && x + width > occluder.left
+            && y < occluder.bottom
+            && y + height > occluder.top
+        {
+            continue;
+        }
+        let moved = unsafe {
+            SetWindowPos(
+                observation.window,
+                None,
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS,
+            )
+        };
+        return if moved.is_ok() {
+            "requested"
+        } else {
+            "request-failed"
+        };
+    }
+    "no-nonoverlapping-placement"
+}
+
+fn baseline_diagnostic(
+    last: &Option<BaselineObservation>,
+    raise: &Option<String>,
+    placement: Option<&str>,
+) -> Value {
     json!({
         "fixture": last.as_ref().map(BaselineObservation::diagnostic),
         "ownedRaise": raise,
+        "ownedPlacement": placement,
     })
 }
 
@@ -786,7 +874,8 @@ pub fn run(
     } else {
         "static"
     };
-    let (baseline, raise) = capture_baseline(fixture)?;
+    let secure = matches!(scenario, "locked" | "uac");
+    let (baseline, raise) = capture_baseline(fixture, secure)?;
     let window = baseline.window;
     let bounds = baseline
         .bounds
@@ -809,8 +898,8 @@ pub fn run(
 
     desktop::wait_for_evidence(gate)?;
     let current = BaselineObservation::read(fixture, window);
-    let at_ready = baseline.positive(fixture);
-    let after_gate = current.positive(fixture);
+    let at_ready = baseline.positive(fixture, secure);
+    let after_gate = current.positive(fixture, secure);
     let same_target = if trace
         .as_ref()
         .is_some_and(|trace| trace.verify_electron_tree)
@@ -910,7 +999,6 @@ pub fn run(
         None
     };
 
-    let secure = matches!(scenario, "locked" | "uac");
     let desktop_before = if secure {
         emit(json!({"event":"await-desktop-change","scenario":scenario}))?;
         let observation = wait(Duration::from_secs(20), secure_desktop_observation)?
