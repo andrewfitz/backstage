@@ -7,11 +7,19 @@ param(
     [string]$OutputPath,
     [switch]$Observe,
     [ValidateRange(1, 300)]
-    [int]$FixtureStartupTimeoutSeconds = 30
+    [int]$FixtureStartupTimeoutSeconds = 30,
+    [string]$PreparedManifestPath,
+    [ValidatePattern('^[a-fA-F0-9]{64}$')][string]$PreparedManifestSha256
 )
 
 $ErrorActionPreference = 'Stop'
 if ($env:OS -ne 'Windows_NT') { throw 'This probe requires Windows.' }
+if ([bool]$PreparedManifestPath -ne [bool]$PreparedManifestSha256) {
+    throw 'Supply both the prepared manifest path and its SHA-256.'
+}
+if ($PreparedManifestPath) {
+    $PreparedManifestPath = (Resolve-Path -LiteralPath $PreparedManifestPath).Path
+}
 
 function Get-DispatchTimeoutMessage([string]$State, [string]$Code) {
     $stateUnknown = $State -in '', 'Unknown'
@@ -52,6 +60,9 @@ try {
     $actionArgs = '-NoProfile -NonInteractive -WindowStyle Hidden -MTA -ExecutionPolicy RemoteSigned ' +
         "-File `"$script`" -Probe $Probe -ResultPath `"$resultPath`" -RunId $runId " +
         "-DeadlineTimestamp $deadline -FixtureStartupTimeoutSeconds $FixtureStartupTimeoutSeconds"
+    if ($PreparedManifestPath) {
+        $actionArgs += " -PreparedManifestPath `"$PreparedManifestPath`" -PreparedManifestSha256 $PreparedManifestSha256"
+    }
     $action = New-ScheduledTaskAction -Execute $powershell -Argument $actionArgs
     $principal = New-ScheduledTaskPrincipal -UserId $identity.User.Value -LogonType Interactive -RunLevel Limited
     $limit = New-TimeSpan -Seconds ($TimeoutSeconds + 10)

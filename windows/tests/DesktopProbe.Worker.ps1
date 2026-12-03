@@ -9,7 +9,9 @@ param(
     [Parameter(Mandatory)]
     [long]$DeadlineTimestamp,
     [Parameter(Mandatory)]
-    [int]$FixtureStartupTimeoutSeconds
+    [int]$FixtureStartupTimeoutSeconds,
+    [string]$PreparedManifestPath,
+    [ValidatePattern('^[a-fA-F0-9]{64}$')][string]$PreparedManifestSha256
 )
 
 $ErrorActionPreference = 'Stop'
@@ -17,6 +19,16 @@ $progressPath = [IO.Path]::ChangeExtension($ResultPath, 'progress')
 
 function Write-WorkerStage([string]$Stage) {
     Add-Content -LiteralPath $progressPath -Value $Stage -Encoding Ascii -ErrorAction SilentlyContinue
+}
+
+function Get-PreparedAssembly([string]$Directory, [string]$Name, [string]$Source, $Entry) {
+    $dll = Join-Path $Directory "$Name.dll"
+    $hash = (Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($hash -cne $Entry.sha256 -or (Get-FileHash -LiteralPath $Source -Algorithm SHA256).Hash -ine $Entry.sourceSha256) {
+        throw "Prepared $Name does not match the manifest or current source."
+    }
+    Assert-BackstageTestImage -Path $dll -Machine 0x8664 -Dll
+    @{ path = $dll; sha256 = $hash; sourceSha256 = $Entry.sourceSha256 }
 }
 
 function Wait-Evidence(
@@ -123,6 +135,9 @@ function Invoke-FixtureWalk {
     $launcher = Join-Path $PSScriptRoot '..\fixtures\winforms\Run-Fixture.ps1'
     $arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -STA -ExecutionPolicy RemoteSigned ' +
         "-File `"$launcher`" -RunId $RunId -OwnerProcessId $PID"
+    if ($preparedFixture) {
+        $arguments += " -PreparedAssemblyPath `"$($preparedFixture.path)`" -PreparedAssemblySha256 $($preparedFixture.sha256)"
+    }
     $fixture = $null
     $mainWindow = $null
     $title = "Backstage fixture $RunId"
@@ -223,9 +238,37 @@ function Invoke-FixtureWalk {
 
 $steps = [Collections.Generic.List[object]]::new()
 $result = [ordered]@{ schema = 1; probe = $Probe; ok = $false; steps = $steps }
+$preparedFixture = $null
 try {
-    Write-WorkerStage 'native-compile'
-    Add-Type -Path (Join-Path $PSScriptRoot 'DesktopProbe.Native.cs') -ReferencedAssemblies System.Drawing
+    $nativeSource = Join-Path $PSScriptRoot 'DesktopProbe.Native.cs'
+    if ([bool]$PreparedManifestPath -ne [bool]$PreparedManifestSha256) {
+        throw 'Supply both the prepared manifest path and its SHA-256.'
+    }
+    if ($PreparedManifestPath) {
+        Write-WorkerStage 'prepared-assembly-load'
+        if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64' -or $env:PROCESSOR_ARCHITEW6432) {
+            throw 'Prepared assemblies require a native AMD64 process.'
+        }
+        $manifestPath = (Resolve-Path -LiteralPath $PreparedManifestPath).Path
+        $manifestHash = (Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($manifestHash -ine $PreparedManifestSha256) { throw 'Unexpected prepared manifest SHA-256.' }
+        $manifest = Get-Content -Raw -LiteralPath $manifestPath | ConvertFrom-Json
+        if ($manifest.schema -ne 1 -or $manifest.architecture -cne 'x64') { throw 'Unexpected prepared assembly manifest.' }
+        $directory = Split-Path -Parent $manifestPath
+        . (Join-Path $PSScriptRoot '..\scripts\WindowsTestContext.ps1')
+        $native = Get-PreparedAssembly $directory 'DesktopProbe.Native' $nativeSource $manifest.native
+        if ($Probe -eq 'FixtureWalk') {
+            $fixtureSource = Join-Path $PSScriptRoot '..\fixtures\winforms\PhaseZeroFixture.cs'
+            $preparedFixture = Get-PreparedAssembly $directory 'PhaseZeroFixture' $fixtureSource $manifest.fixture
+        }
+        $result.preparedAssemblies = [ordered]@{
+            manifestSha256 = $manifestHash; native = $native; fixture = $preparedFixture
+        }
+        Add-Type -Path $native.path
+    } else {
+        Write-WorkerStage 'native-compile'
+        Add-Type -Path $nativeSource -ReferencedAssemblies System.Drawing
+    }
     Write-WorkerStage 'desktop-preflight'
     $null = [BackstageDesktopProbe]::SetProcessDPIAware()
     $console = [BackstageDesktopProbe]::WTSGetActiveConsoleSessionId()
