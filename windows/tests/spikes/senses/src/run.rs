@@ -117,6 +117,20 @@ pub fn run(arguments: Vec<OsString>) -> Result<u8> {
                     Some(gates)
                 }
             };
+            if let Some(flag) = std::env::var_os("BACKSTAGE_SENSES_FRAMEWORK_TRACE") {
+                ensure!(
+                    flag == "1" && scenario == "uncovered" && trace.is_none(),
+                    "framework evidence is only for a protected uncovered capture case"
+                );
+                trace = Some(capture::LiveTrace::prove_framework(
+                    executable,
+                    source,
+                    profile,
+                    fixture_args,
+                    gate.as_deref()
+                        .context("framework evidence needs a start gate")?,
+                )?);
+            }
             let fixture = desktop::Fixture::launch(profile, executable, fixture_args, true)?;
             capture::run(
                 source,

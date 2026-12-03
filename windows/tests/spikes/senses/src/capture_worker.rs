@@ -19,6 +19,12 @@ pub fn approved_covered_case(go: &Path, source: &str) -> bool {
     }
 }
 
+pub fn approved_framework_case(go: &Path, profile: &str, source: &str) -> bool {
+    matches!(profile, "electron" | "wpf")
+        && matches!(source, "wgc" | "printwindow")
+        && case_shape(go, &format!("{profile}-{source}-witnessed"))
+}
+
 fn case_shape(go: &Path, case: &str) -> bool {
     go.file_name().is_some_and(|name| name == "go")
         && go
@@ -101,6 +107,27 @@ mod tests {
         assert!(!approved_covered_case(&print, "wgc"));
         assert!(!approved_covered_case(&wgc.with_file_name("done"), "wgc"));
         assert!(!approved_case_shape(&wgc, false));
+    }
+
+    #[test]
+    fn framework_trace_scope_requires_the_exact_witnessed_case() {
+        let run = Path::new("results").join("run-0123456789abcdef0123456789abcdef");
+        let electron = run.join("electron-printwindow-witnessed").join("go");
+        let wpf = run.join("wpf-wgc-witnessed").join("go");
+        assert!(approved_framework_case(
+            &electron,
+            "electron",
+            "printwindow"
+        ));
+        assert!(approved_framework_case(&wpf, "wpf", "wgc"));
+        assert!(!approved_framework_case(&electron, "wpf", "printwindow"));
+        assert!(!approved_framework_case(&electron, "electron", "wgc"));
+        assert!(!approved_framework_case(&wpf, "qt-quick", "wgc"));
+        assert!(!approved_framework_case(
+            &wpf.with_file_name("done"),
+            "wpf",
+            "wgc"
+        ));
     }
 
     #[test]

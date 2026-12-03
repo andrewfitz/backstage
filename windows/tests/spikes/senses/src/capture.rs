@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
+use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek};
 use std::os::windows::fs::OpenOptionsExt;
@@ -27,7 +28,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, factory};
 
 use crate::capture_baseline::{Sample, Stability};
-use crate::capture_worker::{Transcript, approved_case_shape, approved_covered_case};
+use crate::capture_worker::{
+    Transcript, approved_case_shape, approved_covered_case, approved_framework_case,
+};
 use crate::desktop::{self, FOREIGN_RGB, emit, wait};
 
 const FIXTURE_RGB: u32 = 0xea34b9;
@@ -37,10 +40,72 @@ const WGC_FRAME_WAIT_MS: u64 = 1700;
 const MAX_WORKER_TRACE_BYTES: u64 = 16 * 1024;
 const TRACE_KIT: &str = r"C:\Program Files\BackstageSensesWgcTrace";
 const TRACE_RESULTS: &str = r"C:\BackstageE0\senses-wgc-trace-results";
+const FRAMEWORK_KIT: &str = r"C:\Program Files\BackstageSensesFrameworks";
+const FRAMEWORK_RESULTS: &str = r"C:\BackstageE0\senses-framework-results";
 
 pub struct LiveTrace(PathBuf, &'static str);
 
 impl LiveTrace {
+    pub fn prove_framework(
+        fixture: &Path,
+        source: &str,
+        profile: &str,
+        arguments: &[OsString],
+        gate: &Path,
+    ) -> Result<Self> {
+        let kit = Path::new(FRAMEWORK_KIT);
+        let probe = std::env::current_exe()?;
+        let run = gate
+            .parent()
+            .and_then(Path::parent)
+            .context("witnessed framework capture requires a fresh case")?;
+        ensure!(
+            desktop::same_path(&probe, &kit.join("senses-framework-capture-probe.exe"))
+                && approved_framework_case(gate, profile, source)
+                && run
+                    .parent()
+                    .is_some_and(|root| { desktop::same_path(root, Path::new(FRAMEWORK_RESULTS)) }),
+            "witnessed capture requires the protected framework probe and fixed case"
+        );
+        let fixture_dir = kit.join("fixtures").join(profile);
+        if profile == "electron" {
+            let temp_dir = run.join("runner-temp");
+            let app = fixture_dir.join("fixture");
+            ensure!(
+                desktop::same_path(fixture, &fixture_dir.join("electron.exe"))
+                    && arguments.len() == 6
+                    && arguments[0] == "--force-renderer-accessibility"
+                    && arguments[1] == "--disable-background-networking"
+                    && arguments[2] == "--disable-component-update"
+                    && arguments[3] == "--no-first-run"
+                    && arguments[4]
+                        .to_str()
+                        .and_then(|argument| argument.strip_prefix("--user-data-dir="))
+                        .is_some_and(|path| {
+                            desktop::same_path(&temp_dir.join("electron-profile"), Path::new(path))
+                        })
+                    && desktop::same_path(Path::new(&arguments[5]), &app),
+                "Electron launch differs from the pinned default-renderer fixture case"
+            );
+            desktop::ordinary_path(&temp_dir)?;
+            desktop::ordinary_path(&app)?;
+        } else {
+            ensure!(
+                desktop::same_path(fixture, &fixture_dir.join("BackstageWpfFixture.exe"))
+                    && arguments.is_empty(),
+                "WPF launch differs from the pinned fixture case"
+            );
+        }
+        for path in [
+            &probe,
+            fixture,
+            gate.parent().context("missing case directory")?,
+        ] {
+            desktop::ordinary_path(path)?;
+        }
+        Ok(Self(gate.to_path_buf(), "capture-worker.jsonl"))
+    }
+
     pub fn prove(fixture: &Path, gate: &Path, refresh: bool) -> Result<Self> {
         let kit = Path::new(TRACE_KIT);
         let running = std::env::current_exe()?;
@@ -209,11 +274,16 @@ fn print_window(window: HWND) -> Result<Value> {
             let pixels = std::slice::from_raw_parts_mut(bits.cast::<u8>(), width * height * 4);
             pixels.fill(0);
             if PrintWindow(window, dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool() {
-                let _ = GdiFlush();
+                let flushed = GdiFlush().as_bool();
                 let counts = Counts::read(pixels, width, height, width * 4);
-                Ok(
-                    json!({"width":width,"height":height,"fixturePixels":counts.fixture,"foreignPixels":counts.foreign}),
-                )
+                let non_black = pixels
+                    .chunks_exact(4)
+                    .filter(|pixel| pixel[..3] != [0, 0, 0])
+                    .count();
+                Ok(json!({
+                    "width":width,"height":height,"fixturePixels":counts.fixture,"foreignPixels":counts.foreign,
+                    "nonBlackPixels":non_black,"gdiFlushSucceeded":flushed,
+                }))
             } else {
                 Err(anyhow::anyhow!("PrintWindow returned false"))
             }
