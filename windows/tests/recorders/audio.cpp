@@ -158,6 +158,8 @@ struct ClockProbe {
 };
 
 struct Endpoint {
+    // Close the notification handle only after the WASAPI client is released.
+    std::unique_ptr<void, decltype(&CloseHandle)> packetEvent{nullptr, CloseHandle};
     ComPtr<IAudioClient> client;
     ComPtr<IAudioCaptureClient> capture;
     ComPtr<IAudioClient> silentClient;
@@ -216,8 +218,18 @@ struct Endpoint {
                                                    / format->nSamplesPerSec);
             }
         }
-        check(client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
-                                 1000000, 0, format.get(), nullptr), "initialize loopback");
+        DWORD captureFlags = AUDCLNT_STREAMFLAGS_LOOPBACK;
+        if (pinned) {
+            packetEvent.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+            if (!packetEvent) throw std::runtime_error("create loopback packet event");
+            captureFlags |= AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+        }
+        check(client->Initialize(AUDCLNT_SHAREMODE_SHARED, captureFlags,
+                                 pinned ? 0 : 1000000, 0, format.get(), nullptr),
+              "initialize loopback");
+        if (pinned) {
+            check(client->SetEventHandle(packetEvent.get()), "register loopback packet event");
+        }
         UINT32 maximumFrames = 0;
         check(client->GetBufferSize(&maximumFrames), "get capture buffer size");
         const auto bufferBytes = static_cast<UINT64>(maximumFrames) * blockAlign;
@@ -330,6 +342,14 @@ struct Endpoint {
         }
     }
 
+    void waitForPacket() const {
+        // A bounded timeout also services the independent silent renderer.
+        const DWORD result = WaitForSingleObject(packetEvent.get(), 10);
+        if (result != WAIT_OBJECT_0 && result != WAIT_TIMEOUT) {
+            throw std::runtime_error("wait for loopback packet event");
+        }
+    }
+
     void drain(bool traceCoverage, bool clockAnchors) {
         fillSilence();
         if (clockAnchors && elapsed(lastAnchor) >= 25) {
@@ -346,9 +366,11 @@ struct Endpoint {
             UINT64 position = 0;
             UINT64 qpc100ns = 0;
             mark(capture_read);
+            const auto before = traceCoverage ? query_qpc() : 0;
             const auto status = capture->GetBuffer(&data, &frames, &flags,
                                                    traceCoverage ? &position : nullptr,
                                                    traceCoverage ? &qpc100ns : nullptr);
+            const auto after = traceCoverage ? query_qpc() : 0;
             if (status == AUDCLNT_S_BUFFER_EMPTY) {
                 // No packet was acquired. Poll again on the next iteration.
                 break;
@@ -373,9 +395,10 @@ struct Endpoint {
             if (traceCoverage) {
                 mark(packet_output);
                 std::printf("{\"event\":\"packet\",\"position\":%llu,\"qpc_100ns\":%llu,"
-                            "\"frames\":%u,\"sample_rate\":%u,\"timestamp_valid\":%s,"
-                            "\"discontinuity\":%s}\n",
-                            position, qpc100ns, frames, sampleRate,
+                            "\"frames\":%u,\"sample_rate\":%u,\"flags\":%lu,"
+                            "\"dequeue_qpc_before\":%lld,\"dequeue_qpc_after\":%lld,"
+                            "\"timestamp_valid\":%s,\"discontinuity\":%s}\n",
+                            position, qpc100ns, frames, sampleRate, flags, before, after,
                             (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) ? "false" : "true",
                             (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) ? "true" : "false");
                 ++packetsDrained;
@@ -451,7 +474,7 @@ int wmain(int argc, wchar_t** argv) {
                         if (elapsed(primed) >= 1000) {
                             throw std::runtime_error("no loopback packets from the silent coverage stream");
                         }
-                        Sleep(5);
+                        endpoint.waitForPacket();
                     }
                 } while (!pending);
             }
@@ -468,7 +491,12 @@ int wmain(int argc, wchar_t** argv) {
             for (auto& endpoint : endpoints) {
                 endpoint.drain(pinned, clockAnchors);
             }
-            Sleep(5);
+            if (pinned) {
+                std::fflush(stdout);
+                endpoints[0].waitForPacket();
+            } else {
+                Sleep(5);
+            }
         }
         for (UINT index = 0; index < count; ++index) {
             auto& endpoint = endpoints[index];

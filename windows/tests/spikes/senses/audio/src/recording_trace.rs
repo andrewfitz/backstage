@@ -1,6 +1,11 @@
-use crate::coverage::Coverage;
+use crate::coverage::{Coverage, TICKS_PER_SECOND};
 use serde::Deserialize;
 use serde_json::{Value, json};
+
+// AUDCLNT_BUFFERFLAGS values from audioclient.h.
+const DATA_DISCONTINUITY: u32 = 0x1;
+const SILENT: u32 = 0x2;
+const TIMESTAMP_ERROR: u32 = 0x4;
 
 #[derive(Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -20,6 +25,9 @@ pub enum RecorderEvent {
         qpc_100ns: u64,
         frames: u32,
         sample_rate: u32,
+        flags: u32,
+        dequeue_qpc_before: i64,
+        dequeue_qpc_after: i64,
         timestamp_valid: bool,
         discontinuity: bool,
     },
@@ -46,6 +54,7 @@ pub struct RecordingTrace {
     pub clock_anchor_records: usize,
     lines: usize,
     previous: Option<(u64, u64)>,
+    previous_dequeue_after: i64,
 }
 
 impl RecordingTrace {
@@ -55,7 +64,7 @@ impl RecordingTrace {
         }
     }
 
-    pub fn observe(&mut self, line: &str) {
+    pub fn observe(&mut self, line: &str, frequency: i64) {
         self.lines += 1;
         if self.done {
             self.note(json!({"kind":"trailing_data", "line":self.lines}));
@@ -77,6 +86,9 @@ impl RecordingTrace {
                 qpc_100ns,
                 frames,
                 sample_rate,
+                flags,
+                dequeue_qpc_before,
+                dequeue_qpc_after,
                 timestamp_valid,
                 discontinuity,
             } if self.summary.is_none() => {
@@ -92,6 +104,28 @@ impl RecordingTrace {
                         "previous_position":previous_position, "previous_qpc_100ns":previous_qpc_100ns,
                         "timestamp_valid":timestamp_valid,
                     }));
+                }
+                let previous_dequeue_after =
+                    std::mem::replace(&mut self.previous_dequeue_after, dequeue_qpc_after);
+                // The local QPC witnesses when the packet was read. It can
+                // reject a future sample timestamp, but cannot replace one.
+                if frequency <= 0
+                    || dequeue_qpc_before <= 0
+                    || dequeue_qpc_before < previous_dequeue_after
+                    || dequeue_qpc_after < dequeue_qpc_before
+                    || i128::from(qpc_100ns) * i128::from(frequency)
+                        > i128::from(dequeue_qpc_after) * i128::from(TICKS_PER_SECOND)
+                {
+                    self.note(json!({"kind":"invalid_dequeue_qpc", "packet":self.packets,
+                        "qpc_100ns":qpc_100ns, "dequeue_qpc_before":dequeue_qpc_before,
+                        "dequeue_qpc_after":dequeue_qpc_after, "previous_dequeue_qpc_after":previous_dequeue_after}));
+                }
+                if flags & !(DATA_DISCONTINUITY | SILENT | TIMESTAMP_ERROR) != 0
+                    || timestamp_valid != (flags & TIMESTAMP_ERROR == 0)
+                    || discontinuity != (flags & DATA_DISCONTINUITY != 0)
+                {
+                    self.note(json!({"kind":"invalid_packet_flags", "packet":self.packets,
+                        "flags":flags, "timestamp_valid":timestamp_valid, "discontinuity":discontinuity}));
                 }
                 if self.first_fault.is_none()
                     && (!timestamp_valid
@@ -145,9 +179,13 @@ impl RecordingTrace {
 mod tests {
     use super::*;
 
+    const FREQUENCY: i64 = 10_000_000;
+
     fn packet(position: u64, qpc: u64) -> String {
         json!({"event":"packet","position":position,"qpc_100ns":qpc,
-            "frames":480,"sample_rate":48000,"timestamp_valid":true,"discontinuity":false})
+            "frames":480,"sample_rate":48000,"timestamp_valid":true,"discontinuity":false,
+            "flags":0,"dequeue_qpc_before":40_000_000_000u64 + position,
+            "dequeue_qpc_after":40_000_000_000u64 + position + 1})
         .to_string()
     }
 
@@ -159,10 +197,10 @@ mod tests {
             (480, 30_286_924_060),
             (960, 30_287_000_000),
         ] {
-            trace.observe(&packet(position, qpc));
+            trace.observe(&packet(position, qpc), FREQUENCY);
         }
-        trace.observe(r#"{"event":"endpoint","index":0,"sample_frames":1440,"windows":1,"tone_windows":0,"discontinuities":0,"peak_tone":0}"#);
-        trace.observe(r#"{"event":"done"}"#);
+        trace.observe(r#"{"event":"endpoint","index":0,"sample_frames":1440,"windows":1,"tone_windows":0,"discontinuities":0,"peak_tone":0}"#, FREQUENCY);
+        trace.observe(r#"{"event":"done"}"#, FREQUENCY);
         assert_eq!(trace.packets, 3);
         assert!(trace.done);
         assert_eq!(trace.summary.as_ref().unwrap()["sample_frames"], 1440);
@@ -181,24 +219,54 @@ mod tests {
     #[test]
     fn clean_trace_preserves_the_native_summary_and_bad_suffix_invalidates_it() {
         let mut trace = RecordingTrace::default();
-        trace.observe(&packet(0, 1_000_000));
-        trace.observe(&packet(480, 1_100_000));
-        trace.observe(r#"{"event":"endpoint","index":0,"sample_frames":960,"windows":1,"tone_windows":0,"discontinuities":0,"peak_tone":0}"#);
-        trace.observe(r#"{"event":"done"}"#);
+        trace.observe(&packet(0, 1_000_000), FREQUENCY);
+        trace.observe(&packet(480, 1_100_000), FREQUENCY);
+        trace.observe(r#"{"event":"endpoint","index":0,"sample_frames":960,"windows":1,"tone_windows":0,"discontinuities":0,"peak_tone":0}"#, FREQUENCY);
+        trace.observe(r#"{"event":"done"}"#, FREQUENCY);
         assert_eq!(trace.validated_tone_windows(), Some(0));
-        trace.observe(r#"{"event":"done"}"#);
+        trace.observe(r#"{"event":"done"}"#, FREQUENCY);
         assert_eq!(trace.first_fault.unwrap()["kind"], "trailing_data");
+    }
+
+    #[test]
+    fn a_caller_qpc_bracket_rejects_a_sample_timestamp_in_the_future() {
+        let mut trace = RecordingTrace::default();
+        let mut row: Value = serde_json::from_str(&packet(0, 1_000_001)).unwrap();
+        row["dequeue_qpc_before"] = json!(1_999_999);
+        row["dequeue_qpc_after"] = json!(2_000_000);
+        trace.observe(&row.to_string(), 2 * FREQUENCY);
+        assert_eq!(trace.first_fault.unwrap()["kind"], "invalid_dequeue_qpc");
+    }
+
+    #[test]
+    fn raw_timestamp_error_cannot_be_hidden_by_a_valid_dequeue_bracket() {
+        let mut trace = RecordingTrace::default();
+        let mut row: Value = serde_json::from_str(&packet(0, 1_000_000)).unwrap();
+        row["flags"] = json!(TIMESTAMP_ERROR);
+        trace.observe(&row.to_string(), FREQUENCY);
+        assert_eq!(trace.first_fault.unwrap()["kind"], "invalid_packet_flags");
+
+        let mut trace = RecordingTrace::default();
+        row["timestamp_valid"] = json!(false);
+        trace.observe(&row.to_string(), FREQUENCY);
+        assert_eq!(trace.first_fault.unwrap()["kind"], "invalid_packet");
     }
 
     #[test]
     fn independent_clock_annotations_cannot_qualify_a_packet_gap() {
         let mut trace = RecordingTrace::default();
-        trace.observe(r#"{"event":"clock_setup","endpoint_index":0,"stream":"loopback_capture"}"#);
-        trace.observe(&packet(0, 1_000_000));
-        trace.observe(r#"{"event":"clock_anchor","endpoint_index":0,"hresult":0,"position":480}"#);
-        trace.observe(&packet(960, 1_200_000));
-        trace.observe(r#"{"event":"endpoint","index":0,"sample_frames":960,"windows":1,"tone_windows":0,"discontinuities":0,"peak_tone":0}"#);
-        trace.observe(r#"{"event":"done"}"#);
+        trace.observe(
+            r#"{"event":"clock_setup","endpoint_index":0,"stream":"loopback_capture"}"#,
+            FREQUENCY,
+        );
+        trace.observe(&packet(0, 1_000_000), FREQUENCY);
+        trace.observe(
+            r#"{"event":"clock_anchor","endpoint_index":0,"hresult":0,"position":480}"#,
+            FREQUENCY,
+        );
+        trace.observe(&packet(960, 1_200_000), FREQUENCY);
+        trace.observe(r#"{"event":"endpoint","index":0,"sample_frames":960,"windows":1,"tone_windows":0,"discontinuities":0,"peak_tone":0}"#, FREQUENCY);
+        trace.observe(r#"{"event":"done"}"#, FREQUENCY);
         assert_eq!(trace.validated_tone_windows(), Some(0));
         assert_eq!(trace.clock_setup_records, 1);
         assert_eq!(trace.clock_anchor_records, 1);

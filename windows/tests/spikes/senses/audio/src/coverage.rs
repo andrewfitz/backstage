@@ -1,4 +1,4 @@
-const TICKS_PER_SECOND: u64 = 10_000_000;
+pub const TICKS_PER_SECOND: u64 = 10_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PreRoll {

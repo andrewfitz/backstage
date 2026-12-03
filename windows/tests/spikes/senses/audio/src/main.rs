@@ -133,11 +133,11 @@ impl Recording {
         Ok(Some(line))
     }
 
-    fn drain_and_join(&mut self) -> Result<std::process::ExitStatus> {
+    fn drain_and_join(&mut self, frequency: i64) -> Result<std::process::ExitStatus> {
         // Packet validity affects qualification. Continue draining the exact
         // owned recorder and preserve its raw stream and actual exit.
         while let Some(line) = self.next_line()? {
-            self.trace.observe(&line);
+            self.trace.observe(&line, frequency);
         }
         let exit = loop {
             if let Some(exit) = self.child.0.try_wait()? {
@@ -164,7 +164,7 @@ impl Recording {
             return Err("recorder did not confirm baseline endpoint coverage".into());
         }
         while let Some(line) = self.next_line()? {
-            self.trace.observe(&line);
+            self.trace.observe(&line, frequency);
             if self.trace.first_fault.is_some() || self.trace.summary.is_some() || self.trace.done {
                 return Err("recorder ended or reported invalid data before pre-roll".into());
             }
@@ -189,7 +189,7 @@ impl Recording {
         match self.await_pre_roll(frequency) {
             Ok(approved) => Ok(approved),
             Err(error) => {
-                let joined = self.drain_and_join();
+                let joined = self.drain_and_join(frequency);
                 emit(json!({
                     "event":"preroll_failed", "recording":self.name, "stimulus_sent":false,
                     "error":error.to_string(), "qpc_frequency":frequency, "packet_records":self.trace.packets,
@@ -204,7 +204,7 @@ impl Recording {
     }
 
     fn finish(mut self, command_qpc: i64, completed_qpc: i64, frequency: i64) -> Result<Vec<u64>> {
-        let exit = self.drain_and_join()?;
+        let exit = self.drain_and_join(frequency)?;
         let trace = &self.trace;
 
         let tone_windows = trace.validated_tone_windows();
