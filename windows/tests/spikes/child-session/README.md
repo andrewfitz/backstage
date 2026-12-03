@@ -156,7 +156,12 @@ comparison. If the viewer reaches `Connect`, collect its HRESULT, the first RDP 
 child ID and the independent postflight. The Windows API also documents a credential-prompt
 exception when the parent user signs in before child sessions are enabled. If temporary enable
 still fails, a separate experiment would need a dedicated clone signed in after WTS enable and a
-guarded run for that baseline. [Child session sign-in](https://learn.microsoft.com/en-us/windows/win32/termserv/child-sessions)
+guarded run for that baseline. The dedicated supervisor build symbol
+`BACKSTAGE_E5_FRESH_SIGN_IN` gives the protected scheduled-worker path this
+enabled WTS baseline and requires `Connect`. It delegates restoring the
+original disabled setting to the separate controller for that experiment.
+The ordinary build keeps the temporary-enable scheduled-worker route.
+[Child session sign-in](https://learn.microsoft.com/en-us/windows/win32/termserv/child-sessions)
 
 ### Limited Interactive connection experiment
 

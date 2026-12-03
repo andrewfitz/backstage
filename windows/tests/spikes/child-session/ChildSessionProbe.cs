@@ -102,7 +102,12 @@ internal static class ChildSessionProbe
             if (nativeHost)
                 --argumentCount;
             bool mutating = args[0] == "Connect" || args[0] == "EnableTemporarily";
-            if (useScheduledWorker && (args[0] != "EnableTemporarily" || !explicitDesktopSize))
+#if BACKSTAGE_E5_FRESH_SIGN_IN
+            const string scheduledMode = "Connect";
+#else
+            const string scheduledMode = "EnableTemporarily";
+#endif
+            if (useScheduledWorker && (args[0] != scheduledMode || !explicitDesktopSize))
                 return Fail("invalid_scheduled_worker_mode", null);
             if (limitedDigests != null && (!mutating || limitedDigests.Length != 2 ||
                 !IsSha256Digest(limitedDigests[0]) || !IsSha256Digest(limitedDigests[1])))
@@ -243,8 +248,13 @@ internal static class ChildSessionProbe
         bool diagnose = mode == "Diagnose";
         if (previousChild != NoSession)
             return Fail("preexisting_child_session", null);
+#if BACKSTAGE_E5_FRESH_SIGN_IN
+        if (useScheduledWorker && !wasEnabled)
+            return Fail("fresh_sign_in_requires_enabled_wts_baseline", null);
+#else
         if (useScheduledWorker && wasEnabled)
             return Fail("scheduled_worker_requires_disabled_wts_baseline", null);
+#endif
         Dictionary<uint, int> baseline = RequireSingleConsole(parent);
         if (!wasEnabled && !diagnose && mode != "EnableTemporarily")
             return Fail("child_sessions_disabled", null);
