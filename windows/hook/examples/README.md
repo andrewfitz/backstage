@@ -1,5 +1,43 @@
 # Native cooperative fixture
 
+## Protected ARM64 prerequisite
+
+On the dedicated recovery clone, stage the sealed ARM64 kit in a fresh
+`Backstage-WS5-<run>` directory under native Program Files. Keep all stage
+members administrator-owned with read/execute access for the exact console
+account. Supply a separately writable fresh result path. Use an interactive,
+limited scheduled task with hidden PowerShell, a bounded deadline, and joined
+exit. Pin the stage's external manifest digest and the guest's name,
+MachineGuid and MAC.
+
+```powershell
+$arguments = @{
+    Mode = 'PrimaryRefusal'
+    Computer = $guestName
+    MachineGuid = $machineGuid
+    Mac = $guestMacHex
+    ManifestSha256 = $pinnedManifestDigest
+    ResultDirectory = $freshEvidenceDirectory
+}
+& $runner @arguments
+```
+
+Pass `-Mac` as twelve hexadecimal digits, `-ManifestSha256` from the sealed
+kit, and `-ResultDirectory` under the approved evidence parent. The
+primary-only test observes the hidden Win32 fixture with no hook, then requires
+an opted-in fixture on exact primary bounds to fail before `Ready`.
+`LeasedLifecycle` requires a separately held, exact protected test lease and
+`-ExpectedLeaseBounds` as x, y, width, height. It runs the full hidden fixture
+lifecycle on that existing monitor and records the original active and saved
+topology before and after.
+
+The operator leaves the driver, Windows policy, and production display
+admission alone. This is cooperative ARM64 fixture evidence. The production
+E9 visibility measurements, E10 Explorer observations, and E13 ABI/child
+matrix remain separate experiments.
+
+## Build from source
+
 Run from the `windows/hook` directory on a disposable Windows desktop guest
 using a native x64 or ARM64 Rust toolchain, a standard user, and at least one
 nonprimary monitor large enough for a 320 × 220 pixel window. The test enumerates

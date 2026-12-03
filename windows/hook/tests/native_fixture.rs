@@ -494,28 +494,7 @@ fn thread_observation(child: &mut Child) -> io::Result<u32> {
     thread.parse().map_err(io::Error::other)
 }
 
-#[test]
-#[ignore = "requires a native disposable Windows guest with a nonprimary monitor"]
-fn cooperative_startup() -> Result<(), Box<dyn std::error::Error>> {
-    require_interactive_user()?;
-    checked(unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) })?;
-    let machine = machine_for(unsafe { GetCurrentProcess() })?;
-    let monitors = monitors()?;
-    let (primary, _) = monitors
-        .iter()
-        .find(|(_, info)| info.dwFlags & MONITORINFOF_PRIMARY != 0)
-        .expect("primary monitor");
-    let (secondary, info) = monitors
-        .iter()
-        .find(|(_, info)| info.dwFlags & MONITORINFOF_PRIMARY == 0)
-        .expect("disposable guest requires a nonprimary monitor");
-    let monitor = info.rcMonitor;
-    let bounds = Bounds {
-        left: monitor.left,
-        top: monitor.top,
-        right: monitor.right,
-        bottom: monitor.bottom,
-    };
+fn staged_fixture() -> io::Result<std::path::PathBuf> {
     // Only the sibling Cargo-built example may be launched. The caller supplies no paths.
     let test = std::env::current_exe()?;
     let fixture = test
@@ -540,6 +519,76 @@ fn cooperative_startup() -> Result<(), Box<dyn std::error::Error>> {
             .is_file(),
         "stage the built DLL beside the example"
     );
+    Ok(fixture)
+}
+
+fn bounds(monitor: RECT) -> Bounds {
+    Bounds {
+        left: monitor.left,
+        top: monitor.top,
+        right: monitor.right,
+        bottom: monitor.bottom,
+    }
+}
+
+#[test]
+#[ignore = "requires the unelevated console of a disposable Windows guest with only its primary"]
+fn cooperative_refuses_primary_only() -> Result<(), Box<dyn std::error::Error>> {
+    require_interactive_user()?;
+    checked(unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) })?;
+    let machine = machine_for(unsafe { GetCurrentProcess() })?;
+    let monitors = monitors()?;
+    let [(primary, info)] = monitors.as_slice() else {
+        return Err(io::Error::other("expected exactly one primary test monitor").into());
+    };
+    assert_ne!(info.dwFlags & MONITORINFOF_PRIMARY, 0);
+    let fixture = staged_fixture()?;
+    let mut baseline = Child::launch(&fixture, false, false)?;
+    baseline.resume()?;
+    let gui_thread = thread_observation(&mut baseline)?;
+    assert_eq!(baseline.line()?, "inactive");
+    let (window, _, _) = window_observation(&mut baseline)?;
+    check_window(window, &baseline, gui_thread, *primary)?;
+    baseline.stop()?;
+
+    let mut opted_in = Child::launch(&fixture, true, false)?;
+    let request = opted_in.request(machine, bounds(info.rcMonitor))?;
+    opted_in.request.write_all(&request.encode()?)?;
+    opted_in.resume()?;
+    thread_observation(&mut opted_in)?;
+    assert_eq!(
+        opted_in.line()?,
+        "rejected",
+        "an exact primary request must fail startup"
+    );
+    assert_eq!(
+        opted_in.phase(WAIT).unwrap_err().raw_os_error(),
+        Some(ERROR_BROKEN_PIPE as i32)
+    );
+    opted_in.stop()?;
+    println!(
+        "{machine:?}: hidden primary baseline observed; exact primary request rejected without Ready"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a native disposable Windows guest with a nonprimary monitor"]
+fn cooperative_startup() -> Result<(), Box<dyn std::error::Error>> {
+    require_interactive_user()?;
+    checked(unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) })?;
+    let machine = machine_for(unsafe { GetCurrentProcess() })?;
+    let monitors = monitors()?;
+    let (primary, _) = monitors
+        .iter()
+        .find(|(_, info)| info.dwFlags & MONITORINFOF_PRIMARY != 0)
+        .expect("primary monitor");
+    let (secondary, info) = monitors
+        .iter()
+        .find(|(_, info)| info.dwFlags & MONITORINFOF_PRIMARY == 0)
+        .expect("disposable guest requires a nonprimary monitor");
+    let bounds = bounds(info.rcMonitor);
+    let fixture = staged_fixture()?;
 
     let mut baseline = Child::launch(&fixture, false, false)?;
     baseline.resume()?;
