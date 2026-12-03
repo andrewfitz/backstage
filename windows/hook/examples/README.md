@@ -26,6 +26,11 @@ Pass `-Mac` as twelve hexadecimal digits, `-ManifestSha256` from the sealed
 kit, and `-ResultDirectory` under the approved evidence parent. The
 primary-only test observes the hidden Win32 fixture with no hook, then requires
 an opted-in fixture on exact primary bounds to fail before `Ready`.
+The protected ARM64 console passed this test. The fixture and its limited
+scheduled task exited zero, the controller removed the task, and active and
+saved layouts matched their starting state. Independent checks found no
+Backstage display device or staged package before or after the test.
+
 `LeasedLifecycle` requires a separately held, exact protected test lease and
 `-ExpectedLeaseBounds` as x, y, width, height. It runs the full hidden fixture
 lifecycle on that existing monitor and records the original active and saved
