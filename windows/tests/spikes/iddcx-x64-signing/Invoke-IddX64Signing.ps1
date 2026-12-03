@@ -31,9 +31,11 @@ $os = Get-CimInstance -ClassName Win32_OperatingSystem
 $mac = @(Get-CimInstance -ClassName Win32_NetworkAdapter | Where-Object {
     $_.MACAddress -and ($_.MACAddress -replace '[:-]') -eq $expectedMac
 })
+$knownModel = $computer.Model -match 'QEMU|UTM|Virtual Machine' -or
+    ($computer.Manufacturer -ceq 'QEMU' -and $computer.Model -ceq 'Standard PC (Q35 + ICH9, 2009)')
 if ($env:COMPUTERNAME -ne $ExpectedComputerName -or $mac.Count -ne 1 -or
     [guid](Get-ItemPropertyValue -Path 'HKLM:\SOFTWARE\Microsoft\Cryptography' -Name MachineGuid) -ne $ExpectedMachineGuid -or
-    $computer.Manufacturer -notmatch 'QEMU|UTM|Apple' -or $computer.Model -notmatch 'QEMU|UTM|Virtual Machine' -or
+    $computer.Manufacturer -notmatch 'QEMU|UTM|Apple' -or -not $knownModel -or
     $os.ProductType -ne 1 -or [int]$os.BuildNumber -lt 26100) {
     throw 'The host does not match the intended disposable QEMU/UTM Windows 11 guest.'
 }
