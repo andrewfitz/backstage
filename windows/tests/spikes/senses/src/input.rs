@@ -142,10 +142,12 @@ impl Automation {
             let condition = self
                 .client
                 .CreatePropertyCondition(UIA_NamePropertyId, &value)?;
-            let element = match self.root.FindFirst(TreeScope_Descendants, &condition) {
-                Ok(element) => element,
-                Err(error) if error.code() == E_POINTER => return Ok(None),
-                Err(error) => return Err(error.into()),
+            let Some(element) = optional_interface(
+                self.root.FindFirst(TreeScope_Descendants, &condition),
+                &[E_POINTER],
+            )?
+            else {
+                return Ok(None);
             };
             ensure!(
                 element.CurrentProcessId()? as u32 == self.pid,
@@ -160,18 +162,44 @@ impl Automation {
     }
 }
 
-fn pattern<T: Interface>(element: &IUIAutomationElement, id: UIA_PATTERN_ID) -> Result<Option<T>> {
-    unsafe {
-        match element.GetCurrentPatternAs(id) {
-            Ok(pattern) => Ok(Some(pattern)),
-            Err(error)
-                if [E_POINTER, E_NOINTERFACE, HRESULT(UIA_E_NOTSUPPORTED as i32)]
-                    .contains(&error.code()) =>
-            {
-                Ok(None)
-            }
-            Err(error) => Err(error.into()),
-        }
+fn pattern<T: Interface>(
+    element: &IUIAutomationElement,
+    id: UIA_PATTERN_ID,
+) -> windows::core::Result<Option<T>> {
+    optional_interface(
+        unsafe { element.GetCurrentPatternAs(id) },
+        &[E_POINTER, E_NOINTERFACE, HRESULT(UIA_E_NOTSUPPORTED as i32)],
+    )
+}
+
+fn optional_interface<T: Interface>(
+    result: windows::core::Result<T>,
+    absent: &[HRESULT],
+) -> windows::core::Result<Option<T>> {
+    match result {
+        Ok(interface) => Ok(Some(interface)),
+        // windows-core projects a successful null interface as Error::empty().
+        Err(error) if error.code() == S_OK || absent.contains(&error.code()) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn optional_interface_preserves_provider_failures() {
+        let missing = unsafe { windows::core::Type::from_abi(std::ptr::null_mut()) };
+        assert!(
+            optional_interface::<IUIAutomationElement>(missing, &[])
+                .unwrap()
+                .is_none()
+        );
+
+        let failed = Err(windows::core::Error::from_hresult(E_ACCESSDENIED));
+        let error = optional_interface::<IUIAutomationElement>(failed, &[E_POINTER]).unwrap_err();
+        assert_eq!(error.code(), E_ACCESSDENIED);
     }
 }
 

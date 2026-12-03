@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
-    CloseHandle, E_NOINTERFACE, E_POINTER, FILETIME, HWND, LPARAM, RECT, WPARAM,
+    CloseHandle, E_NOINTERFACE, E_POINTER, FILETIME, HWND, LPARAM, RECT, S_OK, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::System::Com::{
@@ -421,8 +421,13 @@ impl Scope<'_> {
             .map(Some)
             .or_else(|error| match error {
                 Error::Provider(code)
-                    if [E_POINTER.0, E_NOINTERFACE.0, UIA_E_NOTSUPPORTED as i32]
-                        .contains(&code) =>
+                    if [
+                        S_OK.0,
+                        E_POINTER.0,
+                        E_NOINTERFACE.0,
+                        UIA_E_NOTSUPPORTED as i32,
+                    ]
+                    .contains(&code) =>
                 {
                     Ok(None)
                 }
@@ -444,7 +449,8 @@ impl Scope<'_> {
         })
         .map(Some)
         .or_else(|error| match error {
-            Error::Provider(code) if code == E_POINTER.0 => Ok(None),
+            // windows-core projects a successful null interface as Error::empty().
+            Error::Provider(code) if [S_OK.0, E_POINTER.0].contains(&code) => Ok(None),
             error => Err(error),
         })
     }
