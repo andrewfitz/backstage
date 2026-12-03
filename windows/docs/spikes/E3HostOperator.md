@@ -73,3 +73,17 @@ python3 "$operator" verify "$state" "$stage_sha" baseline-1 \
 ```
 
 Repeat the grant, readiness, dispatch, and verification steps with `guarded-smoke-2` after verified baseline. Omit both baseline witness options for guarded smoke. Keep `verified.json`, the independent guest copyout and the host broker evidence for each phase. Raw per-process evidence is still required for any higher-level E3 review.
+
+## Recover guarded smoke after a clone restart
+
+If the clone restarts before any guarded claim, retain the original operator state and the verified baseline. Independently pin a replacement stage manifest with the current launcher and private monitor route. Keep the original clone UUID, bundle, disk, RawInput pin, protected run directories, and artifact digests. Retain both manifests and their independent SHA-256 records. If the interrupted installer created any tasks, processes, devices, packages, or certificates, reconcile those against the protected evidence before starting guarded smoke.
+
+Run only the guarded installer with the original guarded grant and the newly pinned launcher. Use the original `state` and `stage_sha` for readiness, dispatch, and joined verification. Supply the replacement manifest only to guarded dispatch and use both options during its dry run and live invocation.
+
+```sh
+python3 "$operator" dispatch "$state" "$stage_sha" guarded-smoke-2 \
+  --ready "$ready" --ready-sha256 "$ready_sha" \
+  --recovery-stage "$replacement_stage" --recovery-stage-sha256 "$replacement_stage_sha"
+```
+
+The recovery uses the original guarded claim and consumes it exactly once. The claim records the replacement manifest digest. The joined verification still requires an independently completed guarded installer and teardown. This procedure uses the earlier physical baseline and avoids another baseline package installation after recovery. The guarded installer still stages its own package.

@@ -213,6 +213,48 @@ class OperatorTests(unittest.TestCase):
         guard = self.dispatch(self.ready("guarded-smoke-2"), "guarded-smoke-2", dry_run=True)
         self.assertEqual((guard["localPort"], guard["guestPort"], guard["trials"]), (55232, 54232, 2))
 
+    def test_recovery_proves_new_route_and_consumes_original_guard_claim(self):
+        self.dispatch(self.ready(), execute=self.fake_broker)
+        op.verify(self.state, self.stage_pin, "baseline-1", *self.result, *self.wire, *self.installer, *self.witness)
+        ready = self.ready("guarded-smoke-2")
+        replacement = dict(self.stage, launcherPid=36, socketInode=100)
+        path, digest = self.put("recovery.json", replacement)
+        options = {"recovery_stage": path, "recovery_sha": digest}
+        scope = op.structure(replacement)
+        scope.route = SimpleNamespace(name="verified-replacement")
+        with patch.object(op, "prove_stage", side_effect=lambda stage, **_: (
+            scope if stage == replacement else op.structure(stage)
+        )), patch.object(op.qmp, "prove_local", return_value=(scope.route.name, *scope.peer)) as prove, \
+                patch.object(op.broker, "run_phase", side_effect=ValueError("uncertain")) as run:
+            guard = self.dispatch(ready, "guarded-smoke-2", dry_run=True, **options)
+            self.assertFalse(guard["wouldDispatch"])
+            prove.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "uncertain"):
+                self.dispatch(ready, "guarded-smoke-2", **options)
+            prove.assert_called_once_with(scope)
+            self.assertIs(run.call_args.args[0], scope)
+            context = self.context("guarded-smoke-2")
+            claim = op.read_host_seal(context, "claim.json", b"host-operator-claim")
+            self.assertEqual(claim["recoveryStageSha256"], digest)
+            with self.assertRaisesRegex(ValueError, "already claimed"):
+                self.dispatch(ready, "guarded-smoke-2")
+            run.assert_called_once()
+
+    def test_recovery_refuses_changed_baseline_inputs_and_unverified_baseline(self):
+        ready = self.ready("guarded-smoke-2")
+        path, digest = self.put("recovery.json", dict(self.stage, rawMouseDeviceSha256="7" * 64))
+        options = {"recovery_stage": path, "recovery_sha": digest, "dry_run": True}
+        with self.assertRaises(FileNotFoundError):
+            self.dispatch(ready, "guarded-smoke-2", **options)
+        baseline = self.ready()
+        with self.assertRaisesRegex(ValueError, "requires guarded smoke"):
+            self.dispatch(baseline, **options)
+        self.dispatch(baseline, execute=self.fake_broker)
+        op.verify(self.state, self.stage_pin, "baseline-1", *self.result, *self.wire, *self.installer, *self.witness)
+        with self.assertRaisesRegex(ValueError, "changed the baseline"):
+            self.dispatch(ready, "guarded-smoke-2", **options)
+        self.assertFalse((self.context("guarded-smoke-2").directory / "claim.json").exists())
+
     def test_unrestored_installer_cannot_unlock_guard(self):
         self.dispatch(self.ready(), execute=self.fake_broker)
         report = op.object_json(self.installer[0].read_bytes())

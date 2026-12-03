@@ -264,8 +264,28 @@ def read_host_seal(context, name, domain):
     return record["body"]
 
 
-def dispatch(state, pin, profile, ready, ready_sha, *, dry_run=False, execute=None):
-    context = staged_phase(state, pin, profile, live=not dry_run)
+def recover_scope(context, path, pin, *, live):
+    replacement = object_json(current_file(path, MAX_STAGE, pin))
+    scope = prove_stage(replacement, live=False)
+    original = context.stage
+    fixed_fields = ("guestUuid", "bundle", "disk", "rawMouseDeviceSha256", "runs")
+    require(all(replacement[field] == original[field] for field in fixed_fields)
+            and all(replacement["artifacts"][role]["sha256"] == original["artifacts"][role]["sha256"]
+                    for role in ARTIFACTS),
+            "recovery stage changed the baseline clone, RawInput pin, protected runs, or artifact bytes")
+    if live:
+        require(qmp.prove_local(scope) == (scope.route.name, *scope.peer),
+                "live recovery QMP socket differs from the operator stage pin")
+    return scope
+
+
+def dispatch(state, pin, profile, ready, ready_sha, *, dry_run=False, execute=None,
+             recovery_stage=None, recovery_sha=None):
+    recovering = recovery_stage is not None or recovery_sha is not None
+    require(not recovering or (profile == "guarded-smoke-2" and recovery_stage is not None
+                               and valid_hash(recovery_sha)),
+            "recovery requires guarded smoke and an independently pinned replacement stage")
+    context = staged_phase(state, pin, profile, live=not dry_run and not recovering)
     identity = authenticate_ready(context, ready, ready_sha)
     if profile == "guarded-smoke-2":
         baseline = staged_phase(state, pin, "baseline-1")
@@ -274,6 +294,9 @@ def dispatch(state, pin, profile, ready, ready_sha, *, dry_run=False, execute=No
                 and identity["leaseNonce"] != prior["leaseNonce"], "guarded pilot lacks a distinct verified baseline")
     claim = {"stageSha256": pin, "profile": profile, "readySha256": ready_sha, "identity": identity}
     require(not (context.directory / "claim.json").exists(), "pilot phase already claimed; do not retry")
+    if recovering:
+        context.scope = recover_scope(context, recovery_stage, recovery_sha, live=not dry_run)
+        claim["recoveryStageSha256"] = recovery_sha
     if dry_run:
         return {"profile": profile, "localPort": context.local_port, "guestPort": context.guest_port,
                 "trials": context.count, "wouldDispatch": False, "runNonce": identity["runNonce"]}
@@ -471,6 +494,8 @@ def verify(state, pin, profile, result_path, result_sha, wire_path, wire_sha, in
              "hostJournalSignature": host["journalSignature"], "fullE3Qualified": False}
     if baseline:
         proof["baselineRawInputSha256"] = baseline_raw_sha
+    if "recoveryStageSha256" in claim:
+        proof["recoveryStageSha256"] = claim["recoveryStageSha256"]
     seal_host(context, "verified.json", b"host-operator-verified", proof)
     return proof
 
@@ -491,6 +516,8 @@ def main():
     motion.add_argument("--ready", required=True, type=Path)
     motion.add_argument("--ready-sha256", required=True)
     motion.add_argument("--dry-run", action="store_true")
+    motion.add_argument("--recovery-stage", type=Path, help="replacement live stage for unclaimed guarded smoke")
+    motion.add_argument("--recovery-stage-sha256", help="independent replacement stage pin")
     finish = commands.choices["verify"]
     finish.add_argument("--result", required=True, type=Path)
     finish.add_argument("--result-sha256", required=True)
@@ -506,7 +533,8 @@ def main():
             output = prepare(options.state, options.stage, options.stage_sha256)
         elif options.command == "dispatch":
             output = dispatch(options.state, options.stage_sha256, options.profile, options.ready,
-                              options.ready_sha256, dry_run=options.dry_run)
+                              options.ready_sha256, dry_run=options.dry_run,
+                              recovery_stage=options.recovery_stage, recovery_sha=options.recovery_stage_sha256)
         else:
             output = verify(options.state, options.stage_sha256, options.profile, options.result,
                             options.result_sha256, options.wire, options.wire_sha256,
