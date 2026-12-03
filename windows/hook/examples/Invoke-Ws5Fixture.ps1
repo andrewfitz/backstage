@@ -70,17 +70,22 @@ function Read-Topology {
     return $record.data
 }
 $before = Read-Topology
-$owned = @($before.active.paths | Where-Object { $_.adapter_instance -ieq 'ROOT\BACKSTAGEDISPLAY\0000' })
-$original = @($before.active.paths | Where-Object { $_.adapter_instance -ine 'ROOT\BACKSTAGEDISPLAY\0000' })
+$ownedInstance = 'ROOT\BACKSTAGEDISPLAY\0000'
+$owned = @($before.active.paths | Where-Object { $_.adapter_instance -ieq $ownedInstance })
+$original = @($before.active.paths | Where-Object { $_.adapter_instance -ine $ownedInstance })
 if ($original.Count -ne 1 -or $original[0].bounds.x -ne 0 -or $original[0].bounds.y -ne 0 -or
     $original[0].bounds.width -ne 1024 -or $original[0].bounds.height -ne 768) {
     throw 'Expected the independently pinned recovery clone original display.'
 }
 $test = 'cooperative_refuses_primary_only'
 if ($Mode -eq 'PrimaryRefusal') {
-    if ($owned.Count -or @($ExpectedLeaseBounds).Count) { throw 'Primary-only prerequisite expects no leased display.' }
+    if ($owned.Count -or ($null -ne $ExpectedLeaseBounds -and $ExpectedLeaseBounds.Length -ne 0)) {
+        throw 'Primary-only prerequisite expects no leased display.'
+    }
 } else {
-    if ($owned.Count -ne 1 -or @($ExpectedLeaseBounds).Count -ne 4) { throw 'One already-owned protected lease is required.' }
+    if ($owned.Count -ne 1 -or $null -eq $ExpectedLeaseBounds -or $ExpectedLeaseBounds.Length -ne 4) {
+        throw 'One already-owned protected lease is required.'
+    }
     $bounds = $owned[0].bounds
     if ($bounds.x -ne $ExpectedLeaseBounds[0] -or $bounds.y -ne $ExpectedLeaseBounds[1] -or
         $bounds.width -ne $ExpectedLeaseBounds[2] -or $bounds.height -ne $ExpectedLeaseBounds[3] -or
