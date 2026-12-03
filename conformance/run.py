@@ -56,10 +56,14 @@ def generated_skill(platform):
 
 
 class Suite:
-    def __init__(self, binary, platform, work, live=False):
+    def __init__(self, binary, platform, work, live=False, *, hook_shard=(1, 1),
+                 command_timeout=20, progress=False):
         self.binary = binary
         self.platform = platform
         self.work = work
+        self.hook_shard = hook_shard
+        self.command_timeout = command_timeout
+        self.progress = progress
         self.state = work / "state"
         self.profile = work / "profile"
         self.state.mkdir()
@@ -100,6 +104,8 @@ class Suite:
 
     @contextmanager
     def test(self, name):
+        if self.progress:
+            print(f"RUN {name}", flush=True)
         try:
             yield
         except (AssertionError, KeyError, IndexError, TypeError, ValueError, OSError,
@@ -108,14 +114,17 @@ class Suite:
             print(f"FAIL {name}: {error}", file=sys.stderr)
         else:
             self.passed += 1
+            if self.progress:
+                print(f"PASS {name}", flush=True)
 
-    def invoke(self, argv, *, stdin=b"", env=None, timeout=20):
+    def invoke(self, argv, *, stdin=b"", env=None, timeout=None):
         return subprocess.run(
             [str(self.binary), *argv], input=stdin, capture_output=True,
-            check=False, cwd=self.work, env=self.env | (env or {}), timeout=timeout,
+            check=False, cwd=self.work, env=self.env | (env or {}),
+            timeout=self.command_timeout if timeout is None else timeout,
         )
 
-    def response(self, argv, *, stdin=b"", env=None, status=0, timeout=20):
+    def response(self, argv, *, stdin=b"", env=None, status=0, timeout=None):
         result = self.invoke(argv, stdin=stdin, env=env, timeout=timeout)
         check(
             result.returncode == status,
@@ -254,7 +263,11 @@ def check_hooks(suite):
         (bundle / "MacOS").mkdir(parents=True)
         (bundle / "Info.plist").write_bytes(plistlib.dumps({"CFBundleExecutable": "Fake"}))
 
-    for case in cases("hook", suite.platform):
+    index, count = suite.hook_shard
+    selected = list(cases("hook", suite.platform))[index - 1::count]
+    if not selected:
+        raise ValueError(f"No {suite.platform} hook cases in shard {index}/{count}")
+    for case in selected:
         name = case["id"]
         if "shell" in case or "executables" in case:
             with suite.test(name):
@@ -524,6 +537,13 @@ def summary(suite, args):
     return int(suite.failed != 0)
 
 
+def hook_shard(value):
+    match = re.fullmatch(r"([1-9][0-9]*)/([1-9][0-9]*)", value)
+    if not match or int(match[1]) > int(match[2]):
+        raise argparse.ArgumentTypeError("expected a one-based shard such as 2/8")
+    return int(match[1]), int(match[2])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path, help="Backstage CLI executable")
@@ -531,6 +551,11 @@ def main():
                         default="windows" if os.name == "nt" else "macos")
     parser.add_argument("--suite", choices=("offline", "live"), default="offline")
     parser.add_argument("--group", choices=OFFLINE_GROUPS, action="append")
+    parser.add_argument("--hook-shard", type=hook_shard, metavar="INDEX/COUNT",
+                        help="Run one shard of the offline hooks group")
+    parser.add_argument("--command-timeout", type=int, default=20, metavar="SECONDS",
+                        help="Default timeout for each CLI invocation")
+    parser.add_argument("--progress", action="store_true", help="Print case progress as it runs")
     parser.add_argument("--mode", choices=("display", "isolated"), default="display")
     fixture = parser.add_mutually_exclusive_group()
     fixture.add_argument("--fixture", type=Path, help="Live fixture executable or app bundle")
@@ -546,6 +571,10 @@ def main():
         parser.error(f"no CLI executable at {args.binary}")
     if args.suite == "live" and (not (args.fixture or args.fixture_target) or args.group):
         parser.error("the live suite requires a fixture and does not select offline groups")
+    if args.hook_shard and (args.suite != "offline" or args.group != ["hooks"]):
+        parser.error("--hook-shard requires --suite offline --group hooks")
+    if args.command_timeout <= 0:
+        parser.error("--command-timeout must be positive")
     if args.fixture_target and (args.platform, args.mode) != ("windows", "isolated"):
         parser.error("--fixture-target requires Windows isolated mode")
 
@@ -554,7 +583,8 @@ def main():
         work = Path(mkdtemp(prefix="backstage-conformance-")).resolve()
         cleaned = False
         try:
-            suite = Suite(args.binary.absolute(), args.platform, work, live=True)
+            suite = Suite(args.binary.absolute(), args.platform, work, live=True,
+                          command_timeout=args.command_timeout, progress=args.progress)
             cleaned = check_windows_live(suite, args)
             return summary(suite, args)
         finally:
@@ -564,7 +594,9 @@ def main():
                 print(f"Retained Windows live test work directory at {work}", file=sys.stderr)
 
     with TemporaryDirectory(prefix="backstage-conformance-") as work:
-        suite = Suite(args.binary.absolute(), args.platform, Path(work).resolve(), args.suite == "live")
+        suite = Suite(args.binary.absolute(), args.platform, Path(work).resolve(), args.suite == "live",
+                      hook_shard=args.hook_shard or (1, 1),
+                      command_timeout=args.command_timeout, progress=args.progress)
         run_checks(suite, args)
         return summary(suite, args)
 
