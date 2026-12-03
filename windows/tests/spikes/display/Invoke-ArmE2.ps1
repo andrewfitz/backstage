@@ -259,8 +259,21 @@ function Remove-FrameDumps {
 function Save-ConsoleConfig {
     $pending = "$config.pending"
     $topology = if ($report.console.Contains('Baseline')) { $report.console.Baseline.topology }
-    $e3Cursor = $null
-    if ($E3CursorPin) {
+    $exerciseMode = if ($E8PreShow.IsPresent) { 'e8-pre-show' }
+        elseif ($FirstPartyE1Doctor.IsPresent) { 'e1-firstparty-doctor' }
+        elseif ($FirstPartyE1.IsPresent) { 'e1-firstparty' }
+        elseif ($null -ne $E3CursorPin) { 'e3-cursor' }
+        else { 'e2' }
+    $payload = [ordered]@{
+        output = $consoleOutput; consoleSid = $consoleSid.Value
+        computer = $ExpectedComputerName; machineGuid = $machineGuid; mac = $mac
+        inputs = $PinnedInputs; archiveSha256 = $ArchiveSha256
+        signedDllSha256 = $report.signedDllSha256; catalogSha256 = $report.catalogSha256
+        signedPackage = $consolePackage
+        baselineTopology = $topology; exerciseMode = $exerciseMode
+        frameCaptureDirectory = $captureDirectory; frameTriggers = $frameTriggers; frameMailbox = $frameMailbox
+    }
+    if ($exerciseMode -ceq 'e3-cursor') {
         $e3Cursor = @{
             stage = $E3CursorPin.stage; python = $E3CursorPin.python; config = $e3Config
             archiveSha256 = $E3CursorPin.archiveSha256; calibrationMode = $E3CursorPin.calibrationMode
@@ -269,19 +282,9 @@ function Save-ConsoleConfig {
             $e3Cursor.repeatMode = $E3CursorPin.pilot.repeatMode
             $e3Cursor.operatorNonce = $E3CursorPin.pilot.operatorNonce
         }
+        $payload.e3Cursor = $e3Cursor
     }
-    [ordered]@{
-        output = $consoleOutput; consoleSid = $consoleSid.Value
-        computer = $ExpectedComputerName; machineGuid = $machineGuid; mac = $mac
-        inputs = $PinnedInputs; archiveSha256 = $ArchiveSha256
-        signedDllSha256 = $report.signedDllSha256; catalogSha256 = $report.catalogSha256
-        signedPackage = $consolePackage
-        baselineTopology = $topology; firstPartyE1 = $FirstPartyE1.IsPresent
-        firstPartyE1Doctor = $FirstPartyE1Doctor.IsPresent
-        e8PreShow = $E8PreShow.IsPresent
-        frameCaptureDirectory = $captureDirectory; frameTriggers = $frameTriggers; frameMailbox = $frameMailbox
-        e3Cursor = $e3Cursor
-    } | ConvertTo-Json -Depth 30 | Set-Content -LiteralPath $pending -Encoding UTF8
+    $payload | ConvertTo-Json -Depth 30 | Set-Content -LiteralPath $pending -Encoding UTF8
     if ([IO.File]::Exists($config)) { [IO.File]::Replace($pending, $config, [NullString]::Value) }
     else { [IO.File]::Move($pending, $config) }
 }

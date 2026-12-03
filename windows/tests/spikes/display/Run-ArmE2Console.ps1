@@ -365,15 +365,19 @@ function Get-E3PilotResult([string]$Mode) {
 }
 
 function Invoke-Exercise {
-    $e8PreShow = $config.PSObject.Properties['e8PreShow'] -and $config.e8PreShow
-    if ($e8PreShow -and ($config.firstPartyE1 -or $config.e3Cursor)) {
-        throw 'Select the protected E8 fixture separately.'
+    $exerciseMode = $config.exerciseMode
+    if ($exerciseMode -isnot [string] -or
+        $exerciseMode -cnotin @('e2', 'e1-firstparty', 'e1-firstparty-doctor', 'e3-cursor', 'e8-pre-show')) {
+        throw 'Expected one exact protected console exercise mode.'
     }
-    if ($config.firstPartyE1Doctor -and -not $config.firstPartyE1) {
-        throw 'FirstPartyE1Doctor requires FirstPartyE1.'
-    }
-    if ($config.firstPartyE1 -and $config.e3Cursor) {
-        throw 'Select only one protected first-party E1 or E3 exercise.'
+    $result.exerciseMode = $exerciseMode
+    $e3Property = $config.PSObject.Properties['e3Cursor']
+    if ($exerciseMode -ceq 'e3-cursor') {
+        if ($null -eq $e3Property -or $e3Property.Value -isnot [pscustomobject]) {
+            throw 'The protected E3 exercise requires its own cursor configuration.'
+        }
+    } elseif ($null -ne $e3Property) {
+        throw 'Only the protected E3 exercise may carry cursor configuration.'
     }
     Assert-Baseline 'staging'
     Invoke-LoggedProbe 'discover' $probe (@('discover') + $pins)
@@ -389,7 +393,7 @@ function Invoke-Exercise {
     }
     $result.device = $device
     $pinnedInterface = $pins + @($device.devicePath, $device.instanceId, $device.interfaceGuid)
-    if ($e8PreShow) {
+    if ($exerciseMode -ceq 'e8-pre-show') {
         $name = 'e8-pre-show'
         $privateHome = Join-Path $out 'e8-home'
         New-Item -Path $privateHome -ItemType Directory | Out-Null
@@ -412,8 +416,8 @@ function Invoke-Exercise {
     }
     Invoke-LoggedProbe 'control-contract' $contract @($device.devicePath)
     Assert-Baseline 'control-contract'
-    if ($config.e3Cursor) {
-        $e3 = $config.e3Cursor
+    if ($exerciseMode -ceq 'e3-cursor') {
+        $e3 = $e3Property.Value
         $repeat = $e3.PSObject.Properties['repeatMode']
         if ($repeat -and $repeat.Value) {
             $result.e3PilotRecoveryRequired = $true
@@ -463,21 +467,22 @@ function Invoke-Exercise {
         $result.e3Cursor = [ordered]@{ archiveSha256 = $e3.archiveSha256; measurement = $measurement }
         return
     }
-    if ($config.firstPartyE1) {
+    if ($exerciseMode -cin @('e1-firstparty', 'e1-firstparty-doctor')) {
+        $doctor = $exerciseMode -ceq 'e1-firstparty-doctor'
         $name = 'e1-firstparty'
         $privateHome = Join-Path $out 'firstparty-home'
         New-Item -Path $privateHome -ItemType Directory | Out-Null
         $frameArgs = @($name) + $pinnedInterface + @(
             $privateHome, $PSCommandPath, $config.frameCaptureDirectory,
             [string]$config.frameTriggers[0], [string]$config.frameTriggers[1], $config.frameMailbox)
-        if ($config.firstPartyE1Doctor) {
+        if ($doctor) {
             $frameArgs += @((Join-Path $PSScriptRoot 'backstage.exe'), (Join-Path $PSScriptRoot 'backstage-tray.exe'))
             $result.doctorObserverExit = 'unverified'
         }
         try {
             Invoke-LoggedProbe $name $probe $frameArgs
         } finally {
-            if ($config.firstPartyE1Doctor -and $result.childrenJoined) {
+            if ($doctor -and $result.childrenJoined) {
                 try {
                     $doctorLog = Read-DoctorLog (Join-Path $out "$name.stdout.txt")
                     $result.doctorSamples = Read-DoctorSamples $doctorLog.records
@@ -510,7 +515,7 @@ function Invoke-Exercise {
                 throw 'First-party E1 frame evidence did not match the pinned trigger and IddCx dump identity.'
             }
         }
-        if ($config.firstPartyE1Doctor) { $result.doctorEvidence = Read-DoctorEvidence $records $frames }
+        if ($doctor) { $result.doctorEvidence = Read-DoctorEvidence $records $frames }
         Assert-Baseline $name
         $result.frameEvidence = $observations[0].data
         $result.frameCleanup = $restored[0].data

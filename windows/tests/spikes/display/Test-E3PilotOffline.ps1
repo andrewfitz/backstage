@@ -93,19 +93,21 @@ $e3Config = 'cursor-config.json'
 $report = @{ console = @{}; signedDllSha256 = 'offline'; catalogSha256 = 'offline' }
 $FirstPartyE1 = [Management.Automation.SwitchParameter]$false
 $FirstPartyE1Doctor = [Management.Automation.SwitchParameter]$false
+$E8PreShow = [Management.Automation.SwitchParameter]$false
 $captureDirectory = $frameTriggers = $frameMailbox = $null
 try {
     $E3CursorPin = $null
     Save-ConsoleConfig
     $saved = Get-Content -LiteralPath $config -Raw | ConvertFrom-Json
-    if ($null -ne $saved.e3Cursor -or $saved.inputs.'fixture.exe' -cne ('A' * 64)) {
+    if ($saved.exerciseMode -cne 'e2' -or $null -ne $saved.PSObject.Properties['e3Cursor'] -or
+        $saved.inputs.'fixture.exe' -cne ('A' * 64)) {
         throw 'The no-E3 configuration or protected input hash changed.'
     }
     [IO.File]::Delete($config)
     $E3CursorPin = @{ stage = 'stage'; python = 'python'; archiveSha256 = ('C' * 64); calibrationMode = 'legacy' }
     Save-ConsoleConfig
     $saved = Get-Content -LiteralPath $config -Raw | ConvertFrom-Json
-    if ($saved.e3Cursor.calibrationMode -cne 'legacy' -or
+    if ($saved.exerciseMode -cne 'e3-cursor' -or $saved.e3Cursor.calibrationMode -cne 'legacy' -or
         $saved.e3Cursor.PSObject.Properties['repeatMode'] -or
         $saved.e3Cursor.PSObject.Properties['operatorNonce']) {
         throw 'The existing one-pair configuration includes unexpected pilot fields.'

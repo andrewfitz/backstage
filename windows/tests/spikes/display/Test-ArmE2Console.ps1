@@ -16,10 +16,21 @@ $exercise = $ast.Find({
 }, $false)
 if (-not $exercise) { throw 'Exercise function is absent.' }
 . ([scriptblock]::Create($exercise.Extent.Text))
+$pilotReader = $ast.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -eq 'Get-E3PilotResult'
+}, $false)
+if (-not $pilotReader) { throw 'E3 pilot result reader is absent.' }
+. ([scriptblock]::Create($pilotReader.Extent.Text))
 
 function Invoke-LoggedProbe([string]$Name, [string]$Program, [string[]]$ProbeArguments) {
     $calls.Add($Name)
     if ($Name -eq 'e2-100' -and $failure -eq 'probe') { throw 'injected probe error' }
+    if ($Name -eq 'e1-firstparty') {
+        $script:firstPartyArguments = $ProbeArguments
+        throw 'fixture stopped before E1 native frame collection'
+    }
 }
 
 function Get-Content([string]$LiteralPath) {
@@ -28,8 +39,8 @@ function Get-Content([string]$LiteralPath) {
         '{"event":"production-cleanup","data":{"allSlotsFree":true,"originalTopologyRestored":true,"originalSavedTopologyRestored":true,"releaseErrors":[]}}'
         return
     }
-    if ((Split-Path -Leaf $LiteralPath) -eq 'result.json' -and $config.e3Cursor) {
-        return ($e3Result | ConvertTo-Json -Compress)
+    if ((Split-Path -Leaf $LiteralPath) -eq 'result.json' -and $config.exerciseMode -ceq 'e3-cursor') {
+        return ($e3Result | ConvertTo-Json -Depth 12 -Compress)
     }
     if ((Split-Path -Leaf $LiteralPath) -ne 'discover.stdout.txt') {
         throw "Unexpected evidence read: $LiteralPath"
@@ -57,7 +68,7 @@ $contract = 'contract'
 $pins = @('computer', 'guid', 'mac')
 $out = '.'
 $result = @{}
-$config = [pscustomobject]@{ firstPartyE1 = $false; firstPartyE1Doctor = $false; e3Cursor = $null }
+$config = [pscustomobject]@{ exerciseMode = 'e2' }
 foreach ($failure in 'probe', 'completion', 'baseline') {
     $calls = [Collections.Generic.List[string]]::new()
     $message = $null
@@ -70,54 +81,149 @@ foreach ($failure in 'probe', 'completion', 'baseline') {
 Write-Output 'ARM E2 stops after a probe, completion or topology failure.'
 
 function New-Item([string]$Path, [string]$ItemType) {
-    if ((Split-Path -Leaf $Path) -ne 'e8-home' -or $ItemType -ne 'Directory') {
-        throw 'Unexpected private directory in the E8 fixture test.'
+    if ((Split-Path -Leaf $Path) -cnotin @('e8-home', 'firstparty-home') -or $ItemType -ne 'Directory') {
+        throw 'Unexpected private directory in the protected exercise test.'
     }
 }
-$config = [pscustomobject]@{ firstPartyE1 = $false; firstPartyE1Doctor = $false; e3Cursor = $null; e8PreShow = $true }
+$runnerPath = Join-Path $PSScriptRoot 'Invoke-ArmE2.ps1'
+$runnerAst = [System.Management.Automation.Language.Parser]::ParseFile($runnerPath, [ref]$tokens, [ref]$errors)
+if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
+$emitter = $runnerAst.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -eq 'Save-ConsoleConfig'
+}, $false)
+if (-not $emitter) { throw 'The actual console config emitter is absent.' }
+. ([scriptblock]::Create($emitter.Extent.Text))
+
+function New-ConsoleConfigFixture([switch]$E8PreShow, [switch]$FirstPartyE1,
+    [switch]$FirstPartyE1Doctor, [hashtable]$E3CursorPin, [string]$ComputerName = 'computer') {
+    $directory = Join-Path ([IO.Path]::GetTempPath()) ('backstage-e2-config-' + [guid]::NewGuid().ToString('N'))
+    [IO.Directory]::CreateDirectory($directory) | Out-Null
+    $config = Join-Path $directory 'config.json'
+    $consoleOutput = $directory
+    $consoleSid = @{ Value = 'fixture-sid' }
+    $ExpectedComputerName = $ComputerName
+    $machineGuid = 'fixture-guid'
+    $mac = 'fixture-mac'
+    $PinnedInputs = @{ 'probe.exe' = 'fixture-pin' }
+    $ArchiveSha256 = 'fixture-archive'
+    $report = @{ console = [ordered]@{}; signedDllSha256 = 'fixture-dll'; catalogSha256 = 'fixture-cat' }
+    $consolePackage = Join-Path $directory 'signed-package'
+    $captureDirectory = $null
+    $frameTriggers = @(71011, 71012)
+    $frameMailbox = $null
+    $e3Config = Join-Path $directory 'e3.json'
+    try {
+        Save-ConsoleConfig
+        return ([IO.File]::ReadAllText($config) | ConvertFrom-Json)
+    } finally {
+        [IO.File]::Delete($config)
+        [IO.File]::Delete("$config.pending")
+        [IO.Directory]::Delete($directory, $false)
+    }
+}
+$config = New-ConsoleConfigFixture -E8PreShow
+if ($config.exerciseMode -isnot [string] -or $config.exerciseMode -cne 'e8-pre-show' -or
+    $null -ne $config.PSObject.Properties['e3Cursor']) {
+    throw 'The protected emitter did not serialize an E8-only console configuration.'
+}
+foreach ($offMode in @((New-ConsoleConfigFixture), (New-ConsoleConfigFixture -E8PreShow:$false -FirstPartyE1:$false))) {
+    if ($offMode.exerciseMode -cne 'e2' -or $null -ne $offMode.PSObject.Properties['e3Cursor']) {
+        throw 'Unselected optional modes did not serialize as ordinary E2.'
+    }
+}
+$fallbackConfig = New-ConsoleConfigFixture -ComputerName 'fallback'
+if ($fallbackConfig.exerciseMode -cne 'e2' -or $fallbackConfig.computer -cne 'fallback' -or
+    $null -ne $fallbackConfig.PSObject.Properties['e3Cursor']) {
+    throw 'The fallback guest must take the same ordinary E2 path under its own pins.'
+}
+$e8Config = $config
+$config = $fallbackConfig
+$calls.Clear()
+$failure = 'probe'
+$message = $null
+try { Invoke-Exercise }
+catch { $message = $_.Exception.Message }
+if (($calls -join ',') -cne 'discover,control-contract,e2-100' -or $message -ne 'injected probe error') {
+    throw 'The fallback guest did not route to the ordinary protected E2 worker.'
+}
+$config = $e8Config
+if ((New-ConsoleConfigFixture -FirstPartyE1).exerciseMode -cne 'e1-firstparty' -or
+    (New-ConsoleConfigFixture -FirstPartyE1 -FirstPartyE1Doctor).exerciseMode -cne 'e1-firstparty-doctor') {
+    throw 'The protected emitter lost the exact E1 mode.'
+}
 $calls.Clear()
 Invoke-Exercise
 if (($calls -join ',') -cne 'discover,e8-pre-show' -or $result.e8PreShow.hiddenVerified -ne $true) {
     throw 'Optional E8 did not follow the exact one-lease fixture sequence.'
 }
 $calls.Clear()
-$config.firstPartyE1 = $true
+$config | Add-Member -NotePropertyName e3Cursor -NotePropertyValue ([pscustomobject]@{ stage = '.' })
 $message = $null
 try { Invoke-Exercise }
 catch { $message = $_.Exception.Message }
-if ($message -ne 'Select the protected E8 fixture separately.' -or $calls.Count) {
+if ($message -ne 'Only the protected E3 exercise may carry cursor configuration.' -or $calls.Count) {
+    throw 'An E3 cursor configuration leaked into E8 fixture launch.'
+}
+$config = [pscustomobject]@{ exerciseMode = @('e8-pre-show', 'e1-firstparty') }
+$message = $null
+try { Invoke-Exercise }
+catch { $message = $_.Exception.Message }
+if ($message -ne 'Expected one exact protected console exercise mode.' -or $calls.Count) {
     throw 'Combined E8 and E1 selection reached the fixture launcher.'
 }
-$config = [pscustomobject]@{ firstPartyE1 = $false; firstPartyE1Doctor = $false; e3Cursor = $null }
-Write-Output 'ARM E2 keeps the optional E8 fixture separate from install and input scenarios.'
+Write-Output 'The real protected JSON emitter routes E8 alone and rejects malformed or combined modes.'
+
+function Join-Path([AllowEmptyString()][string]$Path, [string]$ChildPath) {
+    # The extracted function has no PSScriptRoot. Supply only its two pinned
+    # sibling images from the fixture stage, leaving other path checks intact.
+    if ($Path -eq '' -and $ChildPath -cin @('backstage.exe', 'backstage-tray.exe')) { $Path = '.' }
+    Microsoft.PowerShell.Management\Join-Path -Path $Path -ChildPath $ChildPath
+}
+foreach ($doctorMode in $false, $true) {
+    $config = New-ConsoleConfigFixture -FirstPartyE1 -FirstPartyE1Doctor:$doctorMode
+    $calls.Clear()
+    $result = @{ childrenJoined = $false }
+    $firstPartyArguments = @()
+    $message = $null
+    try { Invoke-Exercise }
+    catch { $message = $_.Exception.Message }
+    $expectedTail = if ($doctorMode) { @('backstage.exe', 'backstage-tray.exe') } else { @() }
+    $actualTail = if ($firstPartyArguments.Count -eq 15) {
+        @($firstPartyArguments[13..14] | ForEach-Object { Split-Path -Leaf $_ })
+    } else { @() }
+    if (($calls -join ',') -cne 'discover,control-contract,e1-firstparty' -or
+        $message -ne 'fixture stopped before E1 native frame collection' -or
+        $firstPartyArguments.Count -ne $(if ($doctorMode) { 15 } else { 13 }) -or
+        ($actualTail -join ',') -cne ($expectedTail -join ',')) {
+        throw "E1/doctor dispatch changed for doctor=$doctorMode. Calls: $($calls -join ','). Arguments: $($firstPartyArguments.Count). Tail: $($actualTail -join ','). Error: $message"
+    }
+}
+Write-Output 'The actual consumer preserves ordinary E1 and the two explicit doctor image arguments.'
 
 $calls = [Collections.Generic.List[string]]::new()
-$config.firstPartyE1Doctor = $true
-$config.e3Cursor = [pscustomobject]@{ calibrationMode = 'lease-edge-64-guarded-reset' }
+$config = [pscustomobject]@{ exerciseMode = 'e3-cursor' }
 $message = $null
 try { Invoke-Exercise }
 catch { $message = $_.Exception.Message }
-if ($message -ne 'FirstPartyE1Doctor requires FirstPartyE1.' -or $calls.Count) {
-    throw 'Doctor selection without E1 reached the fixture launcher.'
+if ($message -ne 'The protected E3 exercise requires its own cursor configuration.' -or $calls.Count) {
+    throw 'An E3 mode without its config reached the fixture launcher.'
 }
-$config.firstPartyE1 = $true
+$config = [pscustomobject]@{ exerciseMode = 'e1-firstparty'; e3Cursor = [pscustomobject]@{ stage = '.' } }
 $message = $null
 try { Invoke-Exercise }
 catch { $message = $_.Exception.Message }
-if ($message -ne 'Select only one protected first-party E1 or E3 exercise.' -or $calls.Count) {
+if ($message -ne 'Only the protected E3 exercise may carry cursor configuration.' -or $calls.Count) {
     throw 'Combined E1 and E3 selection reached the fixture launcher.'
 }
 
 function Get-Item([string]$LiteralPath) {
     if ((Split-Path -Leaf $LiteralPath) -ne 'result.json') { throw 'Unexpected E3 evidence path.' }
-    [pscustomobject]@{ Length = 256; Attributes = [IO.FileAttributes]::Normal }
+    [pscustomobject]@{ FullName = $LiteralPath; PSIsContainer = $false; Length = 256; Attributes = [IO.FileAttributes]::Normal }
 }
-$config = [pscustomobject]@{
-    firstPartyE1 = $false; firstPartyE1Doctor = $false; output = '.'
-    e3Cursor = [pscustomobject]@{
-        archiveSha256 = 'worker-pin'; stage = '.'; python = 'python.exe'; config = 'e3.json'
-        calibrationMode = 'lease-edge-64-guarded-reset'
-    }
+$config = New-ConsoleConfigFixture -E3CursorPin @{
+    archiveSha256 = 'worker-pin'; stage = '.'; python = 'python.exe'; calibrationMode = 'lease-edge-64-guarded-reset'
 }
 $e3Result = @{
     calibrationMode = 'lease-edge-64-guarded-reset'; diagnosticComplete = $true
@@ -130,6 +236,34 @@ if (($calls -join ',') -ne 'discover,control-contract,e3-cursor' -or
     throw 'The optional E3 exercise did not stay distinct from E1, E2 or inverse calibration.'
 }
 Write-Output 'ARM E3 mode is exclusive and emits its own protected exercise result.'
+
+foreach ($phase in 'baseline', 'guarded-smoke') {
+    $trials = if ($phase -eq 'baseline') { 1 } else { 2 }
+    $mode = "cursor-repeat-$phase-$trials"
+    $config = New-ConsoleConfigFixture -E3CursorPin @{
+        archiveSha256 = 'worker-pin'; stage = '.'; python = 'python.exe'; calibrationMode = 'lease-edge-64-guarded-reset'
+        pilot = @{ repeatMode = $mode; operatorNonce = ('d' * 32); loopbackKey = ('e' * 64) }
+    }
+    $e3Result = @{
+        cursorRepeatComplete = $true; leaseRestored = $true; allChildrenJoined = $true
+        signature = ('a' * 64); transcriptSha256 = ('b' * 64); baselineRawInputSha256 = ('c' * 64)
+        guestRawInputWitness = ($phase -eq 'baseline')
+        identity = @{ phase = $phase; trials = $trials; runNonce = ('a' * 32); leaseNonce = ('b' * 32) }
+        processes = @('control', 'events', 'observer', 'sink' | ForEach-Object {
+            @{ name = $_; joined = $true; forced = $false; exit = 0; errors = @() }
+        })
+    }
+    $calls.Clear()
+    $result = @{}
+    Invoke-Exercise
+    if (($calls -join ',') -cne 'discover,control-contract,e3-cursor-repeat' -or
+        $result.e3PilotRecoveryRequired -ne $false -or $result.e3Cursor.mode -cne $mode -or
+        $result.e3Cursor.operatorNonce -cne ('d' * 32) -or
+        $null -ne $config.e3Cursor.PSObject.Properties['loopbackKey']) {
+        throw 'The actual E3 repeat dispatch lost its mode, cleanup evidence, or secret scope.'
+    }
+}
+Write-Output 'Both E3 repeat phases round-trip through the actual emitter, worker and result reader.'
 
 # Exercise the elevated runner's actual task lifecycle and cleanup gate
 # without registering tasks or changing PnP state.
