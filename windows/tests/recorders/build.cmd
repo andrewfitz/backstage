@@ -18,7 +18,7 @@ cl %flags% ..\events.cpp /link user32.lib
 if errorlevel 1 goto buildfailed
 cl %flags% ..\keys.cpp /link user32.lib
 if errorlevel 1 goto buildfailed
-cl %flags% ..\audio.cpp /link ole32.lib ksuser.lib
+cl %flags% ..\audio.cpp /link ole32.lib ksuser.lib mmdevapi.lib
 if errorlevel 1 goto buildfailed
 popd
 popd

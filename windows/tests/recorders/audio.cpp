@@ -2,9 +2,12 @@
 
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#include <audioclientactivationparams.h>
+#include <tlhelp32.h>
 #include <ks.h>
 #include <ksmedia.h>
 #include <wrl/client.h>
+#include <wrl/implements.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -186,6 +189,7 @@ struct Endpoint {
     double peakTone{};
     bool floatingPoint{};
     bool causal{};
+    double toneThreshold{0.02};
 
     void initialize(IMMDevice& device, unsigned long frequency, bool pinned, bool clockAnchors) {
         check(device.Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
@@ -193,11 +197,20 @@ struct Endpoint {
         WAVEFORMATEX* rawFormat = nullptr;
         check(client->GetMixFormat(&rawFormat), "get endpoint mix format");
         const std::unique_ptr<WAVEFORMATEX, decltype(&CoTaskMemFree)> format(rawFormat, CoTaskMemFree);
+        configure(*format, frequency, pinned, false);
+        if (pinned) {
+            initializeSilent(device, *format, clockAnchors);
+        }
+    }
+
+    void configure(const WAVEFORMATEX& mixFormat, unsigned long frequency,
+                   bool eventDriven, bool processLoopback) {
+        const auto* format = &mixFormat;
         const bool extended = format->wFormatTag == WAVE_FORMAT_EXTENSIBLE;
         if (extended && format->cbSize < sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX)) {
             throw std::runtime_error("invalid extensible audio format");
         }
-        const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(format.get());
+        const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(format);
         floatingPoint = format->wFormatTag == WAVE_FORMAT_IEEE_FLOAT
                      || (extended && ext->SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT);
         const bool pcm = format->wFormatTag == WAVE_FORMAT_PCM
@@ -223,15 +236,16 @@ struct Endpoint {
             }
         }
         DWORD captureFlags = AUDCLNT_STREAMFLAGS_LOOPBACK;
-        if (pinned) {
+        if (eventDriven) {
             packetEvent.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
             if (!packetEvent) throw std::runtime_error("create loopback packet event");
             captureFlags |= AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
         }
+        if (processLoopback) captureFlags |= AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM;
         check(client->Initialize(AUDCLNT_SHAREMODE_SHARED, captureFlags,
-                                 pinned ? 0 : 1000000, 0, format.get(), nullptr),
+                                 eventDriven ? 0 : 1000000, 0, format, nullptr),
               "initialize loopback");
-        if (pinned) {
+        if (eventDriven) {
             check(client->SetEventHandle(packetEvent.get()), "register loopback packet event");
         }
         UINT32 maximumFrames = 0;
@@ -241,19 +255,20 @@ struct Endpoint {
             throw std::runtime_error("invalid recorder buffer capacity");
         packetCopy.resize(static_cast<size_t>(bufferBytes));
         check(client->GetService(IID_PPV_ARGS(&capture)), "get loopback capture client");
-        if (pinned) {
-            check(device.Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
-                                  reinterpret_cast<void**>(silentClient.GetAddressOf())),
-                  "activate owned silent coverage stream");
-            check(silentClient->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1000000, 0,
-                                          format.get(), nullptr), "initialize silent coverage stream");
-            check(silentClient->GetService(IID_PPV_ARGS(&silentRender)), "get silent render client");
-            check(silentClient->GetBufferSize(&silentFrames), "get silent render buffer size");
-            fillSilence();
-            if (clockAnchors) {
-                captureClock.open(*client.Get());
-                silentClock.open(*silentClient.Get());
-            }
+    }
+
+    void initializeSilent(IMMDevice& device, const WAVEFORMATEX& format, bool clockAnchors) {
+        check(device.Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                              reinterpret_cast<void**>(silentClient.GetAddressOf())),
+              "activate owned silent coverage stream");
+        check(silentClient->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1000000, 0,
+                                      &format, nullptr), "initialize silent coverage stream");
+        check(silentClient->GetService(IID_PPV_ARGS(&silentRender)), "get silent render client");
+        check(silentClient->GetBufferSize(&silentFrames), "get silent render buffer size");
+        fillSilence();
+        if (clockAnchors) {
+            captureClock.open(*client.Get());
+            silentClock.open(*silentClient.Get());
         }
     }
 
@@ -343,7 +358,7 @@ struct Endpoint {
                     const auto tone = bins[1].amplitude(windowFrames);
                     const auto neighbor = std::max(bins[0].amplitude(windowFrames),
                                                    bins[2].amplitude(windowFrames));
-                    detected |= tone >= 0.02 && tone >= 4 * neighbor;
+                    detected |= tone >= toneThreshold && tone >= 4 * neighbor;
                     peakTone = std::max(peakTone, tone);
                     if (causal) {
                         const auto a = bins[3].amplitude(windowFrames);
@@ -528,8 +543,124 @@ static void writeMarker(const wchar_t* route, const wchar_t* sequence) {
     check(client->Stop(), "stop marker playback");
 }
 
+class ProcessActivation final : public Microsoft::WRL::RuntimeClass<
+    Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>,
+    Microsoft::WRL::FtmBase, IActivateAudioInterfaceCompletionHandler> {
+public:
+    std::unique_ptr<void, decltype(&CloseHandle)> ready{CreateEventW(nullptr, FALSE, FALSE, nullptr), CloseHandle};
+    ComPtr<IAudioClient> client;
+    HRESULT status = E_PENDING;
+
+    HRESULT STDMETHODCALLTYPE ActivateCompleted(IActivateAudioInterfaceAsyncOperation* operation) override {
+        HRESULT activation = E_PENDING;
+        ComPtr<IUnknown> unknown;
+        status = operation->GetActivateResult(&activation, &unknown);
+        if (SUCCEEDED(status)) status = activation;
+        if (SUCCEEDED(status)) status = unknown ? unknown.As(&client) : E_UNEXPECTED;
+        SetEvent(ready.get());
+        return S_OK;
+    }
+};
+
+static void requireSiblingFixture(DWORD pid, HANDLE process, UINT64 birth) {
+    if (process_birth(process, "read process loopback target birth") != birth
+        || WaitForSingleObject(process, 0) != WAIT_TIMEOUT)
+        throw std::runtime_error("process loopback target is not the exact live fixture");
+    wchar_t path[32768]{};
+    DWORD length = static_cast<DWORD>(std::size(path));
+    if (!QueryFullProcessImageNameW(process, 0, path, &length))
+        throw std::runtime_error("read process loopback target image");
+    const std::wstring_view image(path, length);
+    if (!image.ends_with(L"\\BackstageWin32Fixture.exe"))
+        throw std::runtime_error("process loopback target image is not the fixture");
+    const HANDLE raw = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (raw == INVALID_HANDLE_VALUE) throw std::runtime_error("snapshot process loopback target ownership");
+    const std::unique_ptr<void, decltype(&CloseHandle)> snapshot(raw, CloseHandle);
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    DWORD fixtureParent = 0;
+    DWORD recorderParent = 0;
+    if (!Process32FirstW(snapshot.get(), &entry)) throw std::runtime_error("read process snapshot");
+    do {
+        if (entry.th32ProcessID == pid) fixtureParent = entry.th32ParentProcessID;
+        if (entry.th32ProcessID == GetCurrentProcessId()) recorderParent = entry.th32ParentProcessID;
+    } while (Process32NextW(snapshot.get(), &entry));
+    if (!recorderParent || recorderParent != fixtureParent)
+        throw std::runtime_error("process loopback target must share the test controller");
+}
+
+static void processLoopback(const wchar_t* route, const wchar_t* pidText, const wchar_t* birthText) {
+    const auto pid = number(pidText, 1, MAXDWORD);
+    wchar_t* end = nullptr;
+    errno = 0;
+    const auto birth = std::wcstoull(birthText, &end, 10);
+    if (errno || !birth || *end || *birthText < L'0' || *birthText > L'9')
+        throw std::runtime_error("invalid process loopback target birth");
+    const std::unique_ptr<void, decltype(&CloseHandle)> process(
+        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid), CloseHandle);
+    if (!process) throw std::runtime_error("open process loopback target");
+    requireSiblingFixture(pid, process.get(), birth);
+    Apartment apartment;
+    const auto collection = renderEndpoints();
+    UINT count = 0;
+    check(collection->GetCount(&count), "count restricted process loopback endpoints");
+    if (count != 1) throw std::runtime_error("process loopback trial requires a sole active endpoint");
+    ComPtr<IMMDevice> endpoint;
+    check(collection->Item(0, &endpoint), "get restricted process loopback endpoint");
+    requireEndpoint(*endpoint.Get(), route);
+
+    // The virtual process capture includes the fixture tree, not the
+    // endpoint marker writers, which are siblings under the controller.
+    AUDIOCLIENT_ACTIVATION_PARAMS parameters{};
+    parameters.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
+    parameters.ProcessLoopbackParams.TargetProcessId = pid;
+    parameters.ProcessLoopbackParams.ProcessLoopbackMode = PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE;
+    PROPVARIANT property{};
+    property.vt = VT_BLOB;
+    property.blob.cbSize = sizeof(parameters);
+    property.blob.pBlobData = reinterpret_cast<BYTE*>(&parameters);
+    auto activation = Microsoft::WRL::Make<ProcessActivation>();
+    if (!activation || !activation->ready) throw std::runtime_error("create process loopback activation");
+    ComPtr<IActivateAudioInterfaceAsyncOperation> operation;
+    check(ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, __uuidof(IAudioClient),
+                                      &property, activation.Get(), &operation),
+          "request process loopback activation");
+    if (WaitForSingleObject(activation->ready.get(), 2000) != WAIT_OBJECT_0)
+        throw std::runtime_error("process loopback activation timed out");
+    check(activation->status, "complete process loopback activation");
+    Endpoint reader;
+    reader.client = activation->client;
+    // Float capture is required to retain signals below 16-bit resolution.
+    WAVEFORMATEX format{WAVE_FORMAT_IEEE_FLOAT, 2, 48000, 384000, 8, 32, 0};
+    reader.toneThreshold = 0.0000001;
+    reader.configure(format, 440, true, true);
+    check(reader.client->Start(), "start process loopback");
+    const auto start = GetTickCount64();
+    std::printf("{\"event\":\"process_ready\",\"pid\":%lu,\"birth\":%llu,"
+                "\"sample_rate\":48000,\"started_qpc\":%lld}\n", pid, birth, timestamp());
+    std::fflush(stdout);
+    while (elapsed(start) < 6500) {
+        reader.drain(true, false);
+        std::fflush(stdout);
+        reader.waitForPacket();
+    }
+    reader.drain(true, false);
+    check(reader.client->Stop(), "stop process loopback");
+    requireSiblingFixture(pid, process.get(), birth);
+    std::printf("{\"event\":\"process_capture\",\"pid\":%lu,\"sample_frames\":%llu,"
+                "\"windows\":%llu,\"tone_windows\":%llu,\"discontinuities\":%llu,"
+                "\"peak_tone\":%.12g,\"observed_until_qpc\":%lld}\n",
+                pid, reader.totalFrames, reader.windows, reader.toneWindows, reader.discontinuities,
+                reader.peakTone, timestamp());
+    std::puts("{\"event\":\"done\"}");
+}
+
 int wmain(int argc, wchar_t** argv) {
     try {
+        if (argc == 5 && std::wcscmp(argv[1], L"--e11-process-loopback") == 0) {
+            processLoopback(argv[2], argv[3], argv[4]);
+            return 0;
+        }
         if (argc == 4 && std::wcscmp(argv[1], L"--e11-marker") == 0) {
             writeMarker(argv[2], argv[3]);
             return 0;

@@ -5,6 +5,7 @@ mod guest;
 mod guest_adapter;
 #[path = "../../src/mac_address.rs"]
 mod mac_address;
+mod process_capture;
 mod recording_trace;
 mod sessions;
 mod windows_test;
@@ -448,9 +449,24 @@ fn measure(
     recorder: &Path,
     output: &Path,
     causal: bool,
+    target: Option<process_capture::Target>,
 ) -> Result<Vec<u64>> {
     sessions.assert_same_session(session)?;
     sessions.require_sole_endpoint(&session.endpoint)?;
+    let process_read = target
+        .map(|target| {
+            process_capture::Capture::start(
+                recorder,
+                output.parent().ok_or("missing output directory")?,
+                output
+                    .file_stem()
+                    .and_then(|name| name.to_str())
+                    .ok_or("invalid phase name")?,
+                &session.endpoint,
+                target,
+            )
+        })
+        .transpose()?;
     let mut recording = Recording::start(recorder, output, &session.endpoint, causal)?;
     let mute = session.muted()?;
     let volume = session.volume()?;
@@ -471,13 +487,16 @@ fn measure(
     let command_qpc = interval.dispatch_qpc;
     let completed_qpc = interval.completed_qpc;
     let detections = recording.finish(command_qpc, completed_qpc, frequency)?;
+    if let Some(process_read) = process_read {
+        process_read.finish(command_qpc, completed_qpc)?;
+    }
     sessions.assert_same_endpoints()?;
     sessions.assert_same_session(session)?;
     if session.muted()? != mute || session.volume()? != volume {
         return Err("fixture mute or volume changed during capture".into());
     }
     emit(json!({
-        "event": "tone", "recording": output.file_name(), "command_qpc": command_qpc,
+        "event": "tone", "recording": output.file_name().and_then(|name| name.to_str()), "command_qpc": command_qpc,
         "completed_qpc": completed_qpc,
         "session_peak": peak, "mute": mute, "volume": volume,
         "endpoint_tone_windows": detections
@@ -485,7 +504,12 @@ fn measure(
     Ok(detections)
 }
 
-fn run(mode: &str, endpoint: &str, output: PathBuf, causal: bool) -> Result<()> {
+fn run(mode: &str, endpoint: &str, output: PathBuf) -> Result<()> {
+    let causal = matches!(
+        mode,
+        "levels-causal" | "race-causal" | "levels-causal-process"
+    );
+    let race = matches!(mode, "race" | "race-causal");
     let controller = std::env::current_exe()?;
     let fixture = controller.with_file_name("BackstageWin32Fixture.exe");
     let recorder = controller.with_file_name("audio.exe");
@@ -507,19 +531,23 @@ fn run(mode: &str, endpoint: &str, output: PathBuf, causal: bool) -> Result<()> 
     let pid = fixture.0.id();
     let _ = fixture_window(pid)?;
     let qpc_frequency = sessions::qpc_frequency()?;
-    let reported_mode = if causal {
-        format!("{mode}-causal")
-    } else {
-        mode.to_owned()
-    };
+    let process_target = (mode == "levels-causal-process")
+        .then(|| process_capture::Target::fixture(&fixture.0))
+        .transpose()?;
     emit(
-        json!({"event": "ready", "mode": reported_mode, "experimental_causal": causal, "fixture_pid": pid, "endpoints": sessions.len(), "qpc_frequency": qpc_frequency}),
+        json!({"event": "ready", "mode": mode, "experimental_causal": causal,
+        "fixture_pid": pid, "endpoints": sessions.len(), "qpc_frequency": qpc_frequency}),
     )?;
 
     let notices = sessions.register(pid)?;
     if sessions.find_owned(pid)?.is_some() {
         return Err("fixture created an audio session before the first Play Tone".into());
     }
+    let process_read = process_target
+        .map(|target| {
+            process_capture::Capture::start(&recorder, &output, "first-tone", endpoint, target)
+        })
+        .transpose()?;
     let mut first = Recording::start(
         &recorder,
         &output.join("first-tone.jsonl"),
@@ -542,13 +570,13 @@ fn run(mode: &str, endpoint: &str, output: PathBuf, causal: bool) -> Result<()> 
     // enumeration changes. The scope guard also restores settings after a failed phase.
     let mut restore = sessions::Restore::new(&sessions, &session, original_mute, original_volume);
     let journal = output.join("mute-journal.json");
-    if mode == "race" {
+    if race {
         Journal::write(&journal, &session, pid, original_mute)?;
         restore.mute_written = true;
         session.set_mute(true)?;
     }
-    let mute_qpc = if mode == "race" { Some(qpc()?) } else { None };
-    if mode == "race" && !session.muted()? {
+    let mute_qpc = if race { Some(qpc()?) } else { None };
+    if race && !session.muted()? {
         return Err("session mute did not read back during the first-tone race".into());
     }
     let interval = tone.finish()?;
@@ -561,6 +589,9 @@ fn run(mode: &str, endpoint: &str, output: PathBuf, causal: bool) -> Result<()> 
         return Err("first-tone race mute arrived after fixture playback completed".into());
     }
     let first_detections = first.finish(command_qpc, completed_qpc, qpc_frequency)?;
+    if let Some(process_read) = process_read {
+        process_read.finish(command_qpc, completed_qpc)?;
+    }
     sessions.assert_same_endpoints()?;
     sessions.assert_same_session(&session)?;
     emit(json!({
@@ -569,7 +600,7 @@ fn run(mode: &str, endpoint: &str, output: PathBuf, causal: bool) -> Result<()> 
         "endpoint_index": endpoint_index, "endpoint_tone_windows": first_detections
     }))?;
 
-    if mode == "race" {
+    if race {
         restore.restore()?;
     } else {
         if first_detections[endpoint_index] < 3
@@ -598,6 +629,7 @@ fn run(mode: &str, endpoint: &str, output: PathBuf, causal: bool) -> Result<()> 
             &recorder,
             &output.join("muted.jsonl"),
             causal,
+            process_target,
         )?;
         if muted.iter().any(|&count| count != 0) {
             return Err("fixture tone reached a render endpoint while session mute was set".into());
@@ -619,6 +651,7 @@ fn run(mode: &str, endpoint: &str, output: PathBuf, causal: bool) -> Result<()> 
             &recorder,
             &output.join("attenuated.jsonl"),
             causal,
+            process_target,
         )?;
         if attenuated.iter().any(|&count| count != 0) {
             return Err(
@@ -633,6 +666,7 @@ fn run(mode: &str, endpoint: &str, output: PathBuf, causal: bool) -> Result<()> 
             &recorder,
             &output.join("restored.jsonl"),
             causal,
+            process_target,
         )?;
         if after[endpoint_index] < 3
             || after
@@ -663,15 +697,14 @@ fn main() -> Result<()> {
             emit(json!({"event":"inventory","active_render_endpoints":sessions.endpoint_ids().collect::<Vec<_>>()}))
         }
         [mode, name, guid, mac, endpoint, output]
-            if mode == "levels" || mode == "race" || mode == "levels-causal" || mode == "race-causal" => {
+            if mode == "levels" || mode == "race" || mode == "levels-causal" || mode == "race-causal" || mode == "levels-causal-process" => {
             require_test_desktop()?;
             verify_pins(name, guid, mac)?;
             let approved = endpoint.to_str().ok_or("invalid approved endpoint identifier")?;
             let mode = mode.to_str().ok_or("invalid E11 mode")?;
-            let causal = mode.ends_with("-causal");
-            run(mode.trim_end_matches("-causal"), approved, output.into(), causal)
+            run(mode, approved, output.into())
         }
-        _ => Err("usage: backstage-e11-audio-probe inventory GUEST MACHINE_GUID MAC\n       backstage-e11-audio-probe (levels|race|levels-causal|race-causal) GUEST MACHINE_GUID MAC APPROVED_ENDPOINT NEW_OUTPUT_DIRECTORY".into()),
+        _ => Err("usage: backstage-e11-audio-probe inventory GUEST MACHINE_GUID MAC\n       backstage-e11-audio-probe (levels|race|levels-causal|race-causal|levels-causal-process) GUEST MACHINE_GUID MAC APPROVED_ENDPOINT NEW_OUTPUT_DIRECTORY".into()),
     }
 }
 
