@@ -1,7 +1,7 @@
 //! Audio effects tied to a display app's process ownership.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, btree_map::Entry},
     io,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     sync::{
@@ -20,7 +20,7 @@ use windows_sys::Win32::{
     },
 };
 
-use super::{DisplayHost, ManagedAudio, launch_error};
+use super::{DisplayHost, ManagedAudio, State, launch_error};
 use crate::{error, lock_error};
 
 /// The initial members are discovery hints. The provider must use the
@@ -44,6 +44,63 @@ pub(super) struct AudioAttachment {
 pub(super) struct AudioUpdater {
     scope: Weak<ScopeLifetime>,
     managed: Weak<Mutex<Box<dyn ManagedAudio>>>,
+}
+
+/// Makes a suspended job's armed attachment visible to maintenance before
+/// resume. The launch path still owns the attachment and the job.
+pub(super) struct StartingAudio<'a> {
+    state: &'a Mutex<State>,
+    id: ProcessIdentity,
+    attachment: Option<AudioAttachment>,
+}
+
+impl<'a> StartingAudio<'a> {
+    pub(super) fn register(
+        state: &'a Mutex<State>,
+        id: ProcessIdentity,
+        attachment: AudioAttachment,
+    ) -> BackendResult<Self> {
+        match state.lock().map_err(lock_error)?.starting_audio.entry(id) {
+            Entry::Vacant(entry) => entry.insert(attachment.updater()),
+            Entry::Occupied(_) => {
+                return Err(BackendError::new("audio is already armed for this launch"));
+            }
+        };
+        Ok(Self {
+            state,
+            id,
+            attachment: Some(attachment),
+        })
+    }
+
+    pub(super) fn refresh(&self) -> BackendResult<()> {
+        self.attachment
+            .as_ref()
+            .expect("launch owns its audio")
+            .updater()
+            .refresh()
+    }
+
+    pub(super) fn publish(mut self, state: &mut State) -> AudioAttachment {
+        state.starting_audio.remove(&self.id);
+        self.attachment.take().expect("launch owns its audio")
+    }
+
+    pub(super) fn release(&mut self) -> Result<(), LaunchError> {
+        let Some(mut attachment) = self.attachment.take() else {
+            return Ok(());
+        };
+        if let Ok(mut state) = self.state.lock() {
+            state.starting_audio.remove(&self.id);
+        }
+        attachment.release()
+    }
+}
+
+impl Drop for StartingAudio<'_> {
+    fn drop(&mut self) {
+        let _ = self.release();
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -309,10 +366,8 @@ mod tests {
         }
     }
 
-    #[test]
-    #[ignore = "requires an unelevated interactive Windows desktop"]
-    fn adopted_window_close_keeps_only_the_exact_audio_restore_grant() {
-        let mut window = TestWindow(unsafe {
+    fn fixture_window() -> TestWindow {
+        let window = TestWindow(unsafe {
             CreateWindowExW(
                 WS_EX_NOACTIVATE,
                 w!("STATIC"),
@@ -329,6 +384,13 @@ mod tests {
             )
         });
         assert!(!window.0.is_null(), "{}", io::Error::last_os_error());
+        window
+    }
+
+    #[test]
+    #[ignore = "requires an unelevated interactive Windows desktop"]
+    fn adopted_window_close_keeps_only_the_exact_audio_restore_grant() {
+        let mut window = fixture_window();
         let adopted = backstage_launch::AdoptedWindow::prepare(window.0 as usize).unwrap();
         let native = adopted.identity();
         let process = ProcessIdentity {
@@ -367,5 +429,144 @@ mod tests {
         );
         scope.set_phase(Phase::Inactive);
         assert!(restore.check_process(process).is_err());
+    }
+
+    #[derive(Debug, Eq, PartialEq)]
+    enum Event {
+        Armed,
+        NotificationHandled,
+        Released,
+    }
+
+    struct TestAudio {
+        process: ProcessIdentity,
+        mute: ScopedAuthority,
+        restore: ScopedAuthority,
+        notifications: std::sync::mpsc::Receiver<()>,
+        events: Arc<Mutex<Vec<Event>>>,
+    }
+
+    impl ManagedAudio for TestAudio {
+        fn arm(&mut self, process: ProcessIdentity) -> BackendResult<()> {
+            assert_eq!(process, self.process);
+            self.mute.check_process(process)?;
+            self.events.lock().unwrap().push(Event::Armed);
+            Ok(())
+        }
+
+        fn update(&mut self, members: &[ProcessIdentity]) -> BackendResult<()> {
+            assert_eq!(members, [self.process]);
+            self.mute.check_process(self.process)?;
+            if self.notifications.try_recv().is_ok() {
+                self.events.lock().unwrap().push(Event::NotificationHandled);
+            }
+            Ok(())
+        }
+    }
+
+    impl ReleaseEffects for TestAudio {
+        fn release(&mut self) -> Result<(), LaunchError> {
+            self.restore
+                .check_process(self.process)
+                .map_err(|error| LaunchError::Invalid(error.error))?;
+            assert!(self.mute.check_process(self.process).is_err());
+            self.events.lock().unwrap().push(Event::Released);
+            Ok(())
+        }
+
+        fn restore(&mut self) -> Result<(), LaunchError> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an unelevated interactive Windows desktop"]
+    fn startup_notification_is_handled_before_app_publication_and_rollback() {
+        use super::super::{DisplayApp, NativeApp, effects};
+        use backstage_core::registry::AppOwner;
+
+        for publish in [true, false] {
+            let state = Mutex::new(State::default());
+            let window = fixture_window();
+            let adopted = backstage_launch::AdoptedWindow::prepare(window.0 as usize).unwrap();
+            let native = adopted.identity();
+            let id = ProcessIdentity {
+                pid: native.pid,
+                birth: native.created_at,
+            };
+            let scope = Arc::new(ScopeLifetime {
+                phase: AtomicU8::new(Phase::Attached as u8),
+                ownership: adopted.ownership(),
+                restore_grants: Mutex::default(),
+            });
+            let authority = |phase| ScopedAuthority {
+                scope: Arc::downgrade(&scope),
+                phase,
+            };
+            let (notify, notifications) = std::sync::mpsc::sync_channel(1);
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let mut attachment = AudioAttachment {
+                managed: Arc::new(Mutex::new(Box::new(TestAudio {
+                    process: id,
+                    mute: authority(Phase::Attached),
+                    restore: authority(Phase::Releasing),
+                    notifications,
+                    events: events.clone(),
+                }))),
+                scope,
+            };
+            attachment.arm_startup(id).unwrap();
+            let starting = StartingAudio::register(&state, id, attachment).unwrap();
+
+            // Simulate the first wake after resume and a second wake between
+            // the synchronous launch refresh and publication.
+            for count in 1..=2 {
+                notify.try_send(()).unwrap();
+                let updaters = {
+                    let state = state.lock().unwrap();
+                    assert!(state.apps.is_empty());
+                    state.audio_updaters()
+                };
+                assert_eq!(updaters.len(), 1);
+                updaters[0].refresh().unwrap();
+                assert_eq!(events.lock().unwrap().len(), count + 1);
+                starting.refresh().unwrap();
+            }
+
+            // A maintenance pass can already hold a snapshot when launch
+            // either publishes or fails. Both paths handle that snapshot.
+            let stale = state.lock().unwrap().audio_updaters().pop().unwrap();
+            notify.try_send(()).unwrap();
+            if publish {
+                {
+                    let mut state = state.lock().unwrap();
+                    let attachment = starting.publish(&mut state);
+                    state.apps.insert(
+                        id,
+                        DisplayApp {
+                            owner: AppOwner::User,
+                            slot: 1,
+                            registered: std::time::Instant::now(),
+                            native: NativeApp::User(effects::UserWindow::for_scope_test(adopted)),
+                            audio: Some(attachment),
+                        },
+                    );
+                }
+                stale.refresh().unwrap();
+                let mut state = state.lock().unwrap();
+                assert!(state.starting_audio.is_empty());
+                assert_eq!(state.audio_updaters().len(), 1);
+                assert_eq!(events.lock().unwrap().len(), 4);
+                let mut app = state.apps.remove(&id).unwrap();
+                drop(state);
+                app.audio.as_mut().unwrap().release().unwrap();
+            } else {
+                drop(starting);
+                stale.refresh().unwrap();
+                assert!(state.lock().unwrap().audio_updaters().is_empty());
+                assert_eq!(events.lock().unwrap().len(), 4);
+            }
+            assert_eq!(events.lock().unwrap().last(), Some(&Event::Released));
+        }
     }
 }

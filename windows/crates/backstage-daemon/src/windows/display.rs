@@ -33,8 +33,8 @@ use backstage_launch::{
 };
 use serde_json::{Value, json};
 
-use self::audio::AudioAttachment;
 pub use self::audio::AudioScope;
+use self::audio::{AudioAttachment, AudioUpdater, StartingAudio};
 use self::authority::{DeferredReveal, DisplayOperation, RevealPlacement};
 use crate::{error, lock_error};
 
@@ -106,6 +106,7 @@ struct State {
     apps: BTreeMap<ProcessIdentity, DisplayApp>,
     slots: BTreeMap<u32, slots::OwnedDisplay>,
     pending_launches: BTreeSet<u32>,
+    starting_audio: BTreeMap<ProcessIdentity, AudioUpdater>,
     busy_apps: BTreeSet<ProcessIdentity>,
     suspension: Suspension,
     topology_busy: bool,
@@ -117,6 +118,18 @@ struct State {
 }
 
 impl State {
+    fn audio_updaters(&self) -> Vec<AudioUpdater> {
+        self.starting_audio
+            .values()
+            .cloned()
+            .chain(
+                self.apps
+                    .values()
+                    .filter_map(|app| app.audio.as_ref().map(AudioAttachment::updater)),
+            )
+            .collect()
+    }
+
     fn pixels_available(&self) -> bool {
         !self.topology_busy && !self.unplugging && self.suspension.pixels_available()
     }
@@ -673,7 +686,9 @@ impl Backend for DisplayBackend {
                 attachment
                     .arm_startup(id)
                     .map_err(|error| LaunchError::Invalid(error.error))?;
-                Ok(Some(attachment))
+                StartingAudio::register(&self.state, id, attachment)
+                    .map(Some)
+                    .map_err(|error| LaunchError::Invalid(error.error))
             },
         )
         .map_err(launch_error)?;
@@ -683,7 +698,7 @@ impl Backend for DisplayBackend {
         let id = ProcessIdentity { pid, birth };
         let windows = window_summaries(&process.windows().map_err(launch_error)?, Some(monitor));
         if let Some(attachment) = audio.as_mut()
-            && let Err(failure) = attachment.updater().refresh()
+            && let Err(failure) = attachment.refresh()
         {
             attachment.release().map_err(launch_error)?;
             return Err(failure);
@@ -736,6 +751,7 @@ impl Backend for DisplayBackend {
             commit,
         );
         process.authorize_deferred_reveal(move |monitor| permission.allows(monitor));
+        let audio = audio.map(|starting| starting.publish(&mut state));
         state.apps.insert(
             id,
             DisplayApp {
@@ -793,11 +809,7 @@ impl Backend for DisplayBackend {
             .iter()
             .map(|(id, app)| (*id, app.native.ownership()))
             .collect::<Vec<_>>();
-        let audio = state
-            .apps
-            .values()
-            .filter_map(|app| app.audio.as_ref().map(AudioAttachment::updater))
-            .collect::<Vec<_>>();
+        let audio = state.audio_updaters();
         drop(state);
         self.reap_slots()?;
         for (id, app) in apps {
