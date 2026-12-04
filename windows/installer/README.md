@@ -20,7 +20,7 @@ python windows/installer/stage.py --arch arm64 --version 0.1.0 --product <build-
 Add the native `backstage-update.exe` from the same build to the product
 directory and pass `--updater-sha256 <updater-digest>` to include it. Supply
 its SHA-256 from the same trusted build records. A package staged without the
-option uses the three required executables. Setup installs the updater in
+option uses the four required executables. Setup installs the updater in
 the protected app directory for explicit invocation. This package does not
 ship WinSparkle or configure a feed or background checks.
 
@@ -106,7 +106,7 @@ installed CLI by its full path during the test.
 
 On native ARM64 Windows 11 build 26100.9974, the app-files package passed clean
 install, repair, upgrade from 0.1.0 to 0.1.1, and generated uninstall. The 0.1.0
-package refused to replace 0.1.1 and preserved all three newer install hashes.
+package refused to replace 0.1.1 and preserved all four newer install hashes.
 A separate `/MACHINEPATH=1` install and repair added one owned entry, retained
 the native `REG_EXPAND_SZ` type and left the invoking user's `PATH` value
 untouched. Generated uninstall restored the exact original raw machine value.
@@ -118,6 +118,6 @@ cycle. [Native test log](../docs/vm-log.md) · [Outer launcher coverage](LAUNCHE
 Native ARM64 and x64 `deb515e` packages exercised the optional updater
 under `/APPFILES=1`. The four-file package installed the pinned updater and
 its DWORD ownership receipt. Same-version replacement with the three-file
-package removed both while retaining the three required executables. On x64,
+package removed both while retaining the four required executables. On x64,
 reapplying the four-file package restored the updater and its receipt.
 [Native test log](../docs/vm-log.md)
