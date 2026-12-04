@@ -4,7 +4,7 @@ The shared [conformance suite](../../../conformance/README.md) checks the CLI co
 
 | Mode | Guest prerequisite |
 | --- | --- |
-| `display` | Working Backstage display driver and an active, unlocked console. Backstage can allocate and move windows on its own test displays. |
+| `display` | A qualified cursor and focus guard, a working Backstage display driver, and an active, unlocked console. The native provider refuses display mode until the guard qualification is present. |
 | `isolated` | A working Windows Pro or higher child-session backend, configured for the guest test user. |
 
 Run from the repository root. Substitute the architecture under `windows\target` as needed. Use the computer name and MachineGuid recorded when the disposable guest was provisioned, and its distinct NIC MAC from the VM configuration. Pinning the MAC distinguishes the disposable clone from its source even when both Windows installations report the same name and MachineGuid.
