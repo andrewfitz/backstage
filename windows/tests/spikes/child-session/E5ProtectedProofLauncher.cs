@@ -26,43 +26,45 @@ internal sealed partial class LimitedNativeViewer
         return new ProtectedProofRun(this, request);
     }
 
-    // The approved test account may use only query and synchronization on
-    // this one high probe process across its two interactive logon sessions.
+    // Allow read-only identity checks across the dedicated test user's
+    // two sessions, for this probe's process and primary token only.
     private sealed class SupervisorQueryAccess : IDisposable
     {
         private const uint DaclInformation = 4;
-        private const uint ReadControlAndWriteDac = 0x00060000;
-        private readonly SafeProcessHandle process;
+        internal const int ReadControlAndWriteDac = 0x00060000;
+        private readonly SafeHandle handle;
+        private readonly string stage;
         private readonly byte[] original;
         private bool restored;
 
-        internal SupervisorQueryAccess(string sid)
+        internal SupervisorQueryAccess(SafeHandle handle, string sid, int rights, string stage)
         {
-            using (Process self = Process.GetCurrentProcess())
-                process = OpenProcess(ReadControlAndWriteDac, false, (uint)self.Id);
+            this.handle = handle;
+            this.stage = stage;
             try
             {
-                if (process.IsInvalid) throw LastCallFailure("e5_supervisor_acl_open");
+                if (handle.IsInvalid) throw LastCallFailure(stage + "_acl_open");
                 uint required;
-                if (GetKernelObjectSecurity(process, DaclInformation, null, 0, out required) ||
+                if (GetKernelObjectSecurity(handle, DaclInformation, null, 0, out required) ||
                     Marshal.GetLastWin32Error() != 122 || required == 0 || required > 65536)
-                    throw LastCallFailure("e5_supervisor_acl_size");
+                    throw LastCallFailure(stage + "_acl_size");
                 original = new byte[required];
-                if (!GetKernelObjectSecurity(process, DaclInformation, original, required, out required))
-                    throw LastCallFailure("e5_supervisor_acl_read");
+                if (!GetKernelObjectSecurity(handle, DaclInformation, original, required, out required))
+                    throw LastCallFailure(stage + "_acl_read");
                 var descriptor = new CommonSecurityDescriptor(false, false, original, 0);
-                if (descriptor.DiscretionaryAcl == null || !descriptor.IsDiscretionaryAclCanonical)
-                    throw new ScheduledWorkerStageException("e5_supervisor_acl_refused", new InvalidOperationException());
+                if ((descriptor.ControlFlags & ControlFlags.DiscretionaryAclPresent) == 0 ||
+                    descriptor.DiscretionaryAcl == null || !descriptor.IsDiscretionaryAclCanonical)
+                    throw new ScheduledWorkerStageException(stage + "_acl_refused", new InvalidOperationException());
                 descriptor.DiscretionaryAcl.AddAccess(AccessControlType.Allow, new SecurityIdentifier(sid),
-                    (int)QueryLimitedAndSynchronize, InheritanceFlags.None, PropagationFlags.None);
+                    rights, InheritanceFlags.None, PropagationFlags.None);
                 var updated = new byte[descriptor.BinaryLength];
                 descriptor.GetBinaryForm(updated, 0);
-                if (!SetKernelObjectSecurity(process, DaclInformation, updated))
-                    throw LastCallFailure("e5_supervisor_acl_grant");
+                if (!SetKernelObjectSecurity(handle, DaclInformation, updated))
+                    throw LastCallFailure(stage + "_acl_grant");
             }
             catch
             {
-                process.Dispose();
+                handle.Dispose();
                 throw;
             }
         }
@@ -70,18 +72,18 @@ internal sealed partial class LimitedNativeViewer
         public void Dispose()
         {
             if (restored) return;
-            if (!SetKernelObjectSecurity(process, DaclInformation, original))
-                throw LastCallFailure("e5_supervisor_acl_restore");
+            if (!SetKernelObjectSecurity(handle, DaclInformation, original))
+                throw LastCallFailure(stage + "_acl_restore");
             restored = true;
-            process.Dispose();
+            handle.Dispose();
         }
 
         [DllImport("advapi32.dll", SetLastError = true)]
-        private static extern bool GetKernelObjectSecurity(SafeProcessHandle handle, uint information,
+        private static extern bool GetKernelObjectSecurity(SafeHandle handle, uint information,
             [Out] byte[] descriptor, uint bytes, out uint needed);
 
         [DllImport("advapi32.dll", SetLastError = true)]
-        private static extern bool SetKernelObjectSecurity(SafeProcessHandle handle, uint information, byte[] descriptor);
+        private static extern bool SetKernelObjectSecurity(SafeHandle handle, uint information, byte[] descriptor);
     }
 
     private sealed class ProtectedProofRun : IE5VisibleProofRun
@@ -92,7 +94,7 @@ internal sealed partial class LimitedNativeViewer
         private readonly E5VisibleProofRequest request;
         private readonly string taskName, fixturePath, fixtureArgs, runnerPath;
         private FileStream runnerLock;
-        private SupervisorQueryAccess supervisorAccess;
+        private SupervisorQueryAccess supervisorProcessAccess, supervisorTokenAccess;
         private IE5ChildRendezvous child;
         private SafeProcessHandle runner, fixture;
         private SafeWaitHandle job;
@@ -156,7 +158,16 @@ internal sealed partial class LimitedNativeViewer
                 throw new InvalidOperationException("The child changed before paint dispatch.");
             // Spend the short invitation lifetime on dispatch and authentication.
             // Opening it also locks the digest-pinned fixture before the task can run.
-            supervisorAccess = new SupervisorQueryAccess(owner.consoleSid);
+            using (Process self = Process.GetCurrentProcess())
+            {
+                const int dac = SupervisorQueryAccess.ReadControlAndWriteDac;
+                supervisorProcessAccess = new SupervisorQueryAccess(OpenProcess(dac, false, (uint)self.Id),
+                    owner.consoleSid, (int)QueryLimitedAndSynchronize, "e5_supervisor_process");
+                SafeAccessTokenHandle token;
+                if (!OpenProcessToken(self.SafeHandle, dac, out token))
+                    throw LastCallFailure("e5_supervisor_token_acl_open");
+                supervisorTokenAccess = new SupervisorQueryAccess(token, owner.consoleSid, TokenQuery, "e5_supervisor_token");
+            }
             child = request.OpenChildRendezvous();
             dynamic running = task.RunEx(null, 4, checked((int)request.Child.SessionId), null);
             if (!Guid.TryParse((string)running.InstanceGuid, out instance) || instance == Guid.Empty)
@@ -436,10 +447,21 @@ internal sealed partial class LimitedNativeViewer
             try { RemoveTask(); }
             finally
             {
-                if (supervisorAccess != null)
+                try
                 {
-                    supervisorAccess.Dispose();
-                    supervisorAccess = null;
+                    if (supervisorTokenAccess != null)
+                    {
+                        supervisorTokenAccess.Dispose();
+                        supervisorTokenAccess = null;
+                    }
+                }
+                finally
+                {
+                    if (supervisorProcessAccess != null)
+                    {
+                        supervisorProcessAccess.Dispose();
+                        supervisorProcessAccess = null;
+                    }
                 }
             }
             bool fixtureJoined = fixture == null || WaitForSingleObject(fixture, 1000) == WaitSignaled;

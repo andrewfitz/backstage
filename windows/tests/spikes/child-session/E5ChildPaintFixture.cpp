@@ -135,35 +135,57 @@ std::uint64_t utc_ticks() {
     return file_time(value);
 }
 
-bool authenticated_parent(HANDLE pipe, HANDLE parent, const std::wstring& kit, const e5_invitation::Invitation& record) {
+// Task Scheduler preserves these fixed exit codes on the protected task.
+enum class InvitationExit : int {
+    granted = 0, outside_child = 20, invalid_arguments, image, protected_directory,
+    pending_record, expired, child_desktop, pipe_open, parent_open,
+    grant_missing = 30, grant_recheck, parent_console, parent_pipe_pid, parent_pipe_session,
+    parent_process_pid, parent_process_ended, parent_birth_query, parent_birth_mismatch,
+    parent_image_query, parent_image_mismatch, self_token_open, parent_token_open,
+    self_token_identity, parent_token_identity, parent_user_mismatch
+};
+
+InvitationExit win32_exit(InvitationExit fallback, unsigned category, DWORD error) {
+    return error > 0 && error <= 0xffff
+        ? static_cast<InvitationExit>(0x20000000u | (category << 16) | error)
+        : fallback;
+}
+
+InvitationExit authenticated_parent(HANDLE pipe, HANDLE parent, const std::wstring& kit,
+                                    const e5_invitation::Invitation& record) {
     ULONG serverPid = 0, serverSession = 0;
     const DWORD console = WTSGetActiveConsoleSessionId();
-    if (console == 0 || console == static_cast<DWORD>(-1) || console == record.childSession ||
-        !GetNamedPipeServerProcessId(pipe, &serverPid) || serverPid != record.parentPid ||
-        !GetNamedPipeServerSessionId(pipe, &serverSession) || serverSession != console ||
-        GetProcessId(parent) != serverPid || WaitForSingleObject(parent, 0) != WAIT_TIMEOUT)
-        return false;
+    if (console == 0 || console == static_cast<DWORD>(-1) || console == record.childSession)
+        return InvitationExit::parent_console;
+    if (!GetNamedPipeServerProcessId(pipe, &serverPid) || serverPid != record.parentPid)
+        return InvitationExit::parent_pipe_pid;
+    if (!GetNamedPipeServerSessionId(pipe, &serverSession) || serverSession != console)
+        return InvitationExit::parent_pipe_session;
+    if (GetProcessId(parent) != serverPid) return InvitationExit::parent_process_pid;
+    if (WaitForSingleObject(parent, 0) != WAIT_TIMEOUT) return InvitationExit::parent_process_ended;
 
     FILETIME created{}, exit{}, kernel{}, user{};
-    if (!GetProcessTimes(parent, &created, &exit, &kernel, &user) || file_time(created) != record.parentCreated)
-        return false;
+    if (!GetProcessTimes(parent, &created, &exit, &kernel, &user)) return InvitationExit::parent_birth_query;
+    if (file_time(created) != record.parentCreated) return InvitationExit::parent_birth_mismatch;
     wchar_t image[MAX_PATH]{};
     DWORD length = static_cast<DWORD>(std::size(image));
-    if (!QueryFullProcessImageNameW(parent, 0, image, &length) ||
-        _wcsicmp(image, (kit + L"\\ChildSessionProbe.exe").c_str()) != 0)
-        return false;
+    if (!QueryFullProcessImageNameW(parent, 0, image, &length)) return InvitationExit::parent_image_query;
+    if (_wcsicmp(image, (kit + L"\\ChildSessionProbe.exe").c_str()) != 0)
+        return InvitationExit::parent_image_mismatch;
 
     limited_viewer::Handle selfToken, parentToken;
     std::vector<BYTE> selfUser, parentUser;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &selfToken.value) ||
-        !OpenProcessToken(parent, TOKEN_QUERY, &parentToken.value) ||
-        !limited_viewer::check_token(selfToken.value, SECURITY_MANDATORY_MEDIUM_RID, false, selfUser) ||
-        !limited_viewer::check_token(parentToken.value, SECURITY_MANDATORY_HIGH_RID, true, parentUser))
-        return false;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &selfToken.value)) return InvitationExit::self_token_open;
+    if (!OpenProcessToken(parent, TOKEN_QUERY, &parentToken.value))
+        return win32_exit(InvitationExit::parent_token_open, 2, GetLastError());
+    if (!limited_viewer::check_token(selfToken.value, SECURITY_MANDATORY_MEDIUM_RID, false, selfUser))
+        return InvitationExit::self_token_identity;
+    if (!limited_viewer::check_token(parentToken.value, SECURITY_MANDATORY_HIGH_RID, true, parentUser))
+        return InvitationExit::parent_token_identity;
     return EqualSid(reinterpret_cast<const TOKEN_USER*>(selfUser.data())->User.Sid,
-                    reinterpret_cast<const TOKEN_USER*>(parentUser.data())->User.Sid) != FALSE;
+                    reinterpret_cast<const TOKEN_USER*>(parentUser.data())->User.Sid)
+        ? InvitationExit::granted : InvitationExit::parent_user_mismatch;
 }
-
 
 bool non_console() {
     DWORD session = 0;
@@ -250,13 +272,6 @@ e5_invitation::ReadResult read_invitation(const std::array<std::wstring, 5>& dir
     return parsed ? ReadResult::verified : ReadResult::refused;
 }
 
-// Task Scheduler preserves this fixed exit code for the protected controller.
-enum class InvitationExit : int {
-    granted = 0, outside_child = 20, invalid_arguments, image, protected_directory,
-    pending_record, expired, child_desktop, pipe_open, parent_open,
-    parent_identity, grant_missing, grant_recheck
-};
-
 InvitationExit accept_invitation(const char* runId, const char* nonce, limited_viewer::Handle& pipe,
                        DWORD& session, LONGLONG& logon, std::string& challengeText) {
     if (!non_console()) return InvitationExit::outside_child;
@@ -306,16 +321,14 @@ InvitationExit accept_invitation(const char* runId, const char* nonce, limited_v
     if (pipe.value == INVALID_HANDLE_VALUE) return InvitationExit::pipe_open;
     limited_viewer::Handle parent;
     parent.value = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, record.parentPid);
-    if (!parent.value) {
-        const DWORD error = GetLastError();
-        if (error > 0 && error <= 0xffff)
-            return static_cast<InvitationExit>(0x20010000u | error);
-        return InvitationExit::parent_open;
-    }
-    if (!authenticated_parent(pipe.value, parent.value, kit, record)) return InvitationExit::parent_identity;
+    if (!parent.value) return win32_exit(InvitationExit::parent_open, 1, GetLastError());
+    auto parentStatus = authenticated_parent(pipe.value, parent.value, kit, record);
+    if (parentStatus != InvitationExit::granted) return parentStatus;
     if (!receive(pipe.value, deadline, 'G')) return InvitationExit::grant_missing;
-    if (!at_child_desktop(session, logon) || !authenticated_parent(pipe.value, parent.value, kit, record) ||
-        GetTickCount64() >= deadline || !e5_invitation::live(record, utc_ticks())) return InvitationExit::grant_recheck;
+    if (!at_child_desktop(session, logon) || GetTickCount64() >= deadline ||
+        !e5_invitation::live(record, utc_ticks())) return InvitationExit::grant_recheck;
+    parentStatus = authenticated_parent(pipe.value, parent.value, kit, record);
+    if (parentStatus != InvitationExit::granted) return parentStatus;
     challengeText.assign(record.nonce.begin(), record.nonce.end());
     return InvitationExit::granted;
 }
