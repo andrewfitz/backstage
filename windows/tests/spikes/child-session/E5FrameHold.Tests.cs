@@ -128,6 +128,14 @@ internal static class E5FrameHoldTests
                 System.Threading.Interlocked.Increment(ref winners);
         });
         Require(winners == 1 && !invitation.TryClaim(issued + 1, 102, issued, 3, issued - 10));
+
+        var handoff = new E5PipeHandoff();
+        winners = 0;
+        System.Threading.Tasks.Parallel.For(0, 8, attempt =>
+        {
+            if (handoff.TryTake()) System.Threading.Interlocked.Increment(ref winners);
+        });
+        Require(winners == 1 && !handoff.TryTake());
     }
 
     public static void Main()

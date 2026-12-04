@@ -55,9 +55,9 @@ internal interface IE5VisibleProofLauncher
 {
     // Retain verified executable files open without write/delete sharing.
     // Start only the fixed fixture on the exact owned child desktop, with its
-    // command and acknowledgement handles. Give exclusive opposite endpoints
-    // and query/synchronize process handles to the fixed runner on the parent
-    // console. Keep the exact process handles and kill-on-close jobs. Start is
+    // command and acknowledgement handles. Give the fixed runner on the parent
+    // console the verified duplex pipe or exclusive opposite endpoints, plus
+    // query/synchronize process handles. Keep the exact process handles and kill-on-close jobs. Start is
     // nonblocking and must roll back any acquired resources on exception.
     IE5VisibleProofRun Start(E5VisibleProofRequest request);
 }

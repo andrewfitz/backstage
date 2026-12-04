@@ -1,4 +1,5 @@
 #include "E5VisibleProof.h"
+#include "E5ProofIo.h"
 
 #include <cstdlib>
 #include <string>
@@ -17,6 +18,7 @@ public:
     bool wrongSecond = false;
     bool staleFirst = false;
     bool wrongAck = false;
+    bool pendingReady = false;
     Progress completion = Progress::verified;
     int closes = 0;
     int samples = 0;
@@ -28,7 +30,8 @@ public:
     bool send(char command) override { commands.push_back(command); return true; }
 
     Progress acknowledgement(std::string_view expected) override {
-        if (expected == "ready" && commands.empty()) return Progress::verified;
+        if (expected == "ready" && commands.empty())
+            return pendingReady ? Progress::pending : Progress::verified;
         if (wrongAck) return Progress::failed;
         if ((expected == "painted A" && commands == "A") || (expected == "painted B" && commands == "AB"))
             return Progress::verified;
@@ -55,9 +58,23 @@ bool run_case(FakeTransport& transport, Result expected, std::string_view comman
     return runner.run(transport, nonce) == Result::refused && transport.commands == commands && transport.closes == 1;
 }
 
+bool io_cleanup() {
+    using e5_proof::IoSettlement;
+    std::string events;
+    const auto run = [&](bool completed, bool drained) {
+        events.clear();
+        return e5_proof::settle_pending([&] { events += 'W'; return completed; },
+            [&] { events += 'C'; }, [&] { events += 'D'; return drained; });
+    };
+    return run(true, false) == IoSettlement::completed && events == "W" &&
+        run(false, true) == IoSettlement::cancelled && events == "WCD" &&
+        run(false, false) == IoSettlement::outstanding && events == "WCD";
+}
+
 }  // namespace
 
 int main() {
+    if (!io_cleanup()) return EXIT_FAILURE;
     FakeTransport normal;
     normal.staleFirst = true;
     if (!run_case(normal, Result::captured, "ABQ") || normal.samples != 3) return EXIT_FAILURE;
@@ -74,6 +91,10 @@ int main() {
     FakeTransport ack;
     ack.wrongAck = true;
     if (!run_case(ack, Result::transport_failed, "A")) return EXIT_FAILURE;
+
+    FakeTransport pending;
+    pending.pendingReady = true;
+    if (!run_case(pending, Result::expired, "")) return EXIT_FAILURE;
 
     FakeTransport badCapture;
     badCapture.capture = false;

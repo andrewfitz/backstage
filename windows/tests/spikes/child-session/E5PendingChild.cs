@@ -1,7 +1,6 @@
 #if BACKSTAGE_E5_FRAME_HOLD
 using System;
 using System.Globalization;
-using System.IO;
 using System.Threading;
 using Microsoft.Win32.SafeHandles;
 
@@ -11,7 +10,17 @@ internal interface IE5ChildRendezvous : IDisposable
     SafeProcessHandle ProcessHandle { get; }
     uint Pid { get; }
     long Created { get; }
-    Stream Channel { get; }
+    SafePipeHandle TakeRunnerPipe();
+}
+
+internal sealed class E5PipeHandoff
+{
+    private int taken;
+
+    internal bool TryTake()
+    {
+        return Interlocked.CompareExchange(ref taken, 1, 0) == 0;
+    }
 }
 
 // A wire invitation, not authority to start the fixture or receive its paint

@@ -22,7 +22,7 @@ internal sealed partial class LimitedNativeViewer
     }
 
     // Sole owner of the authenticated endpoint, locked image and peer process.
-    // The launcher must retain this object until its relay and fixture join.
+    // The launcher must retain this object until the runner and fixture join.
     private sealed class ChildRendezvous : IE5ChildRendezvous
     {
         internal const string PendingFile = "paint-pending.txt";
@@ -30,6 +30,7 @@ internal sealed partial class LimitedNativeViewer
         private readonly string sid, journal, fixturePath, pendingPath, claimedPath, cancelledPath;
         private readonly E5PendingChild invitation;
         private readonly Stopwatch lifetime = Stopwatch.StartNew();
+        private readonly E5PipeHandoff pipeHandoff = new E5PipeHandoff();
         private FileStream fixtureFile;
         private NamedPipeServerStream channel;
         private SafeProcessHandle process;
@@ -146,7 +147,33 @@ internal sealed partial class LimitedNativeViewer
         public SafeProcessHandle ProcessHandle { get { RequireDelivered(); return process; } }
         public uint Pid { get { RequireDelivered(); return peerPid; } }
         public long Created { get { RequireDelivered(); return peerCreated; } }
-        public Stream Channel { get { RequireDelivered(); return channel; } }
+        public SafePipeHandle TakeRunnerPipe()
+        {
+            RequireDelivered();
+            if (!pipeHandoff.TryTake())
+                throw new InvalidOperationException("The verified duplex pipe was already handed off.");
+            SafePipeHandle duplicate = null;
+            try
+            {
+                VerifyPeer();
+                using (Process self = Process.GetCurrentProcess())
+                {
+                    const uint duplicateSameAccess = 2;
+                    if (!DuplicateE5PipeHandle(self.SafeHandle, channel.SafePipeHandle, self.SafeHandle,
+                            out duplicate, 0, false, duplicateSameAccess))
+                        throw LastCallFailure("e5_child_rendezvous_duplicate_pipe");
+                }
+                channel.Dispose();
+                channel = null;
+                return duplicate;
+            }
+            catch
+            {
+                if (duplicate != null) duplicate.Dispose();
+                Dispose();
+                throw;
+            }
+        }
 
         private bool Live()
         {
@@ -189,6 +216,10 @@ internal sealed partial class LimitedNativeViewer
 
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool GetNamedPipeClientSessionId(SafePipeHandle pipe, out uint session);
+
+        [DllImport("kernel32.dll", EntryPoint = "DuplicateHandle", SetLastError = true)]
+        private static extern bool DuplicateE5PipeHandle(SafeProcessHandle source, SafePipeHandle pipe,
+            SafeProcessHandle target, out SafePipeHandle duplicate, uint access, bool inherit, uint options);
 
         public void Dispose()
         {

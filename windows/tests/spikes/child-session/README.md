@@ -269,7 +269,11 @@ token, and the active child logon against WTS and the protected record. It renam
 the invitation to `paint-claimed.txt` before sending `G`. A refusal or timeout
 closes the pipe and retires an unclaimed invitation as `paint-cancelled.txt`.
 The launcher polls this lease without blocking. After grant, it can borrow the
-verified process handle and connected duplex stream until the lease is disposed.
+verified process handle and take an owned duplicate of the connected pipe once
+with `TakeRunnerPipe()`. Taking it closes the original parent endpoint. Mark
+only that duplicate and the other verified process handles inheritable for
+the runner's handle list, then close the launcher-owned duplicate after process
+creation. The lease retains the fixture process and locked image.
 [Named pipe client PID](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getnamedpipeclientprocessid),
 [Local pipe creation](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-createnamedpipea)
 
@@ -286,10 +290,9 @@ Run `E5ChildInvitation.Tests.cpp` to check the wire parser and expiry on any
 C++17 host. No startup registration is performed by this source.
 
 The remaining launcher work is to start that fixed consumer in the owned
-child and relay the authenticated overlapped duplex stream through a private,
-bounded bridge to the visible runner's exclusive synchronous pipe endpoints
-on the parent console. Keep the runner digest pin and cleanup job, and close or
-join owned endpoints and processes on failure. The provider
+child and pass its authenticated duplex handle to the runner on the parent
+console. Keep the runner digest pin and cleanup job, and close or join owned
+endpoints and processes on failure. The provider
 supplies the single-use nonce and requires the held runner's zero exit and exact
 captured result. The native runner also checks that the fixture image is the
 fixed sibling of the runner in the kit and that its held PID, creation time,
@@ -300,13 +303,22 @@ The launcher invokes `E5VisibleProof.exe` on the active parent console. It passe
 the viewer process handle, PID, creation FILETIME, HWND, thread ID, client width,
 and client height, then the mapped left, top, width and height. It follows those
 with the fixture process handle, PID, creation FILETIME, child session ID and
-WTS logon FILETIME, then the command-write and acknowledgement-read pipe handles
-and the nonce. All numeric values are decimal. The runner accepts one attempt
+WTS logon FILETIME, then the verified duplex pipe handle, `--verified-duplex`,
+and the nonce. The earlier explicit pipe pair can still use those same slots
+for command-write and acknowledgement-read handles. All numeric values are
+decimal. The runner accepts one attempt
 with a 20-second total deadline. It consumes `ready`, `painted A` and `painted B`
 in order, captures both matching patterns from the actual viewer, sends `Q` and
 waits for the pinned fixture's successful exit. Failure closes the command pipe;
 the launcher must still terminate or join the owned processes before release.
 Only the final result is emitted. No viewer pixels are written to disk or stdout.
+The duplex runner checks the kernel peer and uses an overlapped event that does
+not post completions to the original parent port. Each I/O wait is capped at
+100 ms and remaining proof time. A timed-out call is cancelled; the runner
+keeps the operation storage valid through process exit if cancellation cannot
+be confirmed during its bounded drain.
+[Overlapped completion events](https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-getqueuedcompletionstatus),
+[Cancelling overlapped I/O](https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-cancelioex)
 
 Install `Invoke-LinkedChildSessionProbe.ps1` and the same-architecture prebuilt `ChildSessionProbe.exe` and `RdpNativeHost.exe` under `%ProgramFiles%\BackstageTests\E0ChildSession` in the dedicated guest. Use administrators or system ownership and write access for the kit, with read and execute access for the console account. Run the protected launcher from an existing elevated console for the signed-in user. Supply separate SHA-256 digests from the external trusted build. The launcher checks ownership, checks both digests, and holds both binaries open without write or delete sharing before invoking the supervisor. The supervisor independently repeats the checks before launching the viewer.
 
