@@ -21,7 +21,21 @@ The first-party AMD64 package also signed, verified catalog membership, installe
 
 On the same build and stock boot policy, the first-party driver delivered frames 40 and 42 from one exact leased non-primary monitor. The medium-integrity fixture used one fresh zero-linger lease and two separately triggered IddCx captures. Independent pixel decoding matched the two distinct painted cues and the frame hashes differed. The cue worker reported readiness after 26.547 seconds. The workers joined, all eight slots returned to free, and both original display topologies were restored. Independent readback confirmed removal of the trial device, OEM package, signer trust, tasks, and capture settings and verified the original boot policy. [VM log](../docs/vm-log.md) · [First-party frame experiment](../tests/spikes/display/README.md)
 
-A separate fixture run using normal daemon lease acquisition timed out on `SET_LINGER` before its first frame trigger. Normal daemon acquisition and restart handoff, memory-integrity enforcement, and loading or reinstalling with an expired signer still need native evidence. [VM log](../docs/vm-log.md)
+On the same stock x64 build, a separate instrumented lease-only fixture used
+the normal default-home client to acquire slot 1 and verify its owned mode.
+The full acquisition took 11.666 seconds. Its `SET_LINGER(1, 15)` request
+completed on the worker 4.521 ms after enqueue and reached the caller after
+5.180 ms. The overlapped wait signaled and completion succeeded. The fixture
+closed the owner handle, measured 14,969 ms of linger remaining 33 ms later,
+and observed natural expiry after 15.330 seconds. All eight slots returned to
+free and both original display layouts were restored. Independent postflight
+verified that the workers joined, the trial device, driver package, signer and
+task were removed, and the stock boot policy was preserved. [VM log](../docs/vm-log.md) · [Lease-only experiment](../tests/spikes/display/README.md)
+
+Earlier native fixture runs timed out on `SET_LINGER`. Their cause remains
+unverified. A packaged daemon launch and lease reclaim across a restart still
+need native evidence, as do memory-integrity enforcement and loading or
+reinstalling with an expired signer. [VM log](../docs/vm-log.md)
 
 Before a first-party x64 staging trial, verify the signed package in the disposable native x64 Windows guest. Use the protected package directory and x64 SignTool from the trusted local EWDK. Obtain the signed file hashes and the SHA-256 of the signer's public DER certificate from the sealed signing record. Obtain the SignTool hash from the verified kit. For a disconnected trial, keep Windows trust verification on the guest's existing local trust state.
 
