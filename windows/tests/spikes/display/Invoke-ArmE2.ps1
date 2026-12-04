@@ -17,6 +17,7 @@ param(
     [switch]$FirstPartyE1,
     [switch]$X64FirstPartyE1,
     [ValidatePattern('^[0-9a-f]{64}$')][string]$X64ToolManifestSha256,
+    [ValidatePattern('^[0-9a-f]{64}$')][string]$X64Q35ProofSha256,
     [switch]$FirstPartyE1Doctor,
     [switch]$E8PreShow,
     [hashtable]$E3CursorPin,
@@ -25,7 +26,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-if (($X64ToolManifestSha256 -and -not $X64FirstPartyE1) -or
+if ((($X64ToolManifestSha256 -or $X64Q35ProofSha256) -and -not $X64FirstPartyE1) -or
     ($X64FirstPartyE1 -and (-not $FirstPartyE1 -or $FirstPartyE1Doctor -or $E8PreShow -or $E3CursorPin -or $E3FocusPin))) {
     throw 'The stock-policy x64 route requires the first-party E1 frame exercise.'
 }
@@ -58,6 +59,12 @@ $x64Sources = [ordered]@{
     'IddSample.CertificateStore.cs' = 'tests\spikes\iddcx-x64-signing'
 }
 if ($X64FirstPartyE1) { $inputNames += @($x64Sources.Keys) + @('backstage-driver-setup-local.exe') }
+if ($X64Q35ProofSha256) {
+    $inputNames += 'q35-console-proof.json'
+    if ($PinnedInputs['q35-console-proof.json'] -ine $X64Q35ProofSha256) {
+        throw 'The Q35 console proof lacks its independent pin.'
+    }
+}
 if ($FirstPartyE1Doctor) {
     $inputNames += @($doctorPins.Keys)
     foreach ($name in $doctorPins.Keys) {
@@ -309,6 +316,7 @@ function Save-ConsoleConfig {
         signedDllSha256 = $report.signedDllSha256; catalogSha256 = $report.catalogSha256
         signedPackage = $consolePackage
         baselineTopology = $topology; exerciseMode = $exerciseMode; platform = $platform
+        q35Proof = $useQ35Proof
         frameCaptureDirectory = $captureDirectory; frameTriggers = $frameTriggers; frameMailbox = $frameMailbox
     }
     if ($exerciseMode -ceq 'e3-cursor') {
@@ -609,6 +617,16 @@ function Test-E1BaselineDisplay([object[]]$Paths, [bool]$AllowQ35Vga) {
     return ($inf.Data -ieq 'display.inf' -and $service.Data -ieq 'BasicDisplay')
 }
 
+function Assert-E1Q35Proof($Path, $Proof) {
+    if ($Proof.adapterInstance -ine $Path.adapter_instance -or
+        $Proof.monitorPath -ine $Path.monitor_path -or
+        $Proof.targetId -ne $Path.target[1] -or $Proof.gdiName -notmatch '^\\\\\.\\DISPLAY[1-9][0-9]*$' -or
+        $Proof.pathOutputTechnology -ne -1 -or $Proof.nameOutputTechnology -ne -1 -or
+        $Proof.driverInf -ine 'display.inf') {
+        throw 'The independent Q35 console proof differs from the exact baseline target.'
+    }
+}
+
 function Invoke-X64FrameInstall([string]$Mode) {
     $arguments = @{
         Mode = $Mode; MachineDirectory = $report.x64Installer.machineDirectory
@@ -762,6 +780,7 @@ $graphicsKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers'
 $captureKey = Join-Path $graphicsKey 'IddCxFrameCapture'
 $frameTriggers = @()
 $expectedFrameRequests = ''
+$useQ35Proof = $false
 $captureMutex = $null
 $ownsCaptureMutex = $false
 if ($FirstPartyE1) {
@@ -796,7 +815,7 @@ if ($X64FirstPartyE1) {
         machineDirectory = $stateDirectory
         signingJournal = Join-Path $stateDirectory "driver-$runId\signing.json"
         ownsState = $false; phase = 'not-started'; cleanupVerified = $false
-        toolManifestSha256 = $X64ToolManifestSha256
+        toolManifestSha256 = $X64ToolManifestSha256; q35ProofSha256 = $X64Q35ProofSha256
     }
     $x64Installer = Join-Path $protected 'x64-kit\driver\Install-BackstageDisplayX64.ps1'
 }
@@ -871,6 +890,15 @@ try {
             $computer.Model -ceq 'Standard PC (Q35 + ICH9, 2009)'
         if (-not (Test-E1BaselineDisplay @($baseline.topology.active.paths) $allowQ35Vga)) {
             throw 'First-party E1 requires one active direct guest display before the test device starts.'
+        }
+        $baselinePath = $baseline.topology.active.paths[0]
+        if ($baselinePath.mode.outputTechnology -eq -1) {
+            if (-not $X64Q35ProofSha256) { throw 'The Q35 VGA path requires independently pinned CCD and GDI proof.' }
+            $proof = Get-Content -LiteralPath (Join-Path $TrustedBundle 'q35-console-proof.json') -Raw | ConvertFrom-Json
+            Assert-E1Q35Proof $baselinePath $proof
+            $useQ35Proof = $true
+        } elseif ($X64Q35ProofSha256) {
+            throw 'The independent Q35 VGA proof is valid only for the exact OTHER baseline.'
         }
     }
 

@@ -558,6 +558,7 @@ mod native {
         pin: &ProbePin,
         private_home_root: &Path,
         capture: &crate::e1_frames::Capture<'_>,
+        q35: Option<&crate::topology::Q35ConsoleProof>,
     ) -> Result<()> {
         let plug = Plug {
             slot: 1,
@@ -566,6 +567,9 @@ mod native {
             scale_percent: 100,
         };
         execute_trial(guest, pin, private_home_root, plug, |trial| {
+            if let Some(proof) = q35 {
+                return e1_q35_frames(trial, capture, proof);
+            }
             let driver = trial.inspector.identity();
             Config::active()?.require_e1_capture_scope(None)?;
             let baseline = trial.topology.capture_baseline(driver)?;
@@ -627,6 +631,76 @@ mod native {
             )
         })?;
         emit("complete", json!({"ok":true}))
+    }
+
+    #[cfg(feature = "e1-frames")]
+    fn e1_q35_frames(
+        trial: &mut Trial<'_>,
+        capture: &crate::e1_frames::Capture<'_>,
+        proof: &crate::topology::Q35ConsoleProof,
+    ) -> Result<()> {
+        let driver = trial.inspector.identity();
+        let instance = driver.instance_id();
+        trial.check_restored()?;
+        let original = Config::active()?;
+        original.require_e1_capture_scope(None)?;
+        original.verify_e1_q35_console(&original.snapshot()?, instance, proof)?;
+        require_console(trial.inspector)?;
+        ensure!(all_free(trial.inspector)?, "Driver slot ownership changed");
+        trial
+            .primary
+            .as_mut()
+            .context("Missing frame proof lease handle")?
+            .ensure(u32::from(trial.slot), trial.mode)?;
+
+        let verify_extension = || {
+            require_console(trial.inspector)?;
+            trial.check_originals()?;
+            let active = Config::active()?;
+            let layout = active.snapshot()?;
+            active.verify_e1_q35_console(&layout, instance, proof)?;
+            let path = layout.layout_target(instance)?;
+            active.require_e1_capture_scope(Some(path.target))?;
+            crate::windows_topology::require_nonprimary_monitor(path)?;
+            let targets = active.target_inventory(instance)?;
+            let [target] = targets.as_slice() else {
+                anyhow::bail!("Expected the exact leased Backstage target");
+            };
+            const CID: u16 = (3 << 10) | (9 << 5) | 4;
+            ensure!(
+                target["edidIdsValid"] == true
+                    && (target["edidManufactureId"] == CID
+                        || target["edidManufactureId"] == CID.swap_bytes())
+                    && target["edidProductCodeId"] == 0xB500 + u32::from(trial.slot)
+                    && target["targetAvailable"] == true
+                    && !path.monitor_path.is_empty()
+                    && (path.bounds.width, path.bounds.height)
+                        == (trial.mode.width, trial.mode.height)
+                    && trial
+                        .primary
+                        .as_ref()
+                        .context("Missing frame proof lease")?
+                        .owned_mode(u32::from(trial.slot))?
+                        == Some(trial.mode),
+                "The Q35 E1 lease does not identify the exact Backstage slot and extent"
+            );
+            Ok(path.clone())
+        };
+        let path = wait_until(DISPLAY_WAIT, &verify_extension)?;
+        let verify = || {
+            ensure!(
+                verify_extension()? == path,
+                "The Q35 E1 leased target changed"
+            );
+            Ok(())
+        };
+        let frames = capture.run(trial.home, &path, driver, trial.slot, verify)?;
+        emit(
+            "e1-frames",
+            json!({
+                "source": "IddCxFrameCapture", "slot": trial.slot, "path": path, "frames": frames,
+            }),
+        )
     }
 
     #[cfg(feature = "e3-probe")]

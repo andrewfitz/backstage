@@ -161,6 +161,17 @@ cleanup and stock boot policy before and after the exercise. If process exit
 or driver cleanup cannot be verified, the report points to the protected
 signing journal and records recovery as required.
 
+The exact Q35 inbox VGA path reported as `OTHER` requires an independent
+read-only native CCD, GDI and PnP witness. Include its normalized
+`q35-console-proof.json` as a flat archive entry and pass the independently
+calculated `-X64Q35ProofSha256`. The record contains `adapterInstance`,
+`monitorPath`, `gdiName`, numeric `targetId`, `pathOutputTechnology`,
+`nameOutputTechnology`, and `driverInf`. The probe rechecks the pinned
+original primary monitor and requires Windows to extend the leased monitor
+onto a separate non-primary desktop region while preserving the active and
+saved original paths. The experiment does not change the guest layout to
+make a failed extension pass.
+
 ### First-party E1 with Windows doctor
 
 Pass both `-FirstPartyE1` and `-FirstPartyE1Doctor`. Add the ARM64 `backstage.exe`

@@ -610,7 +610,29 @@ pub fn execute() -> Result<()> {
             second,
             mailbox,
             extra @ ..,
-        ] if mode == "e1-firstparty" => {
+        ] if mode == "e1-firstparty" || mode == "e1-firstparty-q35" => {
+            let (q35, extra) = if mode == "e1-firstparty-q35" {
+                ensure!(
+                    cfg!(target_arch = "x86_64"),
+                    "Q35 E1 proof requires native x64"
+                );
+                let [proof] = extra else {
+                    bail!("Expected the independently pinned Q35 proof file");
+                };
+                let proof = std::path::Path::new(proof);
+                ensure!(
+                    proof.is_absolute() && proof.metadata()?.len() <= 4096,
+                    "Invalid Q35 proof path or length"
+                );
+                let bytes = std::fs::read(proof)?;
+                let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
+                (
+                    Some(serde_json::from_slice(bytes).context("Read the Q35 console proof")?),
+                    &[][..],
+                )
+            } else {
+                (None, extra)
+            };
             #[cfg(feature = "e1-doctor")]
             if extra.len() == 2 {
                 emit("e1-doctor-lifecycle", json!({"state":"not-started"}))?;
@@ -651,7 +673,7 @@ pub fn execute() -> Result<()> {
             };
             #[cfg(not(feature = "e1-doctor"))]
             ensure!(extra.is_empty(), "The E1 doctor feature is not compiled in");
-            crate::production::e1_firstparty(&guest, &device, home.as_ref(), &capture)
+            crate::production::e1_firstparty(&guest, &device, home.as_ref(), &capture, q35.as_ref())
         }
         #[cfg(feature = "e4-signals")]
         [mode, name, guid, mac, adapter, nonce, seconds] if mode == "e4-signals" => {

@@ -115,3 +115,26 @@ $path.mode.targetAvailable = $true
 $path.mode.pathFlags = 8
 if (Test-E1BaselineDisplay @($path) $true) { throw 'An inactive display was accepted.' }
 Write-Output 'Native x64 Q35 baseline display checks passed.'
+
+$proofDefinition = $ast.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -eq 'Assert-E1Q35Proof'
+}, $false)
+if (-not $proofDefinition) { throw 'Missing independent Q35 proof verifier.' }
+. ([scriptblock]::Create($proofDefinition.Extent.Text))
+$proof = @{
+    adapterInstance = $originalAdapter; monitorPath = $originalMonitor; targetId = 0
+    gdiName = '\\.\DISPLAY1'; pathOutputTechnology = -1; nameOutputTechnology = -1
+    driverInf = 'display.inf'
+}
+Assert-E1Q35Proof $path $proof
+foreach ($mutation in @(@{ targetId = 1 }, @{ nameOutputTechnology = 17 }, @{ gdiName = 'DISPLAY1' })) {
+    $changed = $proof.Clone()
+    foreach ($key in $mutation.Keys) { $changed[$key] = $mutation[$key] }
+    $rejected = $false
+    try { Assert-E1Q35Proof $path $changed }
+    catch { $rejected = $true }
+    if (-not $rejected) { throw 'Accepted an altered independent Q35 proof.' }
+}
+Write-Output 'Independent x64 Q35 witness matching checks passed.'

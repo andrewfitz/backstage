@@ -211,6 +211,38 @@ impl Config {
     }
 
     #[cfg(feature = "e1-frames")]
+    pub(crate) fn verify_e1_q35_console(
+        &self,
+        snapshot: &Snapshot,
+        driver: &str,
+        proof: &crate::topology::Q35ConsoleProof,
+    ) -> Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
+        let originals = snapshot.originals(driver);
+        let [path] = originals.as_slice() else {
+            bail!("Expected the single independently pinned Q35 console path");
+        };
+        let inventory = self.target_inventory(&proof.adapter_instance)?;
+        let [target] = inventory.as_slice() else {
+            bail!("The independently pinned Q35 adapter does not have exactly one active target");
+        };
+        let monitor = verified_monitor(path)?;
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo).ok()? };
+        ensure!(
+            info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0
+                && proof.matches(
+                    path,
+                    &target["nameOutputTechnology"],
+                    &utf16(&info.szDevice)?
+                ),
+            "The active Q35 console differs from the independently pinned CCD and GDI proof"
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "e1-frames")]
     pub(crate) fn require_e1_capture_scope(&self, expected: Option<(u64, u32)>) -> Result<()> {
         use crate::topology::{CaptureTechnology, allows_e1_capture};
         let classify = |technology| match technology {

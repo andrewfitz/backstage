@@ -60,6 +60,51 @@ pub struct Snapshot {
 }
 
 #[cfg(feature = "e1-frames")]
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Q35ConsoleProof {
+    pub adapter_instance: String,
+    monitor_path: String,
+    gdi_name: String,
+    target_id: u32,
+    path_output_technology: i32,
+    name_output_technology: i32,
+    driver_inf: String,
+}
+
+#[cfg(feature = "e1-frames")]
+impl Q35ConsoleProof {
+    pub(crate) fn matches(&self, path: &Path, name_technology: &Value, gdi_name: &str) -> bool {
+        let adapter = self.adapter_instance.to_ascii_uppercase();
+        let monitor = self.monitor_path.to_ascii_uppercase();
+        adapter
+            .strip_prefix(r"PCI\VEN_1234&DEV_1111&SUBSYS_11001AF4&REV_02\")
+            .is_some_and(|suffix| {
+                !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_hexdigit() || b == b'&')
+            })
+            && monitor.starts_with(r"\\?\DISPLAY#DEFAULT_MONITOR#")
+            && monitor.ends_with("#{E6F07B5F-EE97-4A90-B076-33F57BF4EAA7}")
+            && self
+                .adapter_instance
+                .eq_ignore_ascii_case(&path.adapter_instance)
+            && self.monitor_path.eq_ignore_ascii_case(&path.monitor_path)
+            && self.gdi_name.eq_ignore_ascii_case(gdi_name)
+            && self.target_id == path.target.1
+            && path.source.0 == path.target.0
+            && path.mode["pathFlags"]
+                .as_u64()
+                .is_some_and(|flags| flags & 1 != 0)
+            && path.mode["targetAvailable"] == true
+            && self.driver_inf.eq_ignore_ascii_case("display.inf")
+            && self.path_output_technology == -1
+            && self.name_output_technology == -1
+            && path.mode["outputTechnology"] == self.path_output_technology
+            && *name_technology == self.name_output_technology
+            && (path.bounds.x, path.bounds.y) == (0, 0)
+    }
+}
+
+#[cfg(feature = "e1-frames")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CaptureTechnology {
     Hdmi,
@@ -235,6 +280,42 @@ pub fn candidates(hidden: Rect, originals: &[&Path], shared: u32) -> Vec<(i32, i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "e1-frames")]
+    #[test]
+    fn q35_e1_requires_exact_pinned_inbox_vga_target() {
+        let mut baseline = path(
+            r"PCI\VEN_1234&DEV_1111&SUBSYS_11001AF4&REV_02\3&11583659&0&10",
+            0,
+            0,
+            0,
+            0,
+        );
+        baseline.monitor_path =
+            r"\\?\DISPLAY#Default_Monitor#4&8a8e2aa&0&UID0#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"
+                .into();
+        baseline.mode =
+            serde_json::json!({"pathFlags":1, "targetAvailable":true, "outputTechnology":-1});
+        let proof: Q35ConsoleProof = serde_json::from_value(serde_json::json!({
+            "adapterInstance": baseline.adapter_instance, "monitorPath": baseline.monitor_path,
+            "gdiName": r"\\.\DISPLAY1", "targetId": 0, "pathOutputTechnology": -1,
+            "nameOutputTechnology": -1, "driverInf": "display.inf"
+        }))
+        .unwrap();
+        let gdi_name = r"\\.\DISPLAY1";
+        assert!(proof.matches(&baseline, &serde_json::json!(-1), gdi_name));
+        assert!(!proof.matches(&baseline, &serde_json::json!(17), gdi_name));
+        assert!(!proof.matches(&baseline, &serde_json::json!(-1), r"\\.\DISPLAY2"));
+        let mut wrong_target = baseline.clone();
+        wrong_target.target.1 = 1;
+        assert!(!proof.matches(&wrong_target, &serde_json::json!(-1), gdi_name));
+        let mut wrong_monitor = baseline.clone();
+        wrong_monitor.monitor_path.push('0');
+        assert!(!proof.matches(&wrong_monitor, &serde_json::json!(-1), gdi_name));
+        let mut nonprimary = baseline;
+        nonprimary.bounds.x = 1;
+        assert!(!proof.matches(&nonprimary, &serde_json::json!(-1), gdi_name));
+    }
 
     #[cfg(feature = "e1-frames")]
     #[test]

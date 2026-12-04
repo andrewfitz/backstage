@@ -21,6 +21,7 @@ param(
     [switch]$FirstPartyE1,
     [switch]$X64FirstPartyE1,
     [ValidatePattern('^[0-9a-f]{64}$')][string]$X64ToolManifestSha256,
+    [ValidatePattern('^[0-9a-f]{64}$')][string]$X64Q35ProofSha256,
     [switch]$FirstPartyE1Doctor,
     [switch]$E3Cursor,
     [switch]$E8PreShow,
@@ -45,8 +46,8 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-if ($X64ToolManifestSha256 -and -not $X64FirstPartyE1) {
-    throw 'A sealed EWDK tool manifest is supported only for the stock-policy x64 trial.'
+if (($X64ToolManifestSha256 -or $X64Q35ProofSha256) -and -not $X64FirstPartyE1) {
+    throw 'Sealed x64 tools and the independent Q35 proof require the stock-policy x64 trial.'
 }
 if ($X64FirstPartyE1) {
     if ($FirstPartyE1 -or $FirstPartyE1Doctor -or $E3Cursor -or $E3FocusArchive -or $E8PreShow) {
@@ -213,6 +214,7 @@ if ($X64FirstPartyE1) {
         'WindowsTestContext.ps1', 'IddSample.Trust.ps1', 'IddSample.CertificateStore.cs',
         'backstage-driver-setup-local.exe')
 }
+if ($X64Q35ProofSha256) { $archiveNames += 'q35-console-proof.json' }
 if ($FirstPartyE1Doctor) { $archiveNames += @($doctorPins.Keys) }
 if ($E8PreShow) { $archiveNames += @('e8-launch.exe', 'e8-fixture.exe', 'backstage_fixture_hook.dll') }
 Add-Type -AssemblyName System.IO.Compression
@@ -312,6 +314,9 @@ if ($X64ToolManifestSha256) {
     Assert-PinnedRuntime $KitRoot $X64ToolManifestSha256 @('x64/SignTool.exe', 'x86/Inf2Cat.exe')
 }
 $main = Read-PinnedArchive $Archive $ArchiveSha256 $archiveNames
+if ($X64Q35ProofSha256 -and $main.pins['q35-console-proof.json'] -ine $X64Q35ProofSha256) {
+    throw 'The Q35 console proof differs from its independently supplied pin.'
+}
 if ($FirstPartyE1Doctor) {
     foreach ($name in $doctorPins.Keys) {
         if ($main.pins[$name] -ine $doctorPins[$name]) {
@@ -520,5 +525,6 @@ $entryArgs = @{
 if ($E3Cursor) { $entryArgs.E3CursorPin = $e3Pin }
 if ($E3FocusArchive) { $entryArgs.E3FocusPin = $e3FocusPin }
 if ($X64ToolManifestSha256) { $entryArgs.X64ToolManifestSha256 = $X64ToolManifestSha256 }
+if ($X64Q35ProofSha256) { $entryArgs.X64Q35ProofSha256 = $X64Q35ProofSha256 }
 $entryScript = Join-Path $bundle 'Invoke-ArmE2.ps1'
 & $entryScript @entryArgs

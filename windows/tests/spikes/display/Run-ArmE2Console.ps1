@@ -544,9 +544,13 @@ function Invoke-Exercise {
         $name = 'e1-firstparty'
         $privateHome = Join-Path $out 'firstparty-home'
         New-Item -Path $privateHome -ItemType Directory | Out-Null
-        $frameArgs = @($name) + $pinnedInterface + @(
+        $q35 = $config.q35Proof -eq $true
+        if ($q35 -and ($config.platform -cne 'x64' -or $doctor)) { throw 'Unexpected Q35 frame exercise.' }
+        $command = if ($q35) { 'e1-firstparty-q35' } else { $name }
+        $frameArgs = @($command) + $pinnedInterface + @(
             $privateHome, $PSCommandPath, $config.frameCaptureDirectory,
             [string]$config.frameTriggers[0], [string]$config.frameTriggers[1], $config.frameMailbox)
+        if ($q35) { $frameArgs += Join-Path $PSScriptRoot 'q35-console-proof.json' }
         if ($doctor) {
             $frameArgs += @((Join-Path $PSScriptRoot 'backstage.exe'), (Join-Path $PSScriptRoot 'backstage-tray.exe'))
             $result.doctorObserverExit = 'unverified'
