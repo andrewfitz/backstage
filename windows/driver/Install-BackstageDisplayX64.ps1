@@ -59,16 +59,16 @@ function Assert-ProtectedMachineDirectory([IO.DirectoryInfo]$Directory) {
     $acl = Get-Acl -LiteralPath $Directory.FullName
     $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
     if (-not $descriptor.Owner -or $descriptor.Owner.Value -ne 'S-1-5-32-544' -or
-        -not ($descriptor.ControlFlags -band [Security.AccessControl.ControlFlags]::DiscretionaryAclProtected) -or
+        -not ([int]$descriptor.ControlFlags -band [int][Security.AccessControl.ControlFlags]::DiscretionaryAclProtected) -or
         -not $descriptor.DiscretionaryAcl) {
         throw 'Machine state requires Administrators ownership and a protected DACL.'
     }
     $expected = @{ 'S-1-5-18' = 0x1F01FF; 'S-1-5-32-544' = 0x1F01FF; 'S-1-5-32-545' = 0x1200A9 }
     $seen = @{}
-    $inheritance = [Security.AccessControl.AceFlags]::ContainerInherit -bor [Security.AccessControl.AceFlags]::ObjectInherit
+    $inheritance = [int][Security.AccessControl.AceFlags]::ContainerInherit -bor [int][Security.AccessControl.AceFlags]::ObjectInherit
     foreach ($ace in $descriptor.DiscretionaryAcl) {
         if ($ace -isnot [Security.AccessControl.CommonAce] -or $ace.IsCallback -or
-            $ace.AceQualifier -ne [Security.AccessControl.AceQualifier]::AccessAllowed -or $ace.AceFlags -ne $inheritance) {
+            $ace.AceQualifier -ne [Security.AccessControl.AceQualifier]::AccessAllowed -or [int]$ace.AceFlags -ne $inheritance) {
             throw 'Unexpected machine-state access rule.'
         }
         $sid = $ace.SecurityIdentifier.Value
