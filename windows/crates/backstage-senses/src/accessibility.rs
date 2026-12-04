@@ -32,7 +32,12 @@ pub(super) fn execute(
                 if args.command == "tree" {
                     let depth =
                         usize::try_from(args.int("depth").unwrap_or(40)).unwrap_or(usize::MAX);
-                    let root = read(uia.tree(window, &authorized, Some(depth)), cancellation)?;
+                    let root = read(
+                        uia.tree_cancellable(window, &authorized, Some(depth), &|| {
+                            cancellation.is_cancelled()
+                        }),
+                        cancellation,
+                    )?;
                     check_window(scene, window)?;
                     let mut stack = vec![(&root, 0usize)];
                     while let Some((node, depth)) = stack.pop() {
@@ -47,7 +52,13 @@ pub(super) fn execute(
                     }
                 } else {
                     let nodes = read(
-                        uia.find(window, &authorized, args.opt("role"), text(args)),
+                        uia.find_cancellable(
+                            window,
+                            &authorized,
+                            args.opt("role"),
+                            text(args),
+                            &|| cancellation.is_cancelled(),
+                        ),
                         cancellation,
                     )?;
                     check_window(scene, window)?;
@@ -284,7 +295,10 @@ fn wait(
         }
         let scan = scan_windows(&windows, first, remaining, |window, share| {
             cancellation.check()?;
-            let result = uia.find_with_budget(window, authorized, role, text, share);
+            let result =
+                uia.find_cancellable_with_budget(window, authorized, role, text, share, &|| {
+                    cancellation.is_cancelled()
+                });
             cancellation.check()?;
             if !scene.check(window) {
                 // Refresh the authorized window list before accepting a --gone result.

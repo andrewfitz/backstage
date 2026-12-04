@@ -117,6 +117,9 @@ mod tests {
         assert!(
             serde_json::from_value::<Request>(json!({"operation":"shutdown","pid":8})).is_err()
         );
+        for command in ["tree", "find", "wait"] {
+            assert!(validate_query(command, false).is_ok());
+        }
         for command in ["click", "action", "focus", "type", "screenshot", "audio"] {
             assert!(validate_query(command, false).is_err());
         }

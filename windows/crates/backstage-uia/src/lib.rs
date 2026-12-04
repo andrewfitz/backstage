@@ -15,6 +15,7 @@ mod workers;
 pub enum Error {
     Unavailable,
     Unauthorized,
+    Cancelled,
     StaleReference,
     Timeout,
     Busy,
@@ -30,6 +31,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unavailable => f.write_str("UI Automation is unavailable"),
+            Self::Cancelled => f.write_str("UI Automation cancelled"),
             Self::Unauthorized => f.write_str("window is no longer authorized"),
             Self::StaleReference => f.write_str("stale or invalid element reference"),
             Self::Busy => f.write_str("UI Automation workers are busy"),
@@ -93,6 +95,7 @@ type Authority<'a> = &'a dyn Fn(&Window) -> bool;
 struct Authorities<'a> {
     uia: Authority<'a>,
     classic_post: Option<Authority<'a>>,
+    cancelled: Option<&'a dyn Fn() -> bool>,
 }
 
 #[cfg(any(windows, test))]
@@ -167,9 +170,24 @@ impl Uia {
         authority: Authority<'_>,
         depth: Option<usize>,
     ) -> Result<Node, Error> {
-        self.run(
+        self.tree_cancellable(window, authority, depth, &|| false)
+    }
+
+    /// Read the authorized tree, abandoning the result if the command is cancelled.
+    pub fn tree_cancellable(
+        &self,
+        window: &Window,
+        authority: Authority<'_>,
+        depth: Option<usize>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Node, Error> {
+        self.run_with_authorities(
             window,
-            authority,
+            Authorities {
+                uia: authority,
+                cancelled: Some(cancelled),
+                classic_post: None,
+            },
             Request::Tree(depth),
             LIMIT,
             |response| match response {
@@ -186,7 +204,7 @@ impl Uia {
         role: Option<&str>,
         text: Option<&str>,
     ) -> Result<Vec<Node>, Error> {
-        self.find_with_budget(window, authority, role, text, LIMIT)
+        self.find_cancellable(window, authority, role, text, &|| false)
     }
 
     /// Search one owned window within the caller’s remaining budget, capped at two seconds.
@@ -198,9 +216,38 @@ impl Uia {
         text: Option<&str>,
         budget: Duration,
     ) -> Result<Vec<Node>, Error> {
-        self.run(
+        self.find_cancellable_with_budget(window, authority, role, text, budget, &|| false)
+    }
+
+    /// Search an authorized window, abandoning the result if the command is cancelled.
+    pub fn find_cancellable(
+        &self,
+        window: &Window,
+        authority: Authority<'_>,
+        role: Option<&str>,
+        text: Option<&str>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<Node>, Error> {
+        self.find_cancellable_with_budget(window, authority, role, text, LIMIT, cancelled)
+    }
+
+    /// Search within the caller’s remaining budget and observe cancellation during provider calls.
+    pub fn find_cancellable_with_budget(
+        &self,
+        window: &Window,
+        authority: Authority<'_>,
+        role: Option<&str>,
+        text: Option<&str>,
+        budget: Duration,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<Node>, Error> {
+        self.run_with_authorities(
             window,
-            authority,
+            Authorities {
+                uia: authority,
+                cancelled: Some(cancelled),
+                classic_post: None,
+            },
             Request::Find(role.map(str::to_owned), text.map(str::to_owned)),
             budget.min(LIMIT),
             |response| match response {
@@ -305,6 +352,7 @@ impl Uia {
             Authorities {
                 uia: authority,
                 classic_post: None,
+                cancelled: None,
             },
             path,
         )
@@ -323,6 +371,7 @@ impl Uia {
             Authorities {
                 uia: uia_authority,
                 classic_post: Some(post_authority),
+                cancelled: None,
             },
             path,
         )
@@ -380,6 +429,7 @@ impl Uia {
             Authorities {
                 uia: authority,
                 classic_post: None,
+                cancelled: None,
             },
             request,
             budget,
@@ -395,6 +445,9 @@ impl Uia {
         budget: Duration,
         decode: impl FnOnce(Response) -> Option<T>,
     ) -> Result<T, Error> {
+        if authorities.cancelled.is_some_and(|cancelled| cancelled()) {
+            return Err(Error::Cancelled);
+        }
         #[cfg(windows)]
         {
             decode(self.workers.run(window, authorities, request, budget)?)
@@ -473,6 +526,7 @@ mod tests {
         let authorities = Authorities {
             uia: &|_| true,
             classic_post: Some(&|_| false),
+            cancelled: None,
         };
         assert!(authorities.allows(Effect::UiaRead, &window));
         assert!(authorities.allows(Effect::UiaMutation, &window));

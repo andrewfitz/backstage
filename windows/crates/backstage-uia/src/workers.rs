@@ -1,11 +1,37 @@
 use super::Error;
 use backstage_launch::ProcessIdentity;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::{
+    Arc, Mutex,
+    mpsc::{Receiver, RecvTimeoutError},
+};
+use std::time::{Duration, Instant};
 
 const STARTED: u8 = 1;
 const CANCELLED: u8 = 2;
+
+pub(super) fn receive_cancellable<T>(
+    receiver: &Receiver<T>,
+    deadline: Instant,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<T, Error> {
+    const POLL: Duration = Duration::from_millis(50);
+    loop {
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(Error::Timeout);
+        }
+        match receiver.recv_timeout(remaining.min(POLL)) {
+            Err(RecvTimeoutError::Timeout) => {}
+            _ if cancelled() => return Err(Error::Cancelled),
+            Err(RecvTimeoutError::Disconnected) => return Err(Error::Unavailable),
+            Ok(event) => return Ok(event),
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct ActionGate(AtomicU8);
@@ -122,6 +148,26 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[test]
+    fn cancellation_interrupts_a_read_with_no_provider_events() {
+        use std::cell::Cell;
+
+        let (sender, receiver) = mpsc::channel::<u32>();
+        let checks = Cell::new(0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let result = receive_cancellable(&receiver, deadline, &|| {
+            checks.set(checks.get() + 1);
+            checks.get() > 1
+        });
+        assert_eq!(result, Err(Error::Cancelled));
+        sender.send(72).unwrap();
+        assert_eq!(
+            receive_cancellable(&receiver, deadline, &|| true),
+            Err(Error::Cancelled)
+        );
+        assert_eq!(receive_cancellable(&receiver, deadline, &|| false), Ok(72));
+    }
 
     fn target(pid: u32, created_at: u64) -> ProcessIdentity {
         ProcessIdentity { pid, created_at }

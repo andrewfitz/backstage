@@ -3,8 +3,11 @@ use super::workers::{ActionGate, Pool, Reservation};
 use super::{Authorities, Bounds, Delivery, Effect, Error, Node, Press, Request, Response};
 use backstage_launch::{Monitor, ProcessIdentity, Window};
 use std::cell::Cell;
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
     CloseHandle, E_NOINTERFACE, E_POINTER, FILETIME, HWND, LPARAM, RECT, S_OK, WPARAM,
@@ -38,6 +41,7 @@ struct Job {
     deadline: Instant,
     events: Sender<Event>,
     actions: Arc<ActionGate>,
+    abandoned: Arc<AtomicBool>,
     _reservation: Reservation<Worker>,
 }
 
@@ -80,6 +84,7 @@ impl Pool<Worker> {
         let worker = reservation.worker().clone();
         let (events, receiver) = mpsc::channel();
         let actions = Arc::new(ActionGate::default());
+        let abandoned = Arc::new(AtomicBool::new(false));
         worker
             .0
             .try_send(Job {
@@ -88,6 +93,7 @@ impl Pool<Worker> {
                 deadline,
                 events,
                 actions: actions.clone(),
+                abandoned: abandoned.clone(),
                 _reservation: reservation,
             })
             .map_err(|err| match err {
@@ -96,7 +102,18 @@ impl Pool<Worker> {
             })?;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            match receiver.recv_timeout(remaining) {
+            let event = match authorities.cancelled {
+                Some(cancelled) => {
+                    super::workers::receive_cancellable(&receiver, deadline, cancelled)
+                }
+                None => receiver
+                    .recv_timeout(remaining)
+                    .map_err(|error| match error {
+                        mpsc::RecvTimeoutError::Timeout => Error::Timeout,
+                        mpsc::RecvTimeoutError::Disconnected => Error::Unavailable,
+                    }),
+            };
+            match event {
                 Ok(Event::Authorize(effect, fresh, reply)) if !remaining.is_zero() => {
                     let allowed = authorities.allows(effect, fresh.as_ref().unwrap_or(window));
                     let _ = reply.send(allowed && Instant::now() < deadline);
@@ -115,8 +132,12 @@ impl Pool<Worker> {
                     }
                     return result;
                 }
-                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(Error::Unavailable),
-                _ => return Err(actions.timeout()),
+                Err(Error::Cancelled) => {
+                    abandoned.store(true, Ordering::Release);
+                    return Err(Error::Cancelled);
+                }
+                Err(Error::Timeout) | Ok(Event::Authorize(..)) => return Err(actions.timeout()),
+                Err(error) => return Err(error),
             }
         }
     }
@@ -263,6 +284,9 @@ struct Scope<'a> {
 
 impl Scope<'_> {
     fn remaining(&self) -> Result<Duration, Error> {
+        if self.job.abandoned.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
         let remaining = self.job.deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(self.job.actions.timeout());
