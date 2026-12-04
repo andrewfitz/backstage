@@ -1,6 +1,8 @@
 use sha2::{Digest, Sha256};
 use std::{env, fs, path::PathBuf};
 
+mod version_resource;
+
 fn main() {
     for name in [
         "BACKSTAGE_INNO_DIR",
@@ -11,6 +13,17 @@ fn main() {
         println!("cargo:rerun-if-env-changed={name}");
     }
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        let resource = output.join("backstage-version.res");
+        fs::write(&resource, version_resource::res(env!("CARGO_PKG_VERSION")))
+            .expect("write launcher VERSIONINFO resource");
+        println!(
+            "cargo:rustc-link-arg-bin=backstage-installer={}",
+            resource.display()
+        );
+    }
     let (installer, guard) = match (
         env::var_os("BACKSTAGE_INNO_DIR"),
         env::var_os("BACKSTAGE_INNO_SHA256"),

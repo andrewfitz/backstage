@@ -253,6 +253,7 @@ dependencies = [
  "base64",
  "ed25519-dalek",
  "getrandom 0.4.3",
+ "object",
  "quick-xml",
  "serde",
  "serde_json",
@@ -859,6 +860,15 @@ checksum = "33fafba39597d6dc1fb709123dfa8289d39406734be322956a69f0931c73bb15"
 dependencies = [
  "libc",
  "objc2-core-foundation",
+]
+
+[[package]]
+name = "object"
+version = "0.39.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2e5a6c098c7a3b6547378093f5cc30bc54fd361ce711e05293a5cc589562739b"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]

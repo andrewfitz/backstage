@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
+mod support;
+
 const VERSION: &str = "65535.65535.65535";
 
 struct Bundle {
@@ -57,6 +59,16 @@ impl Bundle {
 
     fn installer_name(&self) -> String {
         format!("Backstage-{VERSION}-{}.exe", architecture())
+    }
+
+    fn replace_installer(&mut self, bytes: &[u8]) {
+        fs::write(self.path(&self.installer_name()), bytes).unwrap();
+        let signature = STANDARD.encode(self.key.sign(bytes).to_bytes());
+        let entry = self.entry();
+        entry["size"] = json!(bytes.len());
+        entry["sha256"] = json!(digest(bytes));
+        entry["ed_signature"] = json!(signature);
+        self.sign_manifest();
     }
 
     fn entry(&mut self) -> &mut Value {
@@ -166,22 +178,16 @@ fn architecture() -> &'static str {
     }
 }
 
-// Enough of the PE headers to exercise architecture validation. This cannot run.
 fn executable(architecture: &str) -> Vec<u8> {
-    let machine: u16 = if architecture == "x64" {
-        0x8664
-    } else {
-        0xaa64
-    };
-    let mut data = vec![0; 200];
-    data[..2].copy_from_slice(b"MZ");
-    data[0x3c..0x40].copy_from_slice(&64_u32.to_le_bytes());
-    data[64..68].copy_from_slice(b"PE\0\0");
-    data[68..70].copy_from_slice(&machine.to_le_bytes());
-    data[84..86].copy_from_slice(&112_u16.to_le_bytes());
-    data[86..88].copy_from_slice(&2_u16.to_le_bytes());
-    data[88..90].copy_from_slice(&0x020b_u16.to_le_bytes());
-    data
+    support::installer(machine(architecture), [65535, 65535, 65535])
+}
+
+fn machine(architecture: &str) -> u16 {
+    match architecture {
+        "x64" => 0x8664,
+        "arm64" => 0xaa64,
+        _ => panic!("unsupported fixture architecture"),
+    }
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -282,13 +288,7 @@ fn refuses_missing_duplicate_or_mismatched_architecture() {
     } else {
         "x64"
     };
-    let wrong = executable(other);
-    fs::write(bundle.path(&bundle.installer_name()), &wrong).unwrap();
-    let signature = STANDARD.encode(bundle.key.sign(&wrong).to_bytes());
-    let entry = bundle.entry();
-    entry["sha256"] = json!(digest(&wrong));
-    entry["ed_signature"] = json!(signature);
-    bundle.sign_manifest();
+    bundle.replace_installer(&executable(other));
     bundle.refused("PE architecture does not match");
 }
 
@@ -344,9 +344,13 @@ fn rejects_appcast_fields_that_disagree_with_the_signed_manifest() {
     fs::write(&appcast_path, feed.replace(&native_platform, "macos")).unwrap();
     bundle.refused("no enclosure for the signed version and architecture");
 
+    let length = bundle.entry()["size"].as_u64().unwrap();
     fs::write(
         &appcast_path,
-        feed.replace("length=\"200\"", "length=\"201\""),
+        feed.replace(
+            &format!("length=\"{length}\""),
+            &format!("length=\"{}\"", length + 1),
+        ),
     )
     .unwrap();
     bundle.refused("size or signature differs");
@@ -434,4 +438,38 @@ fn requires_one_rss_channel_and_refuses_content_outside_the_root() {
         fs::write(&appcast_path, surrounded).unwrap();
         bundle.refused("appcast has text outside its RSS root");
     }
+}
+
+#[test]
+fn refuses_to_relabel_an_older_signed_installer_as_a_newer_version() {
+    let mut bundle = Bundle::new();
+    let older = support::installer(machine(architecture()), [0, 1, 1]);
+    bundle.replace_installer(&older);
+    bundle.refused("installer VERSIONINFO version does not match the signed manifest");
+
+    // Only the product version differs. Both fixed versions must match.
+    let mut product_mismatch = executable(architecture());
+    product_mismatch[512 + 88 + 56] ^= 1;
+    bundle.replace_installer(&product_mismatch);
+    bundle.refused("installer VERSIONINFO version does not match the signed manifest");
+}
+
+#[test]
+fn refuses_missing_ambiguous_or_truncated_installer_version_resources() {
+    let mut bundle = Bundle::new();
+    let valid = executable(architecture());
+    let mut missing = valid.clone();
+    missing[216..224].fill(0);
+    bundle.replace_installer(&missing);
+    bundle.refused("missing its VERSIONINFO resource");
+
+    let mut duplicate = valid.clone();
+    duplicate[512 + 48 + 14] = 2;
+    bundle.replace_installer(&duplicate);
+    bundle.refused("exactly one VERSIONINFO ID and language");
+
+    let mut truncated = valid;
+    truncated[512 + 76] = 91;
+    bundle.replace_installer(&truncated);
+    bundle.refused("malformed VERSIONINFO");
 }

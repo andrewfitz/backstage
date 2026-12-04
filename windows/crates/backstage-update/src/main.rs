@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 mod appcast;
+mod installer_version;
 #[cfg(any(windows, test))]
 mod sparkle_session;
 #[cfg(windows)]
@@ -262,6 +263,7 @@ impl PreparedUpdate {
             .verify_strict(&installer_bytes, &self.signature)
             .map_err(|_| "installer signature is invalid")?;
         validate_pe(&installer_bytes, installer.architecture, false)?;
+        installer_version::require(&installer_bytes, parse_version(&self.version)?)?;
 
         // Publish only the bytes we verified, atomically and without replacing another file.
         let path = self.staging_dir.join(&self.name);

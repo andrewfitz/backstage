@@ -61,9 +61,14 @@ The same key signs both files. The manifest is limited to 64 KiB and the
 installer to 128 MiB. The version must use three canonical decimal components
 from 0 through 65535 and must exceed the updater's compiled workspace version.
 The selected installer must match the signed length and SHA-256 and have a
-PE32+ executable header for the selected architecture. The staged copy comes
-from the exact bytes checked for all three properties and the installer
-signature.
+PE32+ executable header for the selected architecture. The outer launcher
+must contain exactly one standard Windows `VERSIONINFO` resource with
+ID 1 and one numeric language. Its fixed file and product versions must
+both equal the signed manifest version, with a fourth component of zero.
+The native MSVC launcher build embeds this resource from its Cargo package
+version. Rebuild older outer launchers to supply it. The staged copy comes
+from the exact bytes verified for size, digest, signature, architecture,
+and embedded version.
 
 `cargo test --manifest-path windows/Cargo.toml -p backstage-update --locked`
 runs the executable against short-lived, locally generated signing keys and

@@ -13,6 +13,9 @@ Use `--arch x64` for the x64 package. If `ISCC.exe` is outside PATH, pass
 executables, compiles the matching Inno package in that fresh directory, and
 embeds the digest-checked package in
 `<new-directory>\output\Backstage-0.1.0-arm64.exe` (or the x64 equivalent).
+The launcher embeds its Cargo package version as the PE file and product
+version in a standard Windows `VERSIONINFO` resource. This matches the
+Inno package version and is required by the signed update verifier.
 An ordinary workspace build has no embedded Inno package and refuses to run.
 
 On a disposable Windows machine with the package's native architecture,

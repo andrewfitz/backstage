@@ -63,15 +63,10 @@ mod tests {
     use std::fs;
     use std::thread;
 
+    use super::support;
+
     fn fixture(directory: &Path) -> (PreparedUpdate, Vec<u8>) {
-        let mut bytes = vec![0; 200];
-        bytes[..2].copy_from_slice(b"MZ");
-        bytes[0x3c..0x40].copy_from_slice(&64_u32.to_le_bytes());
-        bytes[64..68].copy_from_slice(b"PE\0\0");
-        bytes[68..70].copy_from_slice(&0x8664_u16.to_le_bytes());
-        bytes[84..86].copy_from_slice(&112_u16.to_le_bytes());
-        bytes[86..88].copy_from_slice(&2_u16.to_le_bytes());
-        bytes[88..90].copy_from_slice(&0x020b_u16.to_le_bytes());
+        let bytes = support::installer(0x8664, [0, 2, 0]);
         let mut seed = [0; 32];
         getrandom::fill(&mut seed).unwrap();
         let key = SigningKey::from_bytes(&seed);
@@ -137,3 +132,7 @@ mod tests {
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod support;
