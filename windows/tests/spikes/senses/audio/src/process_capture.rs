@@ -81,6 +81,7 @@ pub struct Capture {
     name: String,
     target: Target,
     bytes: usize,
+    drained: bool,
 }
 
 impl Capture {
@@ -118,6 +119,7 @@ impl Capture {
             name,
             target,
             bytes: 0,
+            drained: false,
         };
         match capture.read()? {
             Some(Record::ProcessReady {
@@ -147,6 +149,11 @@ impl Capture {
     }
 
     pub fn finish(mut self, dispatch: i64, completed: i64) -> Result<()> {
+        self.drain(Some((dispatch, completed)))
+    }
+
+    fn drain(&mut self, stimulus: Option<(i64, i64)>) -> Result<()> {
+        self.drained = true;
         let mut frames_observed = 0;
         let mut native_discontinuities = 0;
         let mut timestamp_errors = 0usize;
@@ -209,16 +216,32 @@ impl Capture {
         let until = summary["observed_until_qpc"]
             .as_i64()
             .ok_or("missing process loopback end")?;
-        if !done
-            || !exit.success()
-            || !(self.started < dispatch && dispatch < completed && completed < until)
+        if !done || !exit.success() || self.started <= 0 || until <= self.started {
+            return Err("process loopback did not join with a valid observation interval".into());
+        }
+        if stimulus
+            .is_some_and(|(start, end)| !(self.started < start && start < end && end < until))
         {
             return Err("process loopback did not join around the fixture stimulus".into());
         }
         emit(
             json!({"event":"experimental_process_loopback","recording":self.name,
-            "fixture_pid":self.target.pid,"started_qpc":self.started,"command_qpc":dispatch,
-            "completed_qpc":completed,"summary":summary}),
+            "fixture_pid":self.target.pid,"started_qpc":self.started,
+            "command_qpc":stimulus.map(|(start, _)| start),
+            "completed_qpc":stimulus.map(|(_, end)| end),"summary":summary}),
         )
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        // Preserve the independent raw stream when an endpoint or fixture
+        // gate rejects the phase before the caller reaches finish.
+        if !self.drained
+            && self.started > 0
+            && let Err(error) = self.drain(None)
+        {
+            eprintln!("E11 process loopback evidence: {error}");
+        }
     }
 }

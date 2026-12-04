@@ -487,10 +487,12 @@ fn measure(
     let interval = tone.finish()?;
     let command_qpc = interval.dispatch_qpc;
     let completed_qpc = interval.completed_qpc;
-    let detections = recording.finish(command_qpc, completed_qpc, frequency)?;
-    if let Some(process_read) = process_read {
-        process_read.finish(command_qpc, completed_qpc)?;
-    }
+    let detections = recording.finish(command_qpc, completed_qpc, frequency);
+    let process_result = process_read
+        .map(|capture| capture.finish(command_qpc, completed_qpc))
+        .transpose();
+    let detections = detections?;
+    process_result?;
     sessions.assert_same_endpoints()?;
     sessions.assert_same_session(session)?;
     if session.muted()? != mute || session.volume()? != volume {
@@ -604,10 +606,12 @@ fn run(mode: &str, endpoint: &str, output: PathBuf) -> Result<()> {
     if mute_qpc.is_some_and(|mute| mute >= completed_qpc) {
         return Err("first-tone race mute arrived after fixture playback completed".into());
     }
-    let first_detections = first.finish(command_qpc, completed_qpc, qpc_frequency)?;
-    if let Some(process_read) = process_read {
-        process_read.finish(command_qpc, completed_qpc)?;
-    }
+    let first_detections = first.finish(command_qpc, completed_qpc, qpc_frequency);
+    let process_result = process_read
+        .map(|capture| capture.finish(command_qpc, completed_qpc))
+        .transpose();
+    let first_detections = first_detections?;
+    process_result?;
     sessions.assert_same_endpoints()?;
     sessions.assert_same_session(&session)?;
     emit(json!({
