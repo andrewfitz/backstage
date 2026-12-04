@@ -2,7 +2,11 @@
 
 The Rust workspace targets Windows 11 24H2 or later on x64 and ARM64. The Windows build plan is in [the repository research docs](../docs/research/windows-build-plan.md).
 
-The Windows CLI supports offline commands, including help, hook decisions, and agent configuration. The packaged tray currently cannot complete a hidden GUI launch in either mode. `backstage doctor` reports the local driver, display guard, and isolated-stage availability. A started display driver alone does not enable managed windows. Isolated launches require the viewer to supply a verified child session to the daemon. [Display guard results](docs/spikes/E3.md) · [Child-session results](docs/spikes/E5.md) · [Stage operations](crates/backstage-stage/README.md)
+The Windows CLI supports offline help, hook decisions, and agent configuration. On stock x64 Windows, the installed CLI and tray passed startup, `status`, and `doctor` checks. Hidden GUI launch remains unavailable in the packaged tray. The display path reports the unqualified cursor and focus guard. The isolated path requires Windows child sessions and a verified session from an owned viewer. Automatic launch reports both prerequisites when both paths are blocked. [Native test log](docs/vm-log.md) · [Display guard](docs/spikes/E3.md) · [Isolated stage](crates/backstage-stage/README.md)
+
+The stock x64 driver trial matched two distinct IddCx frames from an owned display. A separate default-home trial acquired the normal driver lease, observed its 15-second handoff expire, and verified that the original display layouts returned. Native x64 and ARM64 app-files tests covered installation, repair, upgrade, uninstall, and optional updater staging with a test key. [Display trials](docs/spikes/E0.md) · [Installer and updater results](installer/LAUNCHER.md)
+
+In the native ARM64 audio trial, a WASAPI session notification woke the production guard. On a discard-only endpoint, the marker-bounded recording detected no fixture tone during the mute trial and detected the tone in the restored control. The result covers that fixture and endpoint. [E11 audio results](docs/spikes/E11.md)
 
 Run the portable Rust workspace checks from this directory.
 
