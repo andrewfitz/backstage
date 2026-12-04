@@ -17,6 +17,18 @@ Each run compiles the C++ driver with code analysis, validates the DLL architect
 
 The x64 E1 result covers the pinned Microsoft IddCx sample's INF, DLL and catalog on Windows 11 build 26300.9974. The same signed bytes passed with test signing enabled and with Secure Boot enabled and test signing inactive. Both runs used a valid signer with memory integrity inactive. The first-party E1 experiment uses a separate ARM64 runner. The Rust setup library binds an already staged INF. The first-party x64 signer lifecycle, installer experience, memory-integrity enforcement and expired-signer load and reinstall still need native evidence. [E0 outcomes](../docs/spikes/E0.md) · [Sample signing trial](../tests/spikes/iddcx-x64-signing/README.md) · [First-party experiment](../tests/spikes/display/README.md)
 
+Before a first-party x64 staging trial, verify the signed package in the disposable native x64 Windows guest. Use the protected package directory and x64 SignTool from the trusted local EWDK. Obtain the signed file hashes and the SHA-256 of the signer's public DER certificate from the sealed signing record. Obtain the SignTool hash from the verified kit. For a disconnected trial, keep Windows trust verification on the guest's existing local trust state.
+
+```powershell
+.\windows\driver\Test-BackstageDisplayX64Package.ps1 `
+    -PackageDirectory $package -SignToolPath $signTool `
+    -InfSha256 $signedInfHash -DllSha256 $signedDllHash -CatalogSha256 $signedCatalogHash `
+    -SignToolSha256 $kitSignToolHash -SignerSha256 $publicCertificateHash |
+    ConvertTo-Json
+```
+
+The verifier checks the sealed bytes, AMD64 package identity, current validity and exact signer of both signatures, the signer's presence in LocalMachine Root and TrustedPublisher, and explicit INF and DLL membership in the named catalog. It uses Windows Authenticode trust and performs no enrollment or installation. Collect the active boot-policy readback, exact device binding, frame exercise and cleanup separately for a stock-policy native receipt. [Microsoft catalog verification procedure](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/verifying-the-test-signature)
+
 ## Device and ownership
 
 Setup stages a verified package, takes the machine setup lock and calls the Rust library in `setup/` to bind the published INF to the exact root instance. Repair checks the existing package and device start state. Fresh registration keeps its SetupAPI device element until installation or rollback completes. An ambiguous registration leaves a record for the installer to inspect.
