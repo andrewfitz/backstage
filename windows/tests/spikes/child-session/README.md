@@ -273,9 +273,20 @@ verified process handle and connected duplex stream until the lease is disposed.
 [Named pipe client PID](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getnamedpipeclientprocessid),
 [Local pipe creation](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-createnamedpipea)
 
-The remaining launcher work is to start the fixed fixture consumer in the owned
-child and have it validate the exact invitation and server before accepting
-grant. Relay the authenticated overlapped duplex stream through a private,
+Compile the fixed fixture with `/DBACKSTAGE_E5_CHILD_RENDEZVOUS` and add
+`advapi32.lib` to its link command for invitation mode. The future startup route
+invokes the digest-pinned `E5ChildPaintFixture.exe --rendezvous <run-id> <nonce>`
+inside the owned child. The fixture derives the pending record path from its
+own protected kit, requires the exact supplied identifiers, and verifies the
+invitation, local child desktop, and pinned high-integrity parent process and
+pipe session. It reads exactly `G` during the invitation window. It then uses
+the same duplex pipe for `ready`, `A`, `B`, `Q` and paint acknowledgements. It
+creates the window only after authenticated grant and the first paint command.
+Run `E5ChildInvitation.Tests.cpp` to check the wire parser and expiry on any
+C++17 host. No startup registration is performed by this source.
+
+The remaining launcher work is to start that fixed consumer in the owned
+child and relay the authenticated overlapped duplex stream through a private,
 bounded bridge to the visible runner's exclusive synchronous pipe endpoints
 on the parent console. Keep the runner digest pin and cleanup job, and close or
 join owned endpoints and processes on failure. The provider

@@ -8,12 +8,20 @@
 #include <cwchar>
 
 #include "E5ChildPaintProtocol.h"
+#ifdef BACKSTAGE_E5_CHILD_RENDEZVOUS
+#include <iterator>
+#include "E5ChildInvitation.h"
+#include "LimitedViewerChannel.h"
+#endif
 
 namespace {
 
 constexpr wchar_t windowClass[] = L"BackstageE5ChildPaint";
 constexpr int origin = 64;
 constexpr int extent = 320;
+#ifdef BACKSTAGE_E5_CHILD_RENDEZVOUS
+HANDLE rendezvousOutput = nullptr;
+#endif
 
 struct Paint {
     e5_paint::Samples colors{};
@@ -83,6 +91,13 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wParam, LPARAM lP
 }
 
 bool report(const char* marker) {
+#ifdef BACKSTAGE_E5_CHILD_RENDEZVOUS
+    if (rendezvousOutput) {
+        const auto length = static_cast<DWORD>(std::strlen(marker));
+        DWORD written = 0;
+        return WriteFile(rendezvousOutput, marker, length, &written, nullptr) && written == length;
+    }
+#endif
     return std::fputs(marker, stdout) >= 0 && std::fflush(stdout) == 0;
 }
 
@@ -106,6 +121,96 @@ bool receive(HANDLE input, ULONGLONG deadline, char expected) {
     return false;
 }
 
+
+#ifdef BACKSTAGE_E5_CHILD_RENDEZVOUS
+std::uint64_t file_time(const FILETIME& time) {
+    return (static_cast<std::uint64_t>(time.dwHighDateTime) << 32) | time.dwLowDateTime;
+}
+
+std::uint64_t utc_ticks() {
+    FILETIME value{};
+    GetSystemTimeAsFileTime(&value);
+    return file_time(value);
+}
+
+bool authenticated_parent(HANDLE pipe, HANDLE parent, const std::wstring& kit, const e5_invitation::Invitation& record) {
+    ULONG serverPid = 0, serverSession = 0;
+    const DWORD console = WTSGetActiveConsoleSessionId();
+    if (console == 0 || console == static_cast<DWORD>(-1) || console == record.childSession ||
+        !GetNamedPipeServerProcessId(pipe, &serverPid) || serverPid != record.parentPid ||
+        !GetNamedPipeServerSessionId(pipe, &serverSession) || serverSession != console ||
+        GetProcessId(parent) != serverPid || WaitForSingleObject(parent, 0) != WAIT_TIMEOUT)
+        return false;
+
+    FILETIME created{}, exit{}, kernel{}, user{};
+    if (!GetProcessTimes(parent, &created, &exit, &kernel, &user) || file_time(created) != record.parentCreated)
+        return false;
+    wchar_t image[MAX_PATH]{};
+    DWORD length = static_cast<DWORD>(std::size(image));
+    if (!QueryFullProcessImageNameW(parent, 0, image, &length) ||
+        _wcsicmp(image, (kit + L"\\ChildSessionProbe.exe").c_str()) != 0)
+        return false;
+
+    limited_viewer::Handle selfToken, parentToken;
+    std::vector<BYTE> selfUser, parentUser;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &selfToken.value) ||
+        !OpenProcessToken(parent, TOKEN_QUERY, &parentToken.value) ||
+        !limited_viewer::check_token(selfToken.value, SECURITY_MANDATORY_MEDIUM_RID, false, selfUser) ||
+        !limited_viewer::check_token(parentToken.value, SECURITY_MANDATORY_HIGH_RID, true, parentUser))
+        return false;
+    return EqualSid(reinterpret_cast<const TOKEN_USER*>(selfUser.data())->User.Sid,
+                    reinterpret_cast<const TOKEN_USER*>(parentUser.data())->User.Sid) != FALSE;
+}
+
+bool accept_invitation(const char* runId, const char* nonce, limited_viewer::Handle& pipe,
+                       DWORD& session, LONGLONG& logon) {
+    if (!e5_paint::valid_nonce(runId) || !e5_paint::valid_nonce(nonce)) return false;
+    wchar_t self[MAX_PATH]{};
+    const DWORD length = GetModuleFileNameW(nullptr, self, static_cast<DWORD>(std::size(self)));
+    if (length == 0 || length >= std::size(self)) return false;
+    wchar_t* basename = std::wcsrchr(self, L'\\');
+    if (!basename || _wcsicmp(basename + 1, L"E5ChildPaintFixture.exe") != 0) return false;
+    const std::wstring kit(self, basename);
+    const std::wstring run(runId, runId + 32);
+    const std::wstring challenge(nonce, nonce + 32);
+    const std::wstring path = kit + L"\\Recovery\\" + run + L"\\paint-pending.txt";
+    e5_invitation::Invitation record{};
+    {
+        limited_viewer::Handle file;
+        file.value = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
+                                 OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        LARGE_INTEGER size{};
+        BY_HANDLE_FILE_INFORMATION info{};
+        char bytes[e5_invitation::maxWireBytes];
+        DWORD read = 0;
+        if (file.value == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(file.value, &info) ||
+            (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0 ||
+            !GetFileSizeEx(file.value, &size) || size.QuadPart <= 0 ||
+            size.QuadPart > static_cast<LONGLONG>(sizeof(bytes)) ||
+            !ReadFile(file.value, bytes, static_cast<DWORD>(size.QuadPart), &read, nullptr) ||
+            read != static_cast<DWORD>(size.QuadPart) ||
+            !e5_invitation::parse(std::string_view(bytes, read), runId, nonce, record))
+            return false;
+    }
+    session = record.childSession;
+    logon = static_cast<LONGLONG>(record.childLogon);
+    const auto now = utc_ticks();
+    if (!e5_invitation::live(record, now) || !at_child_desktop(session, logon)) return false;
+    const auto deadline = GetTickCount64() + (record.expires - now) / 10000;
+    const std::wstring pipeName = L"\\\\.\\pipe\\Backstage.E5.ChildPaint." + run + L"." + challenge;
+    pipe.value = CreateFileW(pipeName.c_str(), GENERIC_READ | FILE_WRITE_DATA, 0, nullptr, OPEN_EXISTING,
+                             SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+    if (pipe.value == INVALID_HANDLE_VALUE) return false;
+    limited_viewer::Handle parent;
+    parent.value = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, record.parentPid);
+    if (!parent.value || !authenticated_parent(pipe.value, parent.value, kit, record) ||
+        !receive(pipe.value, deadline, 'G'))
+        return false;
+    return at_child_desktop(session, logon) && authenticated_parent(pipe.value, parent.value, kit, record) &&
+           GetTickCount64() < deadline && e5_invitation::live(record, utc_ticks());
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -113,11 +218,28 @@ int main(int argc, char** argv) {
     if (argc != 4 || !e5_paint::valid_nonce(argv[3])) return EXIT_FAILURE;
     DWORD expectedSession = 0;
     LONGLONG expectedLogon = 0;
+#ifdef BACKSTAGE_E5_CHILD_RENDEZVOUS
+    limited_viewer::Handle rendezvous;
+    const bool enrolled = std::strcmp(argv[1], "--rendezvous") == 0;
+    if (enrolled) {
+        if (!accept_invitation(argv[2], argv[3], rendezvous, expectedSession, expectedLogon)) return EXIT_FAILURE;
+        rendezvousOutput = rendezvous.value;
+    } else
+#endif
     if (!parse_positive(argv[1], expectedSession) || !parse_positive(argv[2], expectedLogon) ||
         !at_child_desktop(expectedSession, expectedLogon))
         return EXIT_FAILURE;
-    const HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+    const HANDLE input =
+#ifdef BACKSTAGE_E5_CHILD_RENDEZVOUS
+        enrolled ? rendezvous.value :
+#endif
+        GetStdHandle(STD_INPUT_HANDLE);
+#ifdef BACKSTAGE_E5_CHILD_RENDEZVOUS
+    const HANDLE output = enrolled ? rendezvous.value : GetStdHandle(STD_OUTPUT_HANDLE);
+    if (GetFileType(input) != FILE_TYPE_PIPE || GetFileType(output) != FILE_TYPE_PIPE)
+#else
     if (GetFileType(input) != FILE_TYPE_PIPE || GetFileType(GetStdHandle(STD_OUTPUT_HANDLE)) != FILE_TYPE_PIPE)
+#endif
         return EXIT_FAILURE;
 
     const HINSTANCE instance = GetModuleHandleW(nullptr);
