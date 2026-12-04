@@ -1,6 +1,19 @@
 #include "E5ChildPaintProtocol.h"
+#include "E5ViewerCaptureGeometry.h"
 
 #include <cstdlib>
+#include <limits>
+
+static_assert(e5_capture::within(1024, 768, {64, 64, 320, 320}));
+static_assert(e5_capture::within(4, 4, {0, 0, 4, 4}));
+static_assert(!e5_capture::within(7, 7, {4, 4, 4, 4}));
+static_assert(!e5_capture::within(1024, 768, {-1, 64, 320, 320}));
+static_assert(!e5_capture::within(4096, 768, {0, 0, 2049, 4}));
+static_assert(!e5_capture::within(std::numeric_limits<int>::max(), 4,
+    {std::numeric_limits<int>::max(), 0, 4, 4}));
+static_assert(e5_capture::tile_center(320, 0) == 40);
+static_assert(e5_capture::tile_center(320, 3) == 280);
+static_assert(e5_capture::tile_center(4, 3) == 3);
 
 int main() {
     using namespace e5_paint;

@@ -183,6 +183,7 @@ Build the standalone child paint fixture and portable protocol test with C++17.
 
 ```bat
 cl /nologo /std:c++17 /EHsc /W4 /WX /MT E5ChildPaintFixture.cpp /link user32.lib gdi32.lib wtsapi32.lib
+cl /nologo /std:c++17 /EHsc /W4 /WX /MT E5ViewerCapture.cpp /link user32.lib gdi32.lib dwmapi.lib
 cl /nologo /std:c++17 /EHsc /W4 /WX /MT E5ChildPaintProtocol.Tests.cpp
 E5ChildPaintProtocol.Tests.exe
 ```
@@ -196,7 +197,19 @@ fixture state. The fixture accepts `A`, `B`, `Q` in that order and requires all
 three commands before its 20-second deadline.
 
 The coordinator consumes samples from a separate capture of the pinned viewer
-window. Map the 320 × 320 fixture at child-desktop origin (64, 64) through the
+window. `E5ViewerCapture` provides a single-shot visible-window check. Run it
+in the active console with a restricted inherited viewer process handle carrying
+`PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE`. Pass that handle's value,
+the known PID, that process's creation FILETIME, the pinned window handle,
+the expected client width and height, and the window-relative left, top, width
+and height of the mapped rectangle, all in decimal. Finish with the nonce and
+`A` or `B`. Success means the phase matched. Exit 2 reports valid capture with
+a pattern mismatch. Exit 1 reports invalid arguments or unverified capture.
+The output contains a capture tick and match status. The reusable
+`capture_visible` function supplies the 16 sampled pixels to a controller in
+memory. It requires Per-Monitor V2 DPI awareness on the calling thread.
+
+Map the 320 × 320 fixture at child-desktop origin (64, 64) through the
 actual viewer's scale, padding and clipping. Read the center of each of its
 16 tiles in row order and use capture timestamps on the same monotonic clock
 as the coordinator. Send `A` and capture its fresh pattern, then send `B` and
@@ -204,6 +217,13 @@ capture the changed pattern. Send `Q` only after both sample sets match and
 join the pinned fixture before releasing the child. The pipe callbacks alone
 show that GDI paint completed in the fixture. The independent viewer samples
 are the rendering evidence.
+
+The adapter uses screen pixels and rejects a cloaked or minimized viewer,
+an out-of-bounds region, and a foreign hit-test window at a sample point.
+It rechecks process identity, window geometry and sample-point ownership after
+capture and leaves focus and display settings alone. A hit test alone cannot
+exclude transient overlap during capture. The 16-color nonce match is still
+required, and the adapter emits no image or raw sample colors.
 
 The existing supervisor still releases the child immediately after ownership
 and logon. An integration must insert a bounded hold only in the separate frame
