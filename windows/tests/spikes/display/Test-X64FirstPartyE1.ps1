@@ -138,3 +138,32 @@ foreach ($mutation in @(@{ targetId = 1 }, @{ nameOutputTechnology = 17 }, @{ gd
     if (-not $rejected) { throw 'Accepted an altered independent Q35 proof.' }
 }
 Write-Output 'Independent x64 Q35 witness matching checks passed.'
+
+foreach ($name in 'Invoke-Cleanup', 'Complete-TrialReport') {
+    $definition = $ast.Find({
+        param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
+    }, $false)
+    if (-not $definition) { throw "Missing trial disposition function $name." }
+    . ([scriptblock]::Create($definition.Extent.Text))
+}
+$FirstPartyE1 = $true
+$X64FirstPartyE1 = $true
+$success = $true
+$report = @{
+    ok = $false; phase = 'cleanup'; cleanupErrors = @()
+    exerciseProcessExit = 'verified'; nativeProcessExit = 'verified'
+    frameCapture = @{ configuration = 'removed'; dumpsRemoved = $true }
+    x64Installer = @{ ownsState = $true; cleanupVerified = $true }
+}
+Complete-TrialReport
+if (-not $report.ok -or $report.phase -cne 'complete') { throw 'A verified cleanup did not complete.' }
+foreach ($operation in 'Verify console topology baseline', 'Verify PnP baseline', 'Verify stock boot policy') {
+    $report.cleanupErrors = @()
+    Invoke-Cleanup $operation { throw 'Original state differs.' }
+    Complete-TrialReport
+    if ($report.ok -or $report.phase -cne 'recovery-required' -or $report.cleanupErrors.Count -ne 1) {
+        throw "Restoration failure was not marked for recovery: $operation."
+    }
+}
+Write-Output 'Failed x64 restoration keeps the final disposition recovery-required.'

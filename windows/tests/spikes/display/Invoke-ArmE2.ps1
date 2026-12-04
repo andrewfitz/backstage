@@ -594,6 +594,18 @@ function Invoke-Cleanup([string]$Operation, [scriptblock]$Action) {
     catch { $report.cleanupErrors += "$Operation failed. $($_.ToString())" }
 }
 
+function Complete-TrialReport {
+    $report.ok = $success -and -not $report.cleanupErrors.Count
+    $captureStillOwned = $FirstPartyE1 -and $report.frameCapture.configuration -ne 'not-started' -and
+        ($report.frameCapture.configuration -ne 'removed' -or -not $report.frameCapture.dumpsRemoved)
+    $x64InstallStillOwned = $X64FirstPartyE1 -and $report.x64Installer.ownsState -and
+        -not $report.x64Installer.cleanupVerified
+    $report.phase = if ($report.cleanupErrors.Count -or $report.exerciseProcessExit -eq 'unverified' -or
+        $report.nativeProcessExit -eq 'unverified' -or $captureStillOwned -or $x64InstallStillOwned) {
+        'recovery-required'
+    } else { 'complete' }
+}
+
 function Test-E1BaselineDisplay([object[]]$Paths, [bool]$AllowQ35Vga) {
     if ($Paths.Count -ne 1) { return $false }
     $path = $Paths[0]
@@ -1097,15 +1109,7 @@ try {
                 Invoke-Cleanup 'Remove the restored-state task' { Remove-OwnedTask "$taskPrefix-Restored" }
             }
         }
-        $report.ok = $success -and -not $report.cleanupErrors.Count
-        $captureStillOwned = $FirstPartyE1 -and $report.frameCapture.configuration -ne 'not-started' -and
-            ($report.frameCapture.configuration -ne 'removed' -or -not $report.frameCapture.dumpsRemoved)
-        $x64InstallStillOwned = $X64FirstPartyE1 -and $report.x64Installer.ownsState -and
-            -not $report.x64Installer.cleanupVerified
-        $report.phase = if ($report.exerciseProcessExit -eq 'unverified' -or $report.nativeProcessExit -eq 'unverified' -or
-            $captureStillOwned -or $x64InstallStillOwned) {
-            'recovery-required'
-        } else { 'complete' }
+        Complete-TrialReport
         try { Save-Report }
         finally {
             $label = if ($FirstPartyE1) { 'E1 first-party' } else { 'E2' }
