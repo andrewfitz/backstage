@@ -86,7 +86,7 @@ begin
     Exit;
   for I := 0 to GetArrayLength(Output.StdErr) - 1 do
     Log(Output.StdErr[I]);
-  Log(Format('Backstage machine guard returned %d.', [ExitCode]));
+  Log(Format('BACKSTAGE_SETUP_RESULT %d', [ExitCode]));
   case ExitCode of
     0:
       if not Output.Error and (GetArrayLength(Output.StdOut) = 1) then
@@ -178,7 +178,9 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  if (CurStep = ssDone) and (ExpandConstant('{param:MACHINEPATH|0}') = '1') then
+  if CurStep <> ssDone then
+    Exit;
+  if ExpandConstant('{param:MACHINEPATH|0}') = '1' then
   begin
     PathRegistrationFailed := not ApplyMachinePath(ExpandConstant('{tmp}\') + GuardName, 'register-path');
     if PathRegistrationFailed then
@@ -188,6 +190,8 @@ begin
         MsgBox('Backstage app files installed. Retry setup to finish machine PATH registration.', mbError, MB_OK);
     end;
   end;
+  if not PathRegistrationFailed then
+    Log('BACKSTAGE_SETUP_APPLIED');
 end;
 
 function GetCustomSetupExitCode: Integer;
@@ -213,4 +217,5 @@ begin
     RaiseException('Backstage could not remove its machine guard.');
   RemoveDir(FixedAppDir);
   RegDeleteKeyIfEmpty(HKLM64, AppFilesKey);
+  Log('BACKSTAGE_UNINSTALL_APPLIED');
 end;

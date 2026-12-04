@@ -73,6 +73,13 @@ entry unclaimed. The uninstaller retains its guard if it cannot remove an
 owned PATH entry. These commands require the guard built with machine PATH
 support.
 
+After Inno has exited, the administrative command
+`backstage-install-guard.exe prune-empty-install` can retire guard-only
+state left by an aborted install or a completed uninstall. Run the pinned
+guard from the build staging directory. Cleanup acquires the existing
+machine leases and stops if it encounters app or PATH receipts, other
+machine data, an active daemon, or a nonempty installation directory.
+
 The qualified scope is the app files and their registration. The product
 installer remains gated on Windows edition and backend qualification,
 driver and child-session setup, native qualification of machine PATH registration,

@@ -97,7 +97,7 @@ impl<'a> Key<'a> {
             return Ok(None);
         }
         registry_status(status)?;
-        if !matches!(kind, REG_SZ | REG_EXPAND_SZ) || length < 2 || length % 2 != 0 {
+        if !matches!(kind, REG_SZ | REG_EXPAND_SZ) || length < 2 || !length.is_multiple_of(2) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid registry string type",
@@ -167,13 +167,13 @@ pub fn update(action: Action, install_root: &Path) -> io::Result<bool> {
         ));
     }
     let owner = app_files.read(OWNERSHIP_VALUE)?;
-    if let Some((value, marker_kind)) = &owner {
-        if value != installed || *marker_kind != REG_SZ {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unexpected Backstage PATH owner",
-            ));
-        }
+    if let Some((value, marker_kind)) = &owner
+        && (value != installed || *marker_kind != REG_SZ)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected Backstage PATH owner",
+        ));
     }
     let change = plan(
         action,

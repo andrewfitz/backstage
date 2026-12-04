@@ -8,6 +8,7 @@ fn main() -> std::process::ExitCode {
         (Some("acquire"), 1) => backstage_win::acquire_install_guard().map(|[owner, gate]| {
             println!("BACKSTAGE_LEASE {owner} {gate}");
         }),
+        (Some("prune-empty-install"), 1) => backstage_win::prune_empty_install(),
         (Some("register-path" | "remove-path"), 1 | 3) => {
             let action = if parse(0) == Some("register-path") {
                 MachinePathAction::Register
@@ -26,7 +27,9 @@ fn main() -> std::process::ExitCode {
             }
         }
         _ => {
-            eprintln!("usage: backstage-install-guard acquire|register-path|remove-path");
+            eprintln!(
+                "usage: backstage-install-guard acquire|register-path|remove-path|prune-empty-install"
+            );
             return std::process::ExitCode::from(2);
         }
     };

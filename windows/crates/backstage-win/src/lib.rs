@@ -14,8 +14,8 @@ pub use wgc::try_get_next_frame;
 mod install_guard;
 #[cfg(windows)]
 pub use install_guard::{
-    InstalledMachine, acquire_install_guard, known_folder, update_machine_path,
-    update_machine_path_under_install_guard,
+    InstalledMachine, acquire_install_guard, known_folder, prune_empty_install,
+    update_machine_path, update_machine_path_under_install_guard,
 };
 
 #[cfg(any(windows, test))]

@@ -1,5 +1,6 @@
 mod directory;
 mod process;
+mod prune;
 
 use std::{
     fs::{self, File, OpenOptions},
@@ -80,6 +81,11 @@ pub fn update_machine_path_under_install_guard(
         apply_path(action, &install)
     };
     run().map_err(report_failure)
+}
+
+/// Retire empty guard-only installation state after Inno has exited.
+pub fn prune_empty_install() -> Result<(), (u8, String)> {
+    prune::empty_install().map_err(report_failure)
 }
 
 fn apply_path(action: Action, install: &Path) -> Result<(), Failure> {
