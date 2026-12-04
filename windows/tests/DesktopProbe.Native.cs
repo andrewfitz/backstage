@@ -41,6 +41,28 @@ public static class BackstageDesktopProbe
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool ClientToScreen(IntPtr window, ref Point point);
 
+    [DllImport("user32.dll")]
+    private static extern IntPtr WindowFromPoint(Point point);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetAncestor(IntPtr window, uint flags);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr window);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(IntPtr window);
+
+    public sealed class PixelSample
+    {
+        public string Color { get; set; }
+        public int ScreenX { get; set; }
+        public int ScreenY { get; set; }
+        public bool FixtureVisible { get; set; }
+        public bool FixtureMinimized { get; set; }
+        public bool PointHitsFixture { get; set; }
+    }
+
     public static int QueryChildSessions(out bool enabled)
     {
         return WTSIsChildSessionsEnabled(out enabled) ? 0 : Marshal.GetLastWin32Error();
@@ -74,7 +96,7 @@ public static class BackstageDesktopProbe
         }
     }
 
-    public static string ScreenPixel(IntPtr window, int clientX, int clientY)
+    public static PixelSample ObserveScreenPixel(IntPtr window, int clientX, int clientY)
     {
         var point = new Point { X = clientX, Y = clientY };
         if (!ClientToScreen(window, ref point))
@@ -86,7 +108,17 @@ public static class BackstageDesktopProbe
                 graphics.CopyFromScreen(point.X, point.Y, 0, 0, bitmap.Size);
 
             Color color = bitmap.GetPixel(0, 0);
-            return String.Format("{0:X2}{1:X2}{2:X2}", color.R, color.G, color.B);
+            const uint RootAncestor = 2;
+            IntPtr hit = WindowFromPoint(point);
+            return new PixelSample
+            {
+                Color = String.Format("{0:X2}{1:X2}{2:X2}", color.R, color.G, color.B),
+                ScreenX = point.X,
+                ScreenY = point.Y,
+                FixtureVisible = IsWindowVisible(window),
+                FixtureMinimized = IsIconic(window),
+                PointHitsFixture = hit != IntPtr.Zero && GetAncestor(hit, RootAncestor) == window
+            };
         }
     }
 }

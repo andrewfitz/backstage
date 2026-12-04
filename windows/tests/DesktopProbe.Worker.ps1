@@ -54,6 +54,18 @@ function Add-Evidence([string]$Name, [scriptblock]$Test) {
     }
 }
 
+function Confirm-FixturePixel([IntPtr]$Window, [string]$Name, [string]$Expected, [string]$Description) {
+    if (-not $result.Contains('pixelCapture')) { $result.pixelCapture = [ordered]@{} }
+    $capture = [ordered]@{ expected = $Expected; attempts = 0; lastSample = $null }
+    $result.pixelCapture[$Name] = $capture
+    $null = Wait-Evidence {
+        $capture.attempts++
+        $capture.lastSample = [BackstageDesktopProbe]::ObserveScreenPixel($Window, 24, 24)
+        $capture.lastSample.Color -ceq $Expected
+    } $Description
+    $Expected
+}
+
 function Find-Control($Root, [string]$Name, $ControlType) {
     $condition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, $Name)
     if ($ControlType) {
@@ -178,8 +190,7 @@ function Invoke-FixtureWalk {
         Write-WorkerStage 'fixture-walk'
         Add-Evidence 'initial-pixels' {
             $null = Wait-Evidence { Find-Control $mainWindow 'Count: 0' } 'the initial counter'
-            $null = Wait-Evidence { [BackstageDesktopProbe]::ScreenPixel($windowHandle, 24, 24) -eq 'EA34B9' } 'the first reserved colour'
-            'EA34B9'
+            Confirm-FixturePixel $windowHandle 'initial' 'EA34B9' 'the first reserved colour'
         }
         Add-Evidence 'invoke-button' {
             (Get-ControlPattern $mainWindow 'Increment' $invoke).Invoke()
@@ -187,8 +198,7 @@ function Invoke-FixtureWalk {
             1
         }
         Add-Evidence 'changed-pixels' {
-            $null = Wait-Evidence { [BackstageDesktopProbe]::ScreenPixel($windowHandle, 24, 24) -eq '24C78F' } 'the second reserved colour'
-            '24C78F'
+            Confirm-FixturePixel $windowHandle 'changed' '24C78F' 'the second reserved colour'
         }
         Add-Evidence 'set-text' {
             $value = Get-ControlPattern $mainWindow 'Fixture text' ([Windows.Automation.ValuePattern]::Pattern)
