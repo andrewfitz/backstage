@@ -267,7 +267,11 @@ internal sealed partial class LimitedNativeViewer
                 case "{\"event\":\"cloaked_frame_proof\",\"result\":\"cloaked_wgc_pixels_unverified\"}":
                     ChildSessionProbe.Trace("e5_cloaked_wgc_pixels_unverified", null); break;
 #endif
+#if BACKSTAGE_E5_CLOAK_PROOF
+                case "{\"event\":\"cloaked_frame_proof\",\"result\":\"startup_refused\"}":
+#else
                 case "{\"event\":\"visible_frame_proof\",\"result\":\"startup_refused\"}":
+#endif
                     ChildSessionProbe.Trace("e5_paint_capture_startup_refused", null); break;
                 case "{\"event\":\"visible_frame_proof\",\"result\":\"transport_failed\"}":
                     ChildSessionProbe.Trace("e5_paint_capture_transport_failed", null); break;

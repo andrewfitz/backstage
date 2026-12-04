@@ -24,6 +24,14 @@ extern "C" std::uint32_t backstage_e5_wgc_sample(const WgcRequest* request, std:
 
 namespace {
 
+// Stable stage codes carried by the held process exit alongside startup_refused.
+enum class StartupExit : int {
+    verified = 0, challenge = 60, transport = 61, pipe_type = 62, fixture = 63, region = 64,
+    viewer_process = 65, control = 66, root = 67, client_dimensions = 68, client_mapping = 69,
+    monitor_bounds = 70, sample_hit = 71, wgc_target = 72, arguments = 73, dpi_context = 74,
+    fixture_image = 75, child_logon = 76
+};
+
 struct Fixture {
     HANDLE process;
     DWORD pid;
@@ -48,28 +56,30 @@ bool exact_child(const Fixture& fixture) {
     return exact;
 }
 
-bool exact_fixture_process(const Fixture& fixture) {
+StartupExit check_fixture(const Fixture& fixture) {
     DWORD session = 0;
     FILETIME created{}, exit{}, kernel{}, user{};
     if (fixture.pid == 0 || fixture.created == 0 || GetProcessId(fixture.process) != fixture.pid ||
         WaitForSingleObject(fixture.process, 0) != WAIT_TIMEOUT ||
         !GetProcessTimes(fixture.process, &created, &exit, &kernel, &user) ||
         !ProcessIdToSessionId(fixture.pid, &session) || session != fixture.session)
-        return false;
+        return StartupExit::fixture;
     const auto start = (static_cast<std::uint64_t>(created.dwHighDateTime) << 32) | created.dwLowDateTime;
-    if (start != fixture.created) return false;
+    if (start != fixture.created) return StartupExit::fixture;
 
     wchar_t expected[32768]{}, observed[32768]{};
     constexpr wchar_t fixtureName[] = L"E5ChildPaintFixture.exe";
     const DWORD ownLength = GetModuleFileNameW(nullptr, expected, static_cast<DWORD>(std::size(expected)));
-    if (ownLength == 0 || ownLength >= std::size(expected)) return false;
+    if (ownLength == 0 || ownLength >= std::size(expected)) return StartupExit::fixture_image;
     wchar_t* basename = std::wcsrchr(expected, L'\\');
     if (!basename || static_cast<std::size_t>(basename + 1 - expected) + std::size(fixtureName) > std::size(expected))
-        return false;
+        return StartupExit::fixture_image;
     std::wmemcpy(basename + 1, fixtureName, std::size(fixtureName));
     DWORD observedLength = static_cast<DWORD>(std::size(observed));
-    return QueryFullProcessImageNameW(fixture.process, 0, observed, &observedLength) &&
-           _wcsicmp(expected, observed) == 0 && exact_child(fixture);
+    if (!QueryFullProcessImageNameW(fixture.process, 0, observed, &observedLength) ||
+        _wcsicmp(expected, observed) != 0)
+        return StartupExit::fixture_image;
+    return exact_child(fixture) ? StartupExit::verified : StartupExit::child_logon;
 }
 
 
@@ -116,12 +126,6 @@ bool duplex_byte(HANDLE pipe, HANDLE fixture, char& value, bool writing, ULONGLO
     return true;
 }
 
-// These bounded exit codes accompany startup_refused in the supervisor log.
-enum class StartupExit : int {
-    verified = 0, challenge = 60, transport, pipe_type, fixture, region,
-    viewer_process, control, root, client_dimensions, client_mapping, monitor_bounds, sample_hit, wgc_target
-};
-
 class ViewerTransport final : public e5_proof::Transport {
 public:
     ViewerTransport(e5_capture::Target target, e5_capture::Region region, Fixture fixture, HANDLE commands, HANDLE replies,
@@ -141,7 +145,7 @@ public:
 
     bool send(char command) override {
         DWORD written = 0;
-        return exact_fixture_process(fixture_) && (duplex_ ? duplex_peer() && duplex_byte(commands_, fixture_.process, command, true, deadline_)
+        return check_fixture(fixture_) == StartupExit::verified && (duplex_ ? duplex_peer() && duplex_byte(commands_, fixture_.process, command, true, deadline_)
             : WriteFile(commands_, &command, 1, &written, nullptr) && written == 1);
     }
 
@@ -227,7 +231,8 @@ private:
         if (duplex_ ? !duplex_peer() : commands_ == replies_) return StartupExit::transport;
         if (GetFileType(commands_) != FILE_TYPE_PIPE || GetFileType(replies_) != FILE_TYPE_PIPE)
             return StartupExit::pipe_type;
-        if (!exact_fixture_process(fixture_)) return StartupExit::fixture;
+        const auto fixtureStatus = check_fixture(fixture_);
+        if (fixtureStatus != StartupExit::verified) return fixtureStatus;
 #ifdef BACKSTAGE_E5_CLOAK_PROOF
         const auto request = wgc_request();
         return duplex_ && backstage_e5_wgc_target_ready(&request) == 1
@@ -293,6 +298,20 @@ const char* result_name(e5_proof::Result result) {
     return "unknown";
 }
 
+void report_result(const char* result) {
+#ifdef BACKSTAGE_E5_CLOAK_PROOF
+    constexpr char event[] = "cloaked_frame_proof";
+#else
+    constexpr char event[] = "visible_frame_proof";
+#endif
+    std::printf("{\"event\":\"%s\",\"result\":\"%s\"}\n", event, result);
+}
+
+int report_startup_refusal(StartupExit stage) {
+    report_result(result_name(e5_proof::Result::refused));
+    return static_cast<int>(stage);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -301,7 +320,8 @@ int main(int argc, char** argv) {
     Fixture fixture{};
     std::uintptr_t viewerProcess = 0, viewerWindow = 0, fixtureProcess = 0, commands = 0, replies = 0;
 #ifdef BACKSTAGE_E5_CLOAK_PROOF
-    if (argc != 20 || std::string_view(argv[18]) != "--verified-duplex-cloaked") return EXIT_FAILURE;
+    if (argc != 20 || std::string_view(argv[18]) != "--verified-duplex-cloaked")
+        return report_startup_refusal(StartupExit::arguments);
     const bool duplex = true;
 #else
     const bool duplex = argc == 20 && std::string_view(argv[18]) == "--verified-duplex";
@@ -315,8 +335,10 @@ int main(int argc, char** argv) {
         !parse(argv[15], fixture.session) || !parse(argv[16], fixture.logon) ||
         !parse(argv[17], commands) || (!duplex && !parse(argv[18], replies)) ||
         viewerProcess == 0 || viewerWindow == 0 || target.windowThread == 0 || fixtureProcess == 0 ||
-        commands == 0 || (!duplex && replies == 0) || !SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
-        return EXIT_FAILURE;
+        commands == 0 || (!duplex && replies == 0))
+        return report_startup_refusal(StartupExit::arguments);
+    if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
+        return report_startup_refusal(StartupExit::dpi_context);
     target.process = reinterpret_cast<HANDLE>(viewerProcess);
     target.window = reinterpret_cast<HWND>(viewerWindow);
     fixture.process = reinterpret_cast<HANDLE>(fixtureProcess);
@@ -324,12 +346,11 @@ int main(int argc, char** argv) {
                               reinterpret_cast<HANDLE>(duplex ? commands : replies), duplex);
     e5_proof::Runner runner;
     const auto result = runner.run(transport, argv[19]);
+    if (result == e5_proof::Result::refused) return report_startup_refusal(transport.startup_exit());
 #ifdef BACKSTAGE_E5_CLOAK_PROOF
-    const char* outcome = result == e5_proof::Result::capture_failed ? transport.wgc_error() : result_name(result);
-    std::printf("{\"event\":\"cloaked_frame_proof\",\"result\":\"%s\"}\n", outcome);
+    report_result(result == e5_proof::Result::capture_failed ? transport.wgc_error() : result_name(result));
 #else
-    std::printf("{\"event\":\"visible_frame_proof\",\"result\":\"%s\"}\n", result_name(result));
+    report_result(result_name(result));
 #endif
-    if (result == e5_proof::Result::refused) return static_cast<int>(transport.startup_exit());
     return result == e5_proof::Result::captured ? EXIT_SUCCESS : EXIT_FAILURE;
 }
