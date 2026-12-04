@@ -39,6 +39,7 @@ struct Request {
 }
 
 enum Operation {
+    Arm,
     Guard,
     Release,
 }
@@ -80,6 +81,7 @@ impl AudioAdapter {
                 let mut last_error = None;
                 loop {
                     if Instant::now() >= next_recovery {
+                        audio.retire_exited();
                         let error = audio
                             .recover_pending(RECOVERY_BATCH)
                             .err()
@@ -172,9 +174,21 @@ impl Request {
                 created_at: identity.birth,
             };
             if !authorized(process) {
+                if matches!(self.operation, Operation::Arm) {
+                    return Err(BackendError::new(
+                        "the suspended WASAPI process is no longer authorized",
+                    ));
+                }
                 continue;
             }
             match self.operation {
+                Operation::Arm => {
+                    if !audio.arm(process, authorized).map_err(audio_error)? {
+                        return Err(BackendError::new(
+                            "could not arm WASAPI for the exact suspended process",
+                        ));
+                    }
+                }
                 Operation::Guard => {
                     audio.guard(process, authorized).map_err(audio_error)?;
                 }
@@ -216,6 +230,12 @@ impl Attachment {
 }
 
 impl ManagedAudio for Attachment {
+    fn arm(&mut self, owner: ProcessIdentity) -> BackendResult<()> {
+        self.tracked.insert(owner);
+        self.adapter
+            .request(Operation::Arm, vec![owner], &self.scope.authority)
+    }
+
     fn update(&mut self, members: &[ProcessIdentity]) -> BackendResult<()> {
         self.members.clear();
         self.members.extend_from_slice(members);

@@ -29,7 +29,7 @@ use backstage_core::{
 };
 use backstage_launch::{
     AppOwnership, Eligibility, Hook, LaunchError, LaunchOptions, ManagedProcess, Monitor,
-    ReleaseEffects, Target, Window, classify, launch_display_guarded, resolve,
+    ReleaseEffects, Target, Window, classify, launch_display_with_startup, resolve,
 };
 use serde_json::{Value, json};
 
@@ -88,6 +88,7 @@ pub trait DisplayHost: Send + Sync {
 }
 
 pub trait ManagedAudio: ReleaseEffects + Send {
+    fn arm(&mut self, owner: ProcessIdentity) -> BackendResult<()>;
     fn update(&mut self, members: &[ProcessIdentity]) -> BackendResult<()>;
 }
 
@@ -646,19 +647,40 @@ impl Backend for DisplayBackend {
             }
             cancellation.check().map_err(guard_error)
         };
-        let process =
-            launch_display_guarded(&target, &options, monitor, self.hook.as_deref(), &verify)
-                .map_err(launch_error)?;
+        let (process, mut audio) = launch_display_with_startup(
+            &target,
+            &options,
+            monitor,
+            self.hook.as_deref(),
+            &verify,
+            |identity, ownership| {
+                if !self.host.audio_available() {
+                    return Ok(None);
+                }
+                let id = ProcessIdentity {
+                    pid: identity.pid,
+                    birth: identity.created_at,
+                };
+                let mut attachment = AudioAttachment::attach(self.host.as_ref(), id, ownership)
+                    .map_err(|error| LaunchError::Invalid(error.error))?;
+                attachment
+                    .arm_startup(id)
+                    .map_err(|error| LaunchError::Invalid(error.error))?;
+                Ok(Some(attachment))
+            },
+        )
+        .map_err(launch_error)?;
         cancellation.check()?;
         let pid = process.pid();
         let birth = process.birth();
         let id = ProcessIdentity { pid, birth };
         let windows = window_summaries(&process.windows().map_err(launch_error)?, Some(monitor));
-        let mut audio = if self.host.audio_available() {
-            Some(self.attach_audio(id, process.ownership())?)
-        } else {
-            None
-        };
+        if let Some(attachment) = audio.as_mut()
+            && let Err(failure) = attachment.updater().refresh()
+        {
+            attachment.release().map_err(launch_error)?;
+            return Err(failure);
+        }
         let name = executable
             .file_stem()
             .unwrap_or(executable.as_os_str())

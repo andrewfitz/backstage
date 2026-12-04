@@ -287,6 +287,21 @@ pub fn launch_display_guarded(
     hook: Option<&dyn Hook>,
     verify: &dyn Fn() -> Result<(), LaunchError>,
 ) -> Result<ManagedProcess, LaunchError> {
+    let (process, ()) =
+        launch_display_with_startup(target, options, monitor, hook, verify, |_, _| Ok(()))?;
+    Ok(process)
+}
+
+/// Prepare effects for the exact suspended job member before any of its
+/// application code runs. The same ownership scope follows the returned job.
+pub fn launch_display_with_startup<T>(
+    target: &Target,
+    options: &LaunchOptions,
+    monitor: Monitor,
+    hook: Option<&dyn Hook>,
+    verify: &dyn Fn() -> Result<(), LaunchError>,
+    prepare: impl FnOnce(ProcessIdentity, AppOwnership) -> Result<T, LaunchError>,
+) -> Result<(ManagedProcess, T), LaunchError> {
     verify()?;
     let Target::Executable(executable) = target else {
         return Err(LaunchError::Refused(
@@ -385,12 +400,21 @@ pub fn launch_display_guarded(
             "the hidden monitor changed before launch",
         ));
     }
-    resume_after_verification(verify, || {
-        if unsafe { ResumeThread(thread.raw()) } != 1 {
-            return Err(system("resume launch process"));
-        }
-        Ok(())
-    })?;
+    let ownership_lifetime = Arc::new(());
+    let startup = crate::prepare_before_resume(
+        verify,
+        || {
+            let ownership =
+                AppOwnership::job(Arc::downgrade(&job), Arc::downgrade(&ownership_lifetime));
+            prepare(identity, ownership)
+        },
+        || {
+            if unsafe { ResumeThread(thread.raw()) } != 1 {
+                return Err(system("resume launch process"));
+            }
+            Ok(())
+        },
+    )?;
     let hook_ready = if let Some(hook) = hooked.as_mut() {
         wait_for_hook(hook.as_mut(), &|| {
             tracker.place_startup(&job, options.taskbar, false, verify)
@@ -442,15 +466,18 @@ pub fn launch_display_guarded(
     unpublished.committed = true;
     drop(unpublished);
     permit_reveal.store(true, Ordering::Release);
-    Ok(ManagedProcess {
-        identity,
-        _process: process,
-        job: Some(job),
-        ownership_lifetime: Some(Arc::new(())),
-        tracker,
-        hooked,
-        hook_ready,
-    })
+    Ok((
+        ManagedProcess {
+            identity,
+            _process: process,
+            job: Some(job),
+            ownership_lifetime: Some(ownership_lifetime),
+            tracker,
+            hooked,
+            hook_ready,
+        },
+        startup,
+    ))
 }
 
 struct SuspendedProcess {

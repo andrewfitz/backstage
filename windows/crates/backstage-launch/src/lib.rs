@@ -9,8 +9,8 @@ mod native;
 #[cfg(windows)]
 pub use native::{
     AdoptedWindow, AppOwnership, CooperativeHook, IsolatedProcess, ManagedProcess, WindowRestore,
-    foreground_window, launch_display, launch_display_guarded, launch_isolated_guarded,
-    order_windows, process_image, process_is_elevated, user_environment,
+    foreground_window, launch_display, launch_display_guarded, launch_display_with_startup,
+    launch_isolated_guarded, order_windows, process_image, process_is_elevated, user_environment,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +62,96 @@ impl fmt::Display for LaunchError {
 }
 
 impl std::error::Error for LaunchError {}
+
+#[cfg(any(windows, test))]
+fn prepare_before_resume<T>(
+    verify: &dyn Fn() -> Result<(), LaunchError>,
+    prepare: impl FnOnce() -> Result<T, LaunchError>,
+    resume: impl FnOnce() -> Result<(), LaunchError>,
+) -> Result<T, LaunchError> {
+    verify()?;
+    let prepared = prepare()?;
+    verify()?;
+    resume()?;
+    Ok(prepared)
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn suspended_launch_prepares_effects_before_resuming() {
+        let order = RefCell::new(Vec::new());
+        let effect = prepare_before_resume(
+            &|| {
+                order.borrow_mut().push("verify");
+                Ok(())
+            },
+            || {
+                order.borrow_mut().push("arm audio");
+                Ok("armed attachment")
+            },
+            || {
+                order.borrow_mut().push("resume");
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(effect, "armed attachment");
+        assert_eq!(*order.borrow(), ["verify", "arm audio", "verify", "resume"]);
+    }
+
+    #[test]
+    fn refused_or_revoked_startup_never_resumes() {
+        for revoke_after_arming in [false, true] {
+            let revoked = Cell::new(false);
+            let result = prepare_before_resume(
+                &|| {
+                    if revoked.get() {
+                        return Err(LaunchError::Refused("launch cancelled"));
+                    }
+                    Ok(())
+                },
+                || {
+                    if !revoke_after_arming {
+                        return Err(LaunchError::Refused("audio subscription failed"));
+                    }
+                    revoked.set(true);
+                    Ok(())
+                },
+                || panic!("invalid startup resumed the process"),
+            );
+            let reason = if revoke_after_arming {
+                "launch cancelled"
+            } else {
+                "audio subscription failed"
+            };
+            assert!(matches!(result, Err(LaunchError::Refused(error)) if error == reason));
+        }
+    }
+
+    #[test]
+    fn failed_resume_drops_startup_effect_before_returning() {
+        struct Attachment<'a>(&'a Cell<bool>);
+
+        impl Drop for Attachment<'_> {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+
+        let dropped = Cell::new(false);
+        let result = prepare_before_resume(
+            &|| Ok(()),
+            || Ok(Attachment(&dropped)),
+            || Err(LaunchError::Refused("resume failed")),
+        );
+        assert!(matches!(result, Err(LaunchError::Refused("resume failed"))));
+        assert!(dropped.get());
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Monitor {

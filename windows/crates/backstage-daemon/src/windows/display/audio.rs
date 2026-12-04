@@ -222,6 +222,15 @@ impl AudioAttachment {
             managed: Arc::downgrade(&self.managed),
         }
     }
+
+    pub(super) fn arm_startup(&mut self, owner: ProcessIdentity) -> BackendResult<()> {
+        if !self.scope.permits(Phase::Attached) || !self.scope.admit_mute(owner)? {
+            return Err(BackendError::new(
+                "the suspended process does not belong to the audio scope",
+            ));
+        }
+        self.managed.lock().map_err(lock_error)?.arm(owner)
+    }
 }
 
 impl AudioUpdater {

@@ -274,14 +274,14 @@ impl Endpoint {
         process: ProcessIdentity,
         sender: &SyncSender<NotificationItem>,
         lost: &Arc<AtomicBool>,
-    ) -> Result<()> {
-        if self.registrations.contains_key(&process.pid) {
-            return Ok(());
+    ) -> Result<bool> {
+        if let Some(registration) = self.registrations.get(&process.pid) {
+            return Ok(registration.creator.identity == process && registration.creator.is_alive());
         }
         // Hold the verified process object before subscribing. Windows cannot
         // recycle its PID while this handle (also carried by queued events) is open.
         let Some(creator) = Process::verify(process).map(Arc::new) else {
-            return Ok(());
+            return Ok(false);
         };
         let callback = Notification {
             endpoint: id.to_owned(),
@@ -301,7 +301,7 @@ impl Endpoint {
         let existing = unsafe { self.manager.GetSessionEnumerator()? };
         unsafe { existing.GetCount()? };
         self.registrations.insert(process.pid, registration);
-        Ok(())
+        Ok(true)
     }
 
     fn remember(&mut self, item: NotificationItem) -> Result<()> {
@@ -413,6 +413,47 @@ impl Audio {
         })
     }
 
+    /// Retire subscriptions after an exact process exits, even if a
+    /// failed startup left no mute journal and no app to refresh.
+    pub fn retire_exited(&mut self) {
+        self.drain_notifications();
+        for endpoint in self.endpoints.values_mut() {
+            endpoint
+                .registrations
+                .retain(|_, registration| registration.creator.is_alive());
+            endpoint
+                .sessions
+                .retain(|_, session| session.creator.is_alive());
+        }
+    }
+
+    /// Subscribe the exact suspended process on every currently active
+    /// render endpoint. This stage makes no session setting changes.
+    pub fn arm(
+        &mut self,
+        process: ProcessIdentity,
+        authority: impl Fn(ProcessIdentity) -> bool,
+    ) -> Result<bool> {
+        if !authority(process) {
+            return Ok(false);
+        }
+        let armed = (|| {
+            self.refresh()?;
+            for (id, endpoint) in &mut self.endpoints {
+                if !authority(process)
+                    || !endpoint.subscribe(id, process, &self.sender, &self.lost)?
+                {
+                    return Ok(false);
+                }
+            }
+            Ok(authority(process))
+        })();
+        if !matches!(armed, Ok(true)) {
+            self.unregister(process);
+        }
+        armed
+    }
+
     /// Enumerate active endpoints, consume session notifications, and apply
     /// session mute to the exact live process when authorized. The first call
     /// pins the process and subscribes before future session creation. Sessions
@@ -476,15 +517,7 @@ impl Audio {
         let mut report = RestoreReport::default();
         if let Some(process) = process {
             self.drain_notifications();
-            for endpoint in self.endpoints.values_mut() {
-                if endpoint
-                    .registrations
-                    .get(&process.pid)
-                    .is_some_and(|registration| registration.creator.identity == process)
-                {
-                    endpoint.registrations.remove(&process.pid);
-                }
-            }
+            self.unregister(process);
         }
         let entries = self
             .journal
@@ -580,14 +613,23 @@ impl Audio {
         }
         self.endpoints.retain(|id, _| seen.contains(id));
 
-        self.drain_notifications();
+        self.retire_exited();
         for endpoint in self.endpoints.values_mut() {
-            endpoint
-                .registrations
-                .retain(|_, registration| registration.creator.is_alive());
             endpoint.sessions.retain(|_, session| session.is_current());
         }
         Ok(())
+    }
+
+    fn unregister(&mut self, process: ProcessIdentity) {
+        for endpoint in self.endpoints.values_mut() {
+            if endpoint
+                .registrations
+                .get(&process.pid)
+                .is_some_and(|registration| registration.creator.identity == process)
+            {
+                endpoint.registrations.remove(&process.pid);
+            }
+        }
     }
 
     fn drain_notifications(&mut self) {
