@@ -146,7 +146,7 @@ function Invoke-FixtureWalk {
     }
 
     $launcher = Join-Path $PSScriptRoot '..\fixtures\winforms\Run-Fixture.ps1'
-    $arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -STA -ExecutionPolicy RemoteSigned ' +
+    $arguments = '-NoProfile -NonInteractive -STA -ExecutionPolicy RemoteSigned ' +
         "-File `"$launcher`" -RunId $RunId -OwnerProcessId $PID"
     if ($preparedFixture) {
         $arguments += " -PreparedAssemblyPath `"$($preparedFixture.path)`" -PreparedAssemblySha256 $($preparedFixture.sha256)"
@@ -169,7 +169,10 @@ function Invoke-FixtureWalk {
     try {
         try {
             if ([Diagnostics.Stopwatch]::GetTimestamp() -ge $startupDeadline) { throw 'The task deadline left no time to launch the fixture.' }
-            $fixture = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList $arguments -WindowStyle Hidden -PassThru
+            $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'powershell.exe'), $arguments)
+            $start.UseShellExecute = $false
+            $start.CreateNoWindow = $true
+            $fixture = [Diagnostics.Process]::Start($start)
             $startup.processId = $fixture.Id
             Write-WorkerStage 'fixture-startup'
             $mainWindow = Wait-Evidence {
