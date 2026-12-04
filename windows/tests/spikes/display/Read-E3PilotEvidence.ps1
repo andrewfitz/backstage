@@ -3,12 +3,27 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$RunDirectory,
-    [Parameter(Mandatory)][ValidateSet('Ready', 'Status', 'Joined', 'Diagnostic')][string]$Mode,
-    [Parameter(Mandatory)][ValidateSet('baseline', 'guarded-smoke')][string]$Phase,
-    [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{32}$')][string]$OperatorNonce
+    [Parameter(Mandatory)][ValidateSet('Ready', 'Status', 'Joined', 'Diagnostic', 'Manifest', 'Chunk')][string]$Mode,
+    [Parameter(Mandatory)][ValidateSet('baseline', 'guarded-smoke', 'guarded')][string]$Phase,
+    [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{32}$')][string]$OperatorNonce,
+    [string]$Role,
+    [long]$Offset,
+    [string]$ManifestSha256
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+$chunkBytes = 256KB
+if (($Phase -ceq 'guarded' -and $Mode -cin 'Joined', 'Diagnostic') -or
+    ($Phase -cne 'guarded' -and $Mode -cin 'Manifest', 'Chunk')) {
+    throw 'Use the guarded manifest and chunk modes only for complete full cursor evidence.'
+}
+if ($Mode -ceq 'Chunk') {
+    if (!$Role -or $ManifestSha256 -cnotmatch '^[0-9a-f]{64}$' -or !$PSBoundParameters.ContainsKey('Offset') -or
+        $Offset -lt 0 -or $Offset % $chunkBytes) { throw 'Expected a pinned manifest and an aligned chunk offset.' }
+} elseif ($PSBoundParameters.ContainsKey('Role') -or $PSBoundParameters.ContainsKey('Offset') -or
+    $PSBoundParameters.ContainsKey('ManifestSha256')) {
+    throw 'Chunk parameters require Chunk mode.'
+}
 $run = [IO.DirectoryInfo]::new($RunDirectory)
 if ($run.Parent.FullName -ine [Environment]::GetFolderPath('ProgramFiles') -or
     $run.Name -cnotmatch '^Backstage-E2-e3-pilot-[a-z0-9-]{1,48}$') {
@@ -77,11 +92,22 @@ public static class E3PilotCopyout {
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool GetFileInformationByHandle(SafeFileHandle file, out FileInfo info);
 
-    public static string FinalPath(SafeFileHandle file) {
+    private static FileInfo RegularFile(SafeFileHandle file) {
         FileInfo info;
         if (!GetFileInformationByHandle(file, out info)) throw new Win32Exception();
         if (info.Links != 1 || (info.Attributes & (0x10 | 0x400)) != 0)
             throw new InvalidOperationException("Expected a single-link regular pilot file.");
+        return info;
+    }
+
+    public static string Identity(SafeFileHandle file) {
+        FileInfo info = RegularFile(file);
+        return String.Join(":", new uint[] { info.Volume, info.IndexHigh, info.IndexLow, info.SizeHigh, info.SizeLow,
+            unchecked((uint)info.Written.dwHighDateTime), unchecked((uint)info.Written.dwLowDateTime) });
+    }
+
+    public static string FinalPath(SafeFileHandle file) {
+        RegularFile(file);
         var path = new StringBuilder(32768);
         uint length = GetFinalPathNameByHandle(file, path, (uint)path.Capacity, 0);
         if (length == 0 || length >= path.Capacity) throw new Win32Exception();
@@ -119,12 +145,134 @@ function Read-Json([byte[]]$Bytes) {
     return [Text.Encoding]::UTF8.GetString($Bytes).TrimStart([char]0xfeff) | ConvertFrom-Json
 }
 
+function Get-CopyoutSha256([byte[]]$Bytes) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($sha.ComputeHash($Bytes)).Replace('-', '').ToLowerInvariant() }
+    finally { $sha.Dispose() }
+}
+
+function Read-GuardedChunk([string]$Relative, [long]$Size, [long]$Start, [int]$Count) {
+    $file = [IO.FileInfo]::new((Join-Path $run.FullName $Relative))
+    Assert-RegularPath $file
+    $stream = [IO.File]::Open($file.FullName, 'Open', 'Read', 'Read')
+    try {
+        $handle = $stream.SafeFileHandle
+        $finalPath = '\\?\' + $file.FullName
+        $identity = [E3PilotCopyout]::Identity($handle)
+        if ([E3PilotCopyout]::FinalPath($handle) -ine $finalPath -or $stream.Length -ne $Size) {
+            throw 'Guarded evidence file path or declared length changed.'
+        }
+        $data = [byte[]]::new($Count)
+        [void]$stream.Seek($Start, 'Begin')
+        $used = 0
+        while ($used -lt $Count) {
+            $read = $stream.Read($data, $used, $Count - $used)
+            if (!$read) { throw 'Guarded evidence ended before the requested chunk.' }
+            $used += $read
+        }
+        Assert-RegularPath ([IO.FileInfo]::new($file.FullName))
+        if ([E3PilotCopyout]::Identity($handle) -cne $identity -or
+            [E3PilotCopyout]::FinalPath($handle) -ine $finalPath -or $stream.Length -ne $Size) {
+            throw 'Guarded evidence file changed while reading the chunk.'
+        }
+        return ,$data
+    } finally { $stream.Dispose() }
+}
+
+function Write-GuardedEvidence([byte[]]$ReportBytes, $Report) {
+    $joined = $Report.console.Exercise
+    $cursor = $joined.e3Cursor
+    $measurement = $cursor.measurement
+    if ($Report.phase -cne 'complete' -or $Report.ok -isnot [bool] -or !$Report.ok -or
+        $Report.exerciseProcessExit -cne 'verified' -or $Report.nativeProcessExit -cne 'verified' -or
+        @($Report.cleanupErrors).Count -or $Report.runId -cnotmatch '^[0-9a-f]{32}$' -or
+        $joined.e3PilotRecoveryRequired -isnot [bool] -or $joined.e3PilotRecoveryRequired -or
+        $joined.childrenJoined -isnot [bool] -or !$joined.childrenJoined -or $Report.consoleTaskExit.Exercise -ne 0x2E21 -or
+        $cursor.mode -cne 'cursor-repeat-guarded' -or $cursor.operatorNonce -cne $OperatorNonce -or
+        $measurement.cursorRepeatComplete -isnot [bool] -or !$measurement.cursorRepeatComplete -or
+        $measurement.leaseRestored -isnot [bool] -or !$measurement.leaseRestored -or
+        $measurement.allChildrenJoined -isnot [bool] -or !$measurement.allChildrenJoined -or
+        $measurement.identity.phase -cne 'guarded' -or $measurement.identity.trials -ne 10000 -or
+        $measurement.identity.runNonce -cnotmatch '^[0-9a-f]{32}$') {
+        throw 'Full cursor evidence requires a successful protected console join and verified teardown.'
+    }
+
+    $resultBytes = Read-Exact ($prefix + 'result.json') 64KB
+    if ((Get-CopyoutSha256 $resultBytes) -cne $cursor.resultSha256) { throw 'Full cursor signed result changed after console join.' }
+    $readyBytes = Read-Exact ($prefix + 'loopback-ready.json') 8KB
+    $ready = Read-Json $readyBytes
+    if ($ready.operatorNonce -cne $OperatorNonce -or $ready.port -ne 54233 -or
+        $ready.identity.phase -cne 'guarded' -or $ready.identity.trials -ne 10000 -or
+        $ready.identity.runNonce -cne $measurement.identity.runNonce -or
+        $ready.signature -cnotmatch '^[0-9a-f]{64}$') { throw 'Full cursor readiness changed after console join.' }
+
+    $metadata = [ordered]@{ 'protected-result.json' = $ReportBytes; 'result.json' = $resultBytes; 'loopback-ready.json' = $readyBytes }
+    $files = [ordered]@{}
+    foreach ($name in $metadata.Keys) {
+        $bytes = $metadata[$name]
+        $files[$name] = [ordered]@{ role = $name; size = $bytes.Length; records = $null; sha256 = Get-CopyoutSha256 $bytes }
+    }
+    $limits = [ordered]@{
+        'loopback-wire.jsonl' = @(64MB, 40004); 'control.jsonl' = @(28MB, 30006)
+        'observer.jsonl' = @(20MB, 20002); 'events.jsonl' = @(10MB, 65536); 'sink.jsonl' = @(4MB, 65536)
+        'control.stderr.txt' = @(256KB, 0); 'observer.stderr.txt' = @(256KB, 0)
+        'events.stderr.txt' = @(256KB, 0); 'sink.stderr.txt' = @(256KB, 0)
+    }
+    $streamNames = @($measurement.streams.PSObject.Properties.Name)
+    if ($streamNames.Count -ne $limits.Count -or @($streamNames | Where-Object { $_ -cnotin $limits.Keys }).Count) {
+        throw 'Unexpected full cursor native stream inventory.'
+    }
+    $total = 0L
+    foreach ($name in $limits.Keys) {
+        $item = $measurement.streams.PSObject.Properties[$name].Value
+        $countCap = $limits[$name][1]
+        if ($item.bytes -isnot [int] -and $item.bytes -isnot [long] -or
+            $item.bytes -lt 0 -or $item.bytes -gt $limits[$name][0] -or $item.sha256 -cnotmatch '^[0-9a-f]{64}$' -or
+            (!$countCap -and $null -ne $item.records) -or ($countCap -and
+                (($item.records -isnot [int] -and $item.records -isnot [long]) -or $item.bytes -le 0 -or
+                    $item.records -lt 2 -or $item.records -gt $countCap)) -or
+            ($name -ceq 'loopback-wire.jsonl' -and ($item.records -ne 40004 -or $item.sha256 -cne $measurement.transcriptSha256))) {
+            throw "Invalid full cursor metadata for $name."
+        }
+        if (!$item.bytes -and $item.sha256 -cne (Get-CopyoutSha256 ([byte[]]::new(0)))) { throw "Invalid empty stream hash for $name." }
+        $total += [long]$item.bytes
+        if ($total -gt 128MB) { throw 'Full cursor native stream aggregate exceeded its bound.' }
+        if ($Mode -ceq 'Manifest') { [void](Read-GuardedChunk ($prefix + $name) $item.bytes 0 0) }
+        $files[$name] = [ordered]@{ role = $name; size = $item.bytes; records = $item.records; sha256 = $item.sha256 }
+    }
+    $manifest = [ordered]@{
+        version = 1; phase = 'guarded'; operatorNonce = $OperatorNonce; runId = $Report.runId
+        runNonce = $measurement.identity.runNonce; files = @($files.Values)
+    }
+    $manifestBytes = [Text.Encoding]::UTF8.GetBytes(($manifest | ConvertTo-Json -Depth 5 -Compress))
+    if ($Mode -ceq 'Manifest') {
+        [Console]::WriteLine('E3-CURSOR-MANIFEST ' + [Convert]::ToBase64String($manifestBytes))
+        return
+    }
+    if ((Get-CopyoutSha256 $manifestBytes) -cne $ManifestSha256 -or $Role -cnotin $files.Keys -or
+        $Offset -ge $files[$Role].size) { throw 'Full cursor chunk differs from the pinned manifest or role bounds.' }
+    $count = [int][Math]::Min([long]$chunkBytes, [long]($files[$Role].size - $Offset))
+    if ($metadata.Contains($Role)) {
+        $data = [byte[]]::new($count)
+        [Array]::Copy($metadata[$Role], $Offset, $data, 0L, [long]$count)
+    } else {
+        $data = Read-GuardedChunk ($prefix + $Role) $files[$Role].size $Offset $count
+    }
+    $chunk = [ordered]@{ version = 1; manifestSha256 = $ManifestSha256; role = $Role; offset = $Offset
+        size = $data.Length; sha256 = Get-CopyoutSha256 $data; base64 = [Convert]::ToBase64String($data) }
+    [Console]::WriteLine('E3-CURSOR-CHUNK ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($chunk | ConvertTo-Json -Depth 3 -Compress))))
+}
+
 $files = [ordered]@{}
 $prefix = 'console\E3Cursor\'
 if ($Mode -ceq 'Ready') {
     $ready = Read-Exact ($prefix + 'loopback-ready.json') 8KB
     $receipt = Read-Json $ready
-    $port, $count = if ($Phase -ceq 'baseline') { 54231, 1 } else { 54232, 2 }
+    $port, $count = switch -CaseSensitive ($Phase) {
+        'baseline' { 54231, 1 }
+        'guarded-smoke' { 54232, 2 }
+        'guarded' { 54233, 10000 }
+    }
     if ($receipt.operatorNonce -cne $OperatorNonce -or $receipt.identity.phase -cne $Phase -or
         $receipt.identity.trials -ne $count -or $receipt.port -ne $port -or
         $receipt.signature -cnotmatch '^[0-9a-f]{64}$') { throw 'Pilot readiness does not match the run pins.' }
@@ -132,9 +280,17 @@ if ($Mode -ceq 'Ready') {
 } else {
     $protectedReport = Read-Exact 'protected\result.json' 2MB
     $report = Read-Json $protectedReport
-    $expectedMode = if ($Phase -ceq 'baseline') { 'cursor-repeat-baseline-1' } else { 'cursor-repeat-guarded-smoke-2' }
+    $expectedMode = switch -CaseSensitive ($Phase) {
+        'baseline' { 'cursor-repeat-baseline-1' }
+        'guarded-smoke' { 'cursor-repeat-guarded-smoke-2' }
+        'guarded' { 'cursor-repeat-guarded' }
+    }
     if ($report.exercise -cne 'E3Cursor' -or $report.e3PilotMode -cne $expectedMode -or
         $report.e3PilotOperatorNonce -cne $OperatorNonce) { throw 'Protected report does not match the run pins.' }
+    if ($Mode -cin 'Manifest', 'Chunk') {
+        Write-GuardedEvidence $protectedReport $report
+        return
+    }
     $files['protected-result.json'] = $protectedReport
     if ($Mode -cin @('Joined', 'Diagnostic')) {
         $joined = $report.console.Exercise

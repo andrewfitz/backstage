@@ -35,6 +35,8 @@ def unique(pairs):
 
 
 def unpack(data, mode, phase, nonce):
+    require(phase != "guarded" or mode in ("Ready", "Status"),
+            "Full guarded copyout uses the manifest and chunk reader")
     require(re.fullmatch(r"[0-9a-f]{32}", nonce), "Invalid host operator nonce")
     match = re.fullmatch(rb"E3-PILOT-EVIDENCE ([A-Za-z0-9+/]+={0,2})\r?\n?", data)
     require(match, "Expected exactly one E3 pilot courier record")
@@ -66,7 +68,7 @@ def unpack(data, mode, phase, nonce):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("Ready", "Status", "Joined", "Diagnostic"))
-    parser.add_argument("phase", choices=("baseline", "guarded-smoke"))
+    parser.add_argument("phase", choices=("baseline", "guarded-smoke", "guarded"))
     parser.add_argument("operator_nonce")
     parser.add_argument("record", type=Path)
     parser.add_argument("output", type=Path)

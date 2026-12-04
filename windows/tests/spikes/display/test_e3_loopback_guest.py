@@ -86,7 +86,7 @@ class Native:
 
 
 class LoopbackTests(unittest.TestCase):
-    def start_trial(self, native=None, receipt_witness=None):
+    def start_trial(self, native=None, receipt_witness=None, hard_deadline_ns=None):
         native = native or Native()
         listener = guest.bind_loopback()
         self.addCleanup(listener.close)
@@ -95,7 +95,8 @@ class LoopbackTests(unittest.TestCase):
 
         def run():
             try:
-                guest.serve(listener, KEY, IDENTITY, native, receipt_witness=receipt_witness)
+                guest.serve(listener, KEY, IDENTITY, native, receipt_witness=receipt_witness,
+                            hard_deadline_ns=hard_deadline_ns)
             except Exception as error:
                 outcome.put(error)
             else:
@@ -209,6 +210,83 @@ class LoopbackTests(unittest.TestCase):
         guest.validate_identity(dict(identity, phase="guarded-smoke", trials=3))
         with self.assertRaises(guest.ProtocolError):
             guest.validate_identity(dict(identity, phase="guarded-smoke", trials=10000))
+
+    def test_cutoff_nearer_than_a_complete_grant_refuses_to_arm(self):
+        sock, native, outcome = self.start_trial(hard_deadline_ns=time.monotonic_ns() + 1_500_000_000)
+        self.begin(sock)
+        scope = {"sessionNonce": "c" * 32, "runNonce": "a" * 32, "leaseNonce": "b" * 32,
+                 "phase": "baseline", "trial": 1, "challenge": "d" * 32, "delta": [-8, 0]}
+        sock.sendall(frame("offer", scope))
+        error = outcome.get(timeout=3)
+        self.assertIsInstance(error, guest.ProtocolError)
+        self.assertIn("grant fits before the batch cutoff", str(error))
+        self.assertEqual(native.calls, [("abort", None)])
+
+    def test_full_guarded_transcript_uses_one_session_for_exactly_10000_mock_trials(self):
+        identity = dict(IDENTITY, phase="guarded", trials=10000)
+        session = {"identity": identity, "sessionNonce": "c" * 32}
+
+        class Guard:
+            seen = 0
+            aborted = False
+
+            def arm(self, trial):
+                assert trial == self.seen + 1
+                return {"trial": trial, "callbackArmed": True, "foregroundSink": identity["sink"],
+                        "position": [0, 32], "leaseVerified": True}
+
+            def sample(self, trial):
+                assert trial == self.seen + 1
+                self.seen = trial
+                return {"position": [0, 32], "insideLeasedOutput": False, "stableSink": identity["sink"],
+                        "leaseVerified": True, "callbackCount": 1, "durationNs": 9, "resetPosition": None}
+
+            def finish(self):
+                return {"leaseRestored": True, "allChildrenJoined": True, "trials": self.seen}
+
+            def abort(self):
+                self.aborted = True
+
+        native = Guard()
+        listener = guest.bind_loopback()
+        addresses = listener.getsockname()
+        outcome = Queue()
+        frames = 0
+
+        def audit(_direction, _message):
+            nonlocal frames
+            frames += 1
+
+        def run():
+            try:
+                guest.serve(listener, KEY, identity, native, audit=audit,
+                            hard_deadline_ns=time.monotonic_ns() + 45_000_000_000)
+            except Exception as error:
+                outcome.put(error)
+            else:
+                outcome.put(None)
+
+        server = threading.Thread(target=run)
+        server.start()
+        self.addCleanup(server.join, 4)
+        with socket.create_connection(addresses, timeout=3) as sock:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            sock.sendall(frame("begin", session))
+            self.assertEqual(receive(sock, "hello")["identity"], identity)
+            for trial in range(1, 10001):
+                scope = {"sessionNonce": session["sessionNonce"], "runNonce": identity["runNonce"],
+                         "leaseNonce": identity["leaseNonce"], "phase": "guarded", "trial": trial,
+                         "challenge": f"{trial:032x}", "delta": [-8, 0]}
+                sock.sendall(frame("offer", scope))
+                armed = receive(sock, "armed")
+                sock.sendall(frame("receipt", self.receipt(scope, armed)))
+                self.assertEqual(receive(sock, "sample")["trial"], trial)
+            sock.sendall(frame("finish", session))
+            self.assertEqual(receive(sock, "closed")["trials"], 10000)
+        self.assertIsNone(outcome.get(timeout=3))
+        self.assertEqual(frames, 40004)
+        self.assertEqual(native.seen, 10000)
+        self.assertFalse(native.aborted)
 
 
 if __name__ == "__main__":

@@ -74,6 +74,15 @@ try {
     $sample.allChildrenJoined = 'true'
     Save-Sample
     Require-Refusal 'cursor-repeat-guarded-smoke-2'
+    $sample.allChildrenJoined = $true
+    $sample.identity.phase = 'guarded'
+    $sample.identity.trials = 10000
+    Save-Sample
+    $recordSha = $null
+    $full = Get-E3PilotResult 'cursor-repeat-guarded' ([ref]$recordSha)
+    if (!$full.cursorRepeatComplete -or $recordSha -cne (Get-FileHash -LiteralPath $path).Hash.ToLowerInvariant()) {
+        throw 'Full guarded worker result did not retain the exact joined byte hash.'
+    }
 } finally {
     [IO.File]::Delete($path)
     [IO.Directory]::Delete($directory)

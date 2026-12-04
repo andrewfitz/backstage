@@ -190,10 +190,16 @@ def validate_sample(sample, identity):
                 "Expected the disarmed crossing and exact owned reset")
 
 
-def serve(listener, key, identity, native, *, host_route=None, audit=None, receipt_witness=None):
+def serve(listener, key, identity, native, *, host_route=None, audit=None, receipt_witness=None,
+          hard_deadline_ns=None):
     """Serve one fixed transcript. Any error revokes this run with no reconnect."""
     hold_until = None
     cleaned = False
+
+    def idle_deadline():
+        deadline = time.monotonic_ns() + IDLE_NS
+        return min(deadline, hard_deadline_ns) if hard_deadline_ns is not None else deadline
+
     try:
         require(type(key) is bytes and len(key) == 32, "Invalid per-run E3 key")
         validate_identity(identity)
@@ -201,31 +207,35 @@ def serve(listener, key, identity, native, *, host_route=None, audit=None, recei
         identity = json.loads(canonical(identity))
         require(listener.family == socket.AF_INET and listener.getsockname()[0] == "127.0.0.1",
                 "E3 requires an exact IPv4 loopback listener")
-        listener.settimeout(IDLE_NS / 1_000_000_000)
+        listener.settimeout(remaining(idle_deadline()))
         connection, peer = listener.accept()
         with connection:
             require(peer[0] == "127.0.0.1", "E3 peer is not loopback")
             connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            hello, _ = receive(connection, key, "begin", time.monotonic_ns() + IDLE_NS, audit)
+            hello, _ = receive(connection, key, "begin", idle_deadline(), audit)
             fields(hello, {"identity", "sessionNonce"}, "Unexpected E3 begin fields")
             require(same(hello["identity"], identity) and is_hex(hello["sessionNonce"], 32),
                     "E3 begin did not identify the exact live run")
-            send(connection, key, "hello", hello, time.monotonic_ns() + IDLE_NS, audit)
+            send(connection, key, "hello", hello, idle_deadline(), audit)
             session = {"sessionNonce": hello["sessionNonce"], "runNonce": identity["runNonce"],
                        "leaseNonce": identity["leaseNonce"], "phase": identity["phase"]}
             challenges = set()
             route = host_route
             last_host_motion = 0
             for trial in range(1, identity["trials"] + 1):
-                offer, _ = receive(connection, key, "offer", time.monotonic_ns() + IDLE_NS, audit)
+                offer, _ = receive(connection, key, "offer", idle_deadline(), audit)
                 challenge = offer.get("challenge")
                 scope = dict(session, trial=trial, challenge=challenge, delta=DELTA)
                 require(is_hex(challenge, 32) and challenge not in challenges and same(offer, scope),
                         "E3 offer did not identify the next fixed trial")
+                require(hard_deadline_ns is None or time.monotonic_ns() + GRANT_NS < hard_deadline_ns,
+                        "No bounded E3 grant fits before the batch cutoff")
                 challenges.add(challenge)
                 arm = native.arm(trial)
                 validate_arm(arm, identity, trial)
                 issued = time.monotonic_ns()
+                require(hard_deadline_ns is None or issued + GRANT_NS < hard_deadline_ns,
+                        "Native arm did not finish before the batch cutoff")
                 hold_until = issued + GRANT_NS
                 armed_signature = send(connection, key, "armed",
                                        dict(scope, guestIssuedNs=issued, guestExpiresNs=hold_until, arm=arm),
@@ -258,9 +268,10 @@ def serve(listener, key, identity, native, *, host_route=None, audit=None, recei
                 send(connection, key, "sample",
                      dict(scope, **sample, receiptSignature=receipt_signature,
                           hostSignature=receipt["hostSignature"]),
-                     time.monotonic_ns() + IDLE_NS, audit)
+                     idle_deadline(), audit)
                 hold_until = None
-            finish, _ = receive(connection, key, "finish", time.monotonic_ns() + IDLE_NS, audit)
+            finish, _ = receive(connection, key, "finish", idle_deadline(), audit)
+            remaining(idle_deadline())
             require(same(finish, hello), "E3 finish did not match the established run")
             proof = native.finish()
             expected = {"leaseRestored": True, "allChildrenJoined": True, "trials": identity["trials"]}

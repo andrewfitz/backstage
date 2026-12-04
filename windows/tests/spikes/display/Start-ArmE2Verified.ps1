@@ -34,7 +34,7 @@ param(
     [ValidateSet('same-output', 'lease-edge', 'lease-edge-setup', 'lease-edge-guarded-reset', 'lease-edge-64-guarded-reset')][string]$E3CalibrationMode,
     [int[]]$E3ExpectedDisplacement,
     [int]$E3MaximumPhysicalDelta,
-    [ValidateSet('cursor-repeat-baseline-1', 'cursor-repeat-guarded-smoke-2')][string]$E3PilotMode,
+    [ValidateSet('cursor-repeat-baseline-1', 'cursor-repeat-guarded-smoke-2', 'cursor-repeat-guarded')][string]$E3PilotMode,
     [string]$E3PilotGrant
 )
 
@@ -285,12 +285,17 @@ if ($FirstPartyE1Doctor) {
 }
 $e3 = $null
 $wideEdge = $E3CalibrationMode -ceq 'lease-edge-64-guarded-reset'
+$fullCursor = $E3PilotMode -ceq 'cursor-repeat-guarded'
 if ($E3PilotMode) {
     if (!$E3Cursor -or !$wideEdge -or $E3SealKey -or ![IO.Path]::IsPathRooted($E3PilotGrant)) {
         throw 'The E3 repeat pilot requires the wide owned lease and independent one-use transport pins.'
     }
     $grantPath = [IO.FileInfo]::new($E3PilotGrant)
-    $grantPhase = if ($E3PilotMode -ceq 'cursor-repeat-baseline-1') { 'baseline' } else { 'guarded-smoke' }
+    $grantPhase = switch -CaseSensitive ($E3PilotMode) {
+        'cursor-repeat-baseline-1' { 'baseline' }
+        'cursor-repeat-guarded-smoke-2' { 'guarded-smoke' }
+        'cursor-repeat-guarded' { 'guarded' }
+    }
     if ($grantPath.Directory.Parent.FullName -ine $programFiles.FullName -or
         $grantPath.Name -cnotmatch "^e3-pilot-$grantPhase-[a-z0-9-]{1,48}\.json$") {
         throw 'The phase-specific E3 repeat grant must be staged in the protected Program Files launcher directory.'
@@ -374,6 +379,10 @@ if ($E3Cursor) {
         $e3ArchiveHash = '__E3_PILOT_WORKER_SHA256__'
         if ($e3ArchiveHash -cnotmatch '^[0-9a-f]{64}$') { throw 'Seal the exact E3 pilot worker archive before staging.' }
     }
+    if ($fullCursor) {
+        $e3Names += 'e3_repeat_streams.py'
+        $e3ArchiveHash = '__E3_FULL_WORKER_SHA256__'
+    }
     $e3 = Read-PinnedArchive $E3Archive $e3ArchiveHash $e3Names
     $e3Stage = Join-Path $programFiles.FullName ($run.Name -ireplace '^Backstage-E2-', 'Backstage-E3-')
     if (Test-Path -LiteralPath $e3Stage) { throw 'Expected a fresh E3 stage.' }
@@ -388,7 +397,11 @@ if ($E3Cursor) {
         maximumPhysicalDelta = $E3MaximumPhysicalDelta
     }
     if ($E3PilotMode) {
-        $loopbackPort = if ($E3PilotMode -ceq 'cursor-repeat-baseline-1') { 54231 } else { 54232 }
+        $loopbackPort = switch -CaseSensitive ($E3PilotMode) {
+            'cursor-repeat-baseline-1' { 54231 }
+            'cursor-repeat-guarded-smoke-2' { 54232 }
+            'cursor-repeat-guarded' { 54233 }
+        }
         $e3Pin.pilot = @{
             repeatMode = $E3PilotMode
             loopbackKey = $grant.loopbackKey

@@ -25,6 +25,7 @@ Child, SinkSetup, bounds, require, write_json, winapi = (
     _existing[name] for name in ("Child", "SinkSetup", "bounds", "require", "write_json", "winapi")
 )
 PRIMARY = {"x": 0, "y": 0, "width": 1024, "height": 768}
+FULL_HOST_INPUT_NS = 1_550_000_000_000
 RESTORED = {"allSlotsFree": True, "originalTopologyRestored": True,
             "originalSavedTopologyRestored": True, "releaseErrors": []}
 MODES = {
@@ -39,10 +40,17 @@ INPUTS = (
 
 
 def next_record(child, event, timeout=5):
+    validate = getattr(child, "check_streams", None)
+    if validate is not None:
+        validate()
     try:
         row = child.messages.get(timeout=timeout)
     except Empty as error:
+        if validate is not None:
+            validate()
         raise RuntimeError(f"{child.name} did not emit {event}") from error
+    if validate is not None:
+        validate()
     require(type(row) is dict and row.get("event") == event,
             f"{child.name} violated the next expected {event} record")
     return row
@@ -60,6 +68,32 @@ def owned_process(row, role):
         "pid": row[f"{role}_pid"], "birth": row[f"{role}_birth_100ns"],
         "hwnd": row[f"{role}_window"], "thread": row[f"{role}_thread"],
     }
+
+
+def last_record(process):
+    if hasattr(process, "last_record"):
+        return process.last_record
+    return process.rows[-1] if process.rows else None
+
+
+def foreground_seen(process):
+    if hasattr(process, "foreground_seen"):
+        return process.foreground_seen
+    return any(row.get("event") == "foreground" for row in process.rows)
+
+
+def cleanup_reports(process):
+    if hasattr(process, "cleanup_reports"):
+        return process.cleanup_reports
+    return [row.get("data") for row in process.rows if row.get("event") == "production-cleanup"]
+
+
+def begin_cleanup(processes):
+    deadline = time.monotonic() + 34
+    for process in processes:
+        begin = getattr(process, "begin_finish", None)
+        if begin is not None:
+            begin(deadline)
 
 
 def raw_clock():
@@ -223,9 +257,17 @@ class Repeat:
         require(self.query_qpc(ctypes.byref(ticks)), "Cannot timestamp the owned arm before issuing the wire grant")
         return ticks.value
 
+    def check_passive_streams(self):
+        if hasattr(self.events, "check_streams"):
+            self.events.check_streams()
+            self.sink.check_streams()
+            require(not self.events.foreground_seen,
+                    "The independent recorder observed a transient foreground change")
+
     def arm(self, trial):
         require(self.armed is None and trial == self.completed + 1,
                 "Cannot arm a different native cursor trial")
+        self.check_passive_streams()
         self.setup.verify(self.sink_bounds)
         if self.raw is not None:
             self.raw.drain()
@@ -292,6 +334,7 @@ class Repeat:
             reset = ORIGIN
         self.armed = None
         self.completed = trial
+        self.check_passive_streams()
         return {"position": position, "insideLeasedOutput": not guarded,
                 "stableSink": self.identity["sink"], "leaseVerified": True,
                 "callbackCount": int(guarded), "durationNs": duration, "resetPosition": reset}
@@ -300,9 +343,10 @@ class Repeat:
         process.send(f'finish {self.identity["runNonce"]}')
         # Windows recorder stdin must remain open through its quiet drain and exit.
         process.join(8)
-        require(process.rows and process.rows[-1].get("event") == "done",
+        final = last_record(process)
+        require(final is not None and final.get("event") == "done",
                 f"{process.name} did not report a final native drain")
-        return process.rows[-1]
+        return final
 
     def check_recorder(self, recording):
         sink, fixture = self.identity["sink"], self.identity["fixture"]
@@ -328,7 +372,7 @@ class Repeat:
         self.observer.join(8)
         recorded = self.finish_recorder(self.events)  # Both owned windows must still exist here.
         self.check_recorder(recorded)
-        require(not any(row.get("event") == "foreground" for row in self.events.rows),
+        require(not foreground_seen(self.events),
                 "The independent recorder observed a transient foreground change")
         require(positive(recorded.get("qpc")) and recorded["qpc"] > self.last_qpc,
                 "Independent recorder ended before the final cursor observation")
@@ -357,7 +401,9 @@ class Repeat:
             if self.raw is not None:
                 self.raw.close()
         finally:
-            for process in (self.events, self.observer, self.control, self.sink):
+            owned = (self.events, self.observer, self.control, self.sink)
+            begin_cleanup(owned)
+            for process in owned:
                 if not any(item["name"] == process.name for item in self.results):
                     finish_join(process, self.results)
 
@@ -391,7 +437,10 @@ def run(config, output, stage, jobs, result):
             and config["focusOrigin"] == ORIGIN and config["maximumPhysicalDelta"] == 16,
             "Repeat requires the protected 64-pixel edge and exact physical origin")
     require_raw = phase == "baseline" and count == 1
+    full = phase == "guarded"
     inputs = (*INPUTS, "run_e3_calibration.py") if require_raw else INPUTS
+    if full:
+        inputs = (*inputs, "e3_repeat_streams.py")
     for name in inputs:
         expected = config["inputs"][name].lower()
         require(is_hex(expected, 64) and hashlib.sha256((stage / name).read_bytes()).hexdigest() == expected,
@@ -400,6 +449,10 @@ def run(config, output, stage, jobs, result):
         device_pin = config.get("rawMouseDeviceSha256")
         require(is_hex(device_pin, 64) and device_pin != "0" * 64,
                 "RawInput pilot requires an independent protected mouse device pin")
+    streams = runpy.run_path(str(stage / "e3_repeat_streams.py")) if full else None
+    child_class = streams["StreamChild"] if full else Child
+    if full:
+        result["streams"] = {}
     key = batch_key(config)
     operator_nonce = config["operatorNonce"]
     require(is_hex(operator_nonce, 32), "Invalid protected operator nonce")
@@ -411,7 +464,7 @@ def run(config, output, stage, jobs, result):
             and positive(config["launcherPid"], 32), "Invalid authorized hardware route")
 
     def start(role, image, *arguments):
-        process = Child(stage, output, role, image, arguments)
+        process = child_class(stage, output, role, image, arguments)
         jobs.append(process)
         return process
 
@@ -441,6 +494,7 @@ def run(config, output, stage, jobs, result):
         setup.verify(sink_bounds, stage_pointer=True)
         control.send(f'bind {sink_ready["sink_pid"]}')
         ready = next_record(control, "ready")
+        hard_deadline_ns = time.monotonic_ns() + FULL_HOST_INPUT_NS if full else None
         identity = {"guestUuid": vm_uuid, "runNonce": nonce, "leaseNonce": uuid4().hex,
                     "phase": phase, "trials": count, "origin": ORIGIN, "bounds": BOUNDS,
                     "sink": owned_process(ready, "sink"), "fixture": owned_process(ready, "fixture")}
@@ -476,26 +530,42 @@ def run(config, output, stage, jobs, result):
         result["identity"] = identity
         readiness = {"identity": identity, "port": port, "operatorNonce": operator_nonce}
         readiness["signature"] = hmac.new(key, b"ready\0" + canonical(readiness), hashlib.sha256).hexdigest()
-        transcript = held.enter_context((output / "loopback-wire.jsonl").open("xb"))
-        digest = hashlib.sha256()
+        wire_path = output / "loopback-wire.jsonl"
+        if full:
+            transcript = held.enter_context(streams["Evidence"](
+                wire_path, streams["WIRE_BYTES"], streams["WIRE_RECORDS"]))
+        else:
+            transcript = held.enter_context(wire_path.open("xb"))
+            digest = hashlib.sha256()
 
         def audit(direction, message):
             if raw is not None and direction == "guest" and message["kind"] == "armed":
                 raw.sent()
             encoded = canonical({"direction": direction, "frame": message}) + b"\n"
             transcript.write(encoded)
-            transcript.flush()
-            digest.update(encoded)
+            if not full:
+                transcript.flush()
+                digest.update(encoded)
 
         write_json(output / "loopback-ready.json", readiness)
         try:
             serve(listener, key, identity, repeat,
                   host_route=(config["qemuName"], config["launcherPid"]), audit=audit,
-                  receipt_witness=raw.receipt if raw is not None else None)
+                  receipt_witness=raw.receipt if raw is not None else None,
+                  hard_deadline_ns=hard_deadline_ns)
         finally:
-            result["transcriptSha256"] = digest.hexdigest()
+            if full:
+                result["streams"][wire_path.name] = transcript.metadata()
+                result["transcriptSha256"] = result["streams"][wire_path.name]["sha256"]
+            else:
+                result["transcriptSha256"] = digest.hexdigest()
     require(not require_raw or "baselineRawInputSha256" in result,
             "The baseline pilot has no signed RawInput witness")
+    if full:
+        require(transcript.metadata()["records"] == streams["WIRE_RECORDS"]
+                and control.metadata()["control.jsonl"]["records"] == streams["ROLE_LIMITS"]["control"][1]
+                and observer.metadata()["observer.jsonl"]["records"] == streams["ROLE_LIMITS"]["observer"][1],
+                "Full worker did not retain the exact 10,000-trial transcript")
     result["guestRawInputWitness"] = require_raw
     result["cursorRepeatComplete"] = True
 
@@ -515,15 +585,21 @@ def main():
         result["error"] = str(error)
     finally:
         order = {name: index for index, name in enumerate(("events", "observer", "control", "sink"))}
+        outstanding = [job for job in jobs
+                       if not any(item["name"] == job.name for item in result["processes"])]
+        begin_cleanup(outstanding)
         for job in sorted(jobs, key=lambda child: order[child.name]):
             if not any(item["name"] == job.name for item in result["processes"]):
                 finish_join(job, result["processes"])
         control = next((job for job in jobs if job.name == "control"), None)
-        reports = [row.get("data") for row in control.rows
-                   if row.get("event") == "production-cleanup"] if control else []
+        reports = cleanup_reports(control) if control else []
         result["leaseRestored"] = reports == [RESTORED]
         result["allChildrenJoined"] = all(row["joined"] and not row["errors"]
                                           for row in result["processes"])
+        if "streams" in result:
+            for job in jobs:
+                if any(item["name"] == job.name and item["joined"] for item in result["processes"]):
+                    result["streams"].update(job.metadata())
         result["signature"] = hmac.new(key, b"result\0" + canonical(result), hashlib.sha256).hexdigest()
         write_json(output / "result.json", result)
     return 0 if result["cursorRepeatComplete"] else 1

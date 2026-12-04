@@ -6,7 +6,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $grant = [IO.FileInfo]::new($GrantPath)
 $programFiles = [Environment]::GetFolderPath('ProgramFiles')
-if ($grant.Name -cnotmatch '^e3-pilot-(baseline|guarded-smoke)-[a-z0-9-]{1,48}\.json$' -or
+if ($grant.Name -cnotmatch '^e3-pilot-(baseline|guarded-smoke|guarded)-[a-z0-9-]{1,48}\.json$' -or
     $grant.Directory.Parent.FullName -ine $programFiles) {
     throw 'Expected a fresh phase-specific grant in the pinned Program Files launcher directory.'
 }

@@ -324,14 +324,33 @@ function Read-DoctorLog([string]$Path) {
     return [ordered]@{ records = $records.ToArray(); invalidLines = $invalidLines }
 }
 
-function Get-E3PilotResult([string]$Mode) {
+function Get-E3PilotResult([string]$Mode, [ref]$EvidenceSha256) {
     $path = Join-Path $config.output 'E3Cursor\result.json'
     $file = Get-Item -LiteralPath $path
     if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
         $file.Length -le 0 -or $file.Length -gt 64KB) {
         throw 'Unexpected E3 repeat evidence.'
     }
-    $measurement = Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json
+    if ($null -ne $EvidenceSha256) {
+        $stream = [IO.File]::Open($file.FullName, 'Open', 'Read', 'Read')
+        try {
+            if ($stream.Length -le 0 -or $stream.Length -gt 64KB) { throw 'Unexpected E3 result length.' }
+            $buffer = [byte[]]::new([int]$stream.Length)
+            $index = 0
+            while ($index -lt $buffer.Length) {
+                $read = $stream.Read($buffer, $index, $buffer.Length - $index)
+                if (!$read) { throw 'E3 result ended before its declared length.' }
+                $index += $read
+            }
+            if ($stream.ReadByte() -ne -1) { throw 'E3 result grew while being read.' }
+        } finally { $stream.Dispose() }
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { $EvidenceSha256.Value = [BitConverter]::ToString($sha.ComputeHash($buffer)).Replace('-', '').ToLowerInvariant() }
+        finally { $sha.Dispose() }
+        $measurement = [Text.Encoding]::UTF8.GetString($buffer).TrimStart([char]0xfeff) | ConvertFrom-Json
+    } else {
+        $measurement = Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json
+    }
     if ($measurement.cursorRepeatComplete -isnot [bool] -or $measurement.leaseRestored -isnot [bool] -or
         $measurement.allChildrenJoined -isnot [bool] -or $measurement.signature -cnotmatch '^[0-9a-f]{64}$') {
         throw 'Malformed E3 repeat disposition.'
@@ -340,10 +359,11 @@ function Get-E3PilotResult([string]$Mode) {
         throw 'The E3 repeat process or lease needs recovery.'
     }
     if ($measurement.cursorRepeatComplete) {
-        $expectedPhase, $expectedTrials = if ($Mode -ceq 'cursor-repeat-baseline-1') {
-            'baseline', 1
-        } else {
-            'guarded-smoke', 2
+        $expectedPhase, $expectedTrials = switch -CaseSensitive ($Mode) {
+            'cursor-repeat-baseline-1' { 'baseline', 1 }
+            'cursor-repeat-guarded-smoke-2' { 'guarded-smoke', 2 }
+            'cursor-repeat-guarded' { 'guarded', 10000 }
+            default { throw 'Unexpected protected cursor mode.' }
         }
         $processNames = @($measurement.processes | ForEach-Object { $_.name } | Sort-Object)
         if ($measurement.identity.phase -cne $expectedPhase -or $measurement.identity.trials -ne $expectedTrials -or
@@ -427,7 +447,13 @@ function Invoke-Exercise {
             try {
                 Invoke-LoggedProbe 'e3-cursor-repeat' $e3.python @('-I', '-B', $cursor, $e3.config)
             } finally {
-                $measurement = Get-E3PilotResult $repeat.Value
+                if ($repeat.Value -ceq 'cursor-repeat-guarded') {
+                    $resultSha256 = $null
+                    $measurement = Get-E3PilotResult $repeat.Value ([ref]$resultSha256)
+                    $result.e3Cursor.resultSha256 = $resultSha256
+                } else {
+                    $measurement = Get-E3PilotResult $repeat.Value
+                }
                 Assert-Baseline 'e3-cursor-repeat'
                 $result.e3Cursor.measurement = $measurement
                 $result.e3PilotRecoveryRequired = $false

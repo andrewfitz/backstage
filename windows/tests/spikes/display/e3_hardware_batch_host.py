@@ -23,6 +23,11 @@ MAX_FRAME = 65_536
 TICKET_TTL_NS = 2_000_000_000
 DISPATCH_MARGIN_NS = 250_000_000
 BASELINE_RAW_DELAY_NS = 35_000_000
+FULL_PHASE_LIMIT_NS = 1_550_000_000_000
+FULL_HID_ROUTE = [
+    {"absolute": True, "current": False, "index": 1, "name": "QEMU HID Tablet"},
+    {"absolute": False, "current": True, "index": 2, "name": "QEMU HID Mouse"},
+]
 VERSION = "e3-cursor-batch-1"
 
 
@@ -142,13 +147,14 @@ def forward_argv(route, local_port, guest_port):
 class ExactMotion:
     """One continuously pinned QMP socket. The broker is its only caller."""
 
-    def __init__(self, scope):
+    def __init__(self, scope, *, check_name_each_move=False):
         self.scope = scope
         self.pin = qmp.prove_local(scope)
         qmp.require(self.pin == (scope.route.name, *scope.peer),
                     "live hardware broker endpoint differs from the independent operator pin")
         self.connection = None
         self.stream = None
+        self.check_name_each_move = check_name_each_move
 
     def __enter__(self):
         connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -167,6 +173,9 @@ class ExactMotion:
             relative = [device for device in self.mice if device["absolute"] is False]
             qmp.require(len(relative) == 1 and relative[0]["name"] == "QEMU HID Mouse",
                         "expected one exact relative virtual USB mouse")
+            if self.check_name_each_move:
+                qmp.require(qmp.canonical(self.mice) == qmp.canonical(FULL_HID_ROUTE),
+                            "full guarded QMP device list differs from the pinned wide positive control")
         except BaseException:
             self.__exit__(None, None, None)
             raise
@@ -193,6 +202,10 @@ class ExactMotion:
         state = self.monitor.request("query-status")
         qmp.require(state["running"] is True and state["status"] == "running",
                     "exact QEMU recovery clone is not running")
+        if self.check_name_each_move:
+            self.connection.settimeout(during(deadline))
+            qmp.require(self.monitor.request("query-name")["name"] == self.pin[0],
+                        "full guarded grant QMP name changed")
         self.connection.settimeout(during(deadline))
         qmp.require(self.monitor.request("query-mice") == self.mice,
                     "native HID route changed from the proven positive control")
@@ -242,7 +255,7 @@ class Broker:
         guarded = identity["phase"] in ("guarded-smoke", "guarded")
         session = secrets.token_hex(16)
         start = time.monotonic_ns()
-        phase_end = start + 7_200_000_000_000
+        phase_end = start + (FULL_PHASE_LIMIT_NS if identity["phase"] == "guarded" else 7_200_000_000_000)
         context = {"identity": identity, "sessionNonce": session}
         self.frames.send("begin", context, start + 5_000_000_000)
         hello = self.frames.receive("hello", start + 5_000_000_000)
@@ -293,9 +306,14 @@ class Broker:
         exact_fields(closed, dict(context, trials=identity["trials"], leaseRestored=True, allChildrenJoined=True))
         self.record("closed", closed)
         p99 = sorted(durations)[(len(durations) * 99 + 99) // 100 - 1] if durations else None
-        return {"phase": identity["phase"], "runNonce": identity["runNonce"], "trials": identity["trials"],
-                "closed": True, "callbackP99Ns": p99, "journalSignature": self.previous,
-                "fullE3Qualified": False}
+        result = {"phase": identity["phase"], "runNonce": identity["runNonce"], "trials": identity["trials"],
+                  "closed": True, "callbackP99Ns": p99, "journalSignature": self.previous,
+                  "fullE3Qualified": False}
+        if identity["phase"] == "guarded":
+            result["phaseDurationNs"] = time.monotonic_ns() - start
+            qmp.require(0 < result["phaseDurationNs"] < FULL_PHASE_LIMIT_NS,
+                        "full guarded broker closed outside its absolute budget")
+        return result
 
 
 def verify_journal(path, shared_key, host_key, identity):
@@ -381,9 +399,12 @@ def run_phase(scope, identity, evidence, shared_key, host_key, local_port, guest
             journal = evidence / "host-journal.jsonl"
             with connection:
                 journal_fd = os.open(journal, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                with os.fdopen(journal_fd, "w", encoding="ascii") as out, ExactMotion(scope) as motion:
+                with os.fdopen(journal_fd, "w", encoding="ascii") as out, \
+                        ExactMotion(scope, check_name_each_move=identity["phase"] == "guarded") as motion:
                     result = Broker(Frames(connection, first), motion, identity, second, out,
                                     first_motion_delay_ns=first_motion_delay_ns).run()
+                    if identity["phase"] == "guarded":
+                        result["qmpMouseDevices"] = motion.mice
             qmp.require(verify_journal(journal, first, second, identity) == result["journalSignature"],
                         "durable independent journal differs from the live run")
             return result

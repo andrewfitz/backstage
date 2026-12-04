@@ -283,7 +283,9 @@ foreach ($functionName in 'Invoke-ConsolePhase', 'Remove-OwnedTask', 'Invoke-Cle
 
 function New-ScheduledTaskAction { }
 function New-ScheduledTaskPrincipal { }
-function New-ScheduledTaskSettingsSet { }
+function New-ScheduledTaskSettingsSet([timespan]$ExecutionTimeLimit) {
+    $scheduler.executionLimit = $ExecutionTimeLimit.TotalSeconds
+}
 function Register-ScheduledTask { }
 function Save-Report { }
 function Get-ScheduledTaskInfo {
@@ -400,7 +402,7 @@ foreach ($observerState in 'unverified', 'verified', 'not-started') {
 $FirstPartyE1Doctor = $false
 Write-Output 'ARM E1 retains protected resources if doctor observer cleanup is unverified.'
 
-$E3CursorPin = @{ pilot = @{} }
+$E3CursorPin = @{ pilot = @{ repeatMode = 'cursor-repeat-guarded-smoke-2' } }
 $completion.ok = $true
 foreach ($case in @(
     @{ recoveryRequired = $null; authorized = $false },
@@ -425,6 +427,23 @@ foreach ($case in @(
 }
 $E3CursorPin = $null
 Write-Output 'ARM E3 pilot retains protected resources until its lease and replay disposition are verified.'
+
+foreach ($case in @(
+    @{ mode = 'cursor-repeat-guarded'; phase = 'Exercise'; limit = 1875 },
+    @{ mode = 'cursor-repeat-guarded'; phase = 'Restored'; limit = 16 },
+    @{ mode = 'cursor-repeat-guarded-smoke-2'; phase = 'Exercise'; limit = 16 }
+)) {
+    $E3CursorPin = @{ pilot = @{ repeatMode = $case.mode } }
+    $scheduler = @{ reads = 0; lastRun = 0; exitCode = 0 }
+    $report.exerciseProcessExit = 'unverified'
+    $message = $null
+    try { $null = Invoke-ConsolePhase $case.phase } catch { $message = $_.Exception.Message }
+    if ($message -notlike 'injected timeout*' -or $scheduler.executionLimit -ne $case.limit) {
+        throw 'Full cursor budget was applied outside the full Exercise phase or skipped.'
+    }
+}
+$E3CursorPin = $null
+Write-Output 'Only the full guarded cursor Exercise receives the extended scheduler limit.'
 
 $report.exerciseProcessExit = 'verified'
 $report.nativeProcessExit = 'verified'

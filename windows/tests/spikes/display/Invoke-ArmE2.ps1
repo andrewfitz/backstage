@@ -407,9 +407,16 @@ function Invoke-ConsolePhase([string]$Phase) {
     $actionArgs = "-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File ""$worker"" -ConfigPath ""$config"" -Phase $Phase"
     $action = New-ScheduledTaskAction -Execute $powerShell -Argument $actionArgs
     $principal = New-ScheduledTaskPrincipal -UserId $consoleSid.Value -LogonType Interactive -RunLevel Limited
+    $phaseWaitSeconds = $TaskWaitSeconds
+    if ($Phase -eq 'Exercise' -and $E3CursorPin -and $E3CursorPin.ContainsKey('pilot') -and
+        $E3CursorPin.pilot.repeatMode -ceq 'cursor-repeat-guarded') {
+        # The experimental worker stops offers at 1550s from native readiness.
+        # Bound outer setup and joins beyond its 1650s native cutoff.
+        $phaseWaitSeconds = 1860
+    }
     $taskSettings = @{
         Hidden = $true
-        ExecutionTimeLimit = New-TimeSpan -Seconds ($TaskWaitSeconds + 15)
+        ExecutionTimeLimit = New-TimeSpan -Seconds ($phaseWaitSeconds + 15)
         AllowStartIfOnBatteries = $true
         DontStopIfGoingOnBatteries = $true
     }
@@ -430,7 +437,7 @@ function Invoke-ConsolePhase([string]$Phase) {
     Start-ScheduledTask -TaskName $taskName
     $resultPath = Join-Path $consoleOutput "$Phase.json"
     $triggerError = $null
-    while ($elapsed.Elapsed.TotalSeconds -lt $TaskWaitSeconds) {
+    while ($elapsed.Elapsed.TotalSeconds -lt $phaseWaitSeconds) {
         if ($FirstPartyE1 -and $Phase -eq 'Exercise' -and -not $triggerError) {
             try { Read-FrameRequests }
             catch { $triggerError = $_.ToString() }
