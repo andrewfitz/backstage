@@ -36,6 +36,14 @@ impl<'a> Trial<'a> {
         })
     }
 
+    pub fn launched(&self, control: HWND, history: &str) -> Result<()> {
+        emit(self.annotate(
+            "fixture-launched",
+            json!({"history": history, "foregroundControl": control.0 as usize,
+                "qpc": qpc()?, "tick64Ms": unsafe { GetTickCount64() }}),
+        ))
+    }
+
     pub fn ready(&self, title: &str, history: &str, window: HWND, control: HWND) -> Result<()> {
         emit(self.annotate(
             "ready",

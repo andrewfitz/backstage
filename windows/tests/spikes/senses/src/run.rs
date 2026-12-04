@@ -209,6 +209,8 @@ pub fn run(arguments: Vec<OsString>) -> Result<u8> {
             let fixture = input::trace("fixture-launch", control.0, || {
                 desktop::Fixture::launch(profile, executable, fixture_args, history == "warm")
             })?;
+            let trial = input::Trial::new(&fixture, operation, activation)?;
+            trial.launched(control.0, history)?;
             let window = input::trace("fixture-window-discovery", control.0, || {
                 // Check the prelaunch foreground watch while waiting, including if no window appears.
                 desktop::wait(Duration::from_secs(12), || {
@@ -242,7 +244,6 @@ pub fn run(arguments: Vec<OsString>) -> Result<u8> {
                 Some(watch) => watch,
                 None => desktop::ForegroundWatch::start(control.0)?,
             };
-            let trial = input::Trial::new(&fixture, operation, activation)?;
             watch.unchanged()?;
             trial.ready(fixture.title, history, window, control.0)?;
             input::trace("start-gate", window, || {
