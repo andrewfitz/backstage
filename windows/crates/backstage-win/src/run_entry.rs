@@ -38,6 +38,7 @@ impl Drop for RunTransaction {
 
 #[derive(Debug, PartialEq, Eq)]
 enum RunEntry {
+    MissingKey,
     Missing,
     Owned(Vec<u16>),
     Other,
@@ -67,11 +68,7 @@ fn update_run_entry(
     expected: &[u16],
     enabled: bool,
 ) -> io::Result<bool> {
-    let key = open_run_key(path)?;
-    let original = match &key {
-        Some(key) => read_run_entry(key, name, expected)?,
-        None => RunEntry::Missing,
-    };
+    let original = read_run_entry(path, name, expected)?;
     match (&original, enabled) {
         (RunEntry::Other, true) => {
             return Err(io::Error::new(
@@ -79,10 +76,10 @@ fn update_run_entry(
                 "the invoking user's Backstage Run entry belongs to a different command",
             ));
         }
-        (RunEntry::Missing, true) | (RunEntry::Owned(_), false) => {}
+        (RunEntry::MissingKey | RunEntry::Missing, true) | (RunEntry::Owned(_), false) => {}
         _ => return Ok(false),
     }
-    write_run_entry_if_unchanged(path, name, expected, enabled, key.as_ref(), &original)?;
+    write_run_entry_if_unchanged(path, name, expected, enabled, &original)?;
     Ok(true)
 }
 
@@ -91,7 +88,6 @@ fn write_run_entry_if_unchanged(
     name: &[u16],
     expected: &[u16],
     enabled: bool,
-    read_key: Option<&RunKey>,
     original: &RunEntry,
 ) -> io::Result<()> {
     let handle = unsafe { CreateTransaction(null_mut(), null_mut(), 0, 0, 0, 5_000, null()) };
@@ -101,7 +97,8 @@ fn write_run_entry_if_unchanged(
     let transaction = RunTransaction(handle);
     let mut key = null_mut();
     let mut disposition = 0;
-    let status = if read_key.is_none() {
+    let create_key = *original == RunEntry::MissingKey;
+    let status = if create_key {
         unsafe {
             RegCreateKeyTransactedW(
                 HKEY_CURRENT_USER,
@@ -132,7 +129,7 @@ fn write_run_entry_if_unchanged(
     };
     run_write_status(status)?;
     let key = RunKey(key);
-    if read_key.is_none() && disposition != REG_CREATED_NEW_KEY {
+    if create_key && disposition != REG_CREATED_NEW_KEY {
         return Err(run_entry_conflict());
     }
     let status = if enabled {
@@ -152,11 +149,10 @@ fn write_run_entry_if_unchanged(
     run_write_status(status)?;
 
     // TxR is read-committed. Check the committed value after staging our
-    // write, while the change is private and competing writes conflict.
-    if let Some(read_key) = read_key {
-        if &read_run_entry(read_key, name, expected)? != original {
-            return Err(run_entry_conflict());
-        }
+    // write, while the change is private and competing writes conflict. Look
+    // the key up again in case another writer replaced it under the same path.
+    if !create_key && &read_run_entry(path, name, expected)? != original {
+        return Err(run_entry_conflict());
     }
 
     drop(key);
@@ -204,7 +200,7 @@ fn run_transaction_error(error: io::Error) -> io::Error {
     }
 }
 
-fn open_run_key(path: &[u16]) -> io::Result<Option<RunKey>> {
+fn read_run_entry(path: &[u16], name: &[u16], expected: &[u16]) -> io::Result<RunEntry> {
     let mut key = null_mut();
     let status = unsafe {
         RegOpenKeyExW(
@@ -216,13 +212,10 @@ fn open_run_key(path: &[u16]) -> io::Result<Option<RunKey>> {
         )
     };
     if matches!(status, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) {
-        return Ok(None);
+        return Ok(RunEntry::MissingKey);
     }
     run_registry_status(status)?;
-    Ok(Some(RunKey(key)))
-}
-
-fn read_run_entry(key: &RunKey, name: &[u16], expected: &[u16]) -> io::Result<RunEntry> {
+    let key = RunKey(key);
     let mut actual = vec![0u16; expected.len()];
     let mut length = size_of_val(actual.as_slice()) as u32;
     let mut kind = 0;
@@ -342,7 +335,7 @@ mod tests {
         );
         assert!(!update_run_entry(&fixture.path, &name, &expected, false)?);
         assert_eq!(
-            read_run_entry(&fixture.key, &name, &replacement)?,
+            read_run_entry(&fixture.path, &name, &replacement)?,
             RunEntry::Owned(replacement)
         );
 
@@ -350,14 +343,14 @@ mod tests {
         fixture.write(&name, &case)?;
         assert!(!update_run_entry(&fixture.path, &name, &expected, true)?);
         assert_eq!(
-            read_run_entry(&fixture.key, &name, &expected)?,
+            read_run_entry(&fixture.path, &name, &expected)?,
             RunEntry::Owned(case)
         );
         assert!(update_run_entry(&fixture.path, &name, &expected, false)?);
         assert!(!update_run_entry(&fixture.path, &name, &expected, false)?);
         assert!(update_run_entry(&fixture.path, &name, &expected, true)?);
         assert_eq!(
-            read_run_entry(&fixture.key, &name, &expected)?,
+            read_run_entry(&fixture.path, &name, &expected)?,
             RunEntry::Owned(expected)
         );
         Ok(())
@@ -370,35 +363,21 @@ mod tests {
         let expected = quoted_command(Path::new(r"C:\Backstage\backstage-tray.exe"));
         let replacement = quoted_command(Path::new(r"C:\Backstage\user-replace00.exe"));
 
-        let missing = read_run_entry(&fixture.key, &name, &expected)?;
+        let missing = read_run_entry(&fixture.path, &name, &expected)?;
         assert_eq!(missing, RunEntry::Missing);
         fixture.write(&name, &replacement)?;
-        let error = write_run_entry_if_unchanged(
-            &fixture.path,
-            &name,
-            &expected,
-            true,
-            Some(&fixture.key),
-            &missing,
-        )
-        .expect_err("enabling must preserve an intervening write");
+        let error = write_run_entry_if_unchanged(&fixture.path, &name, &expected, true, &missing)
+            .expect_err("enabling must preserve an intervening write");
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
 
         fixture.write(&name, &expected)?;
-        let owned = read_run_entry(&fixture.key, &name, &expected)?;
+        let owned = read_run_entry(&fixture.path, &name, &expected)?;
         fixture.write(&name, &replacement)?;
-        let error = write_run_entry_if_unchanged(
-            &fixture.path,
-            &name,
-            &expected,
-            false,
-            Some(&fixture.key),
-            &owned,
-        )
-        .expect_err("disabling must preserve an intervening edit");
+        let error = write_run_entry_if_unchanged(&fixture.path, &name, &expected, false, &owned)
+            .expect_err("disabling must preserve an intervening edit");
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
         assert_eq!(
-            read_run_entry(&fixture.key, &name, &replacement)?,
+            read_run_entry(&fixture.path, &name, &replacement)?,
             RunEntry::Owned(replacement)
         );
         Ok(())
