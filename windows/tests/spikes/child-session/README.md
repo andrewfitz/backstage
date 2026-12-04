@@ -148,6 +148,11 @@ cl /nologo /std:c++17 /EHsc /W4 /WX /MT RdpConnectionSettings.Tests.cpp /link ol
 RdpConnectionSettings.Tests.exe
 ```
 
+`RdpLogonEvent.Tests.cpp` checks the native event classification with any C++17 compiler.
+The viewer records `OnLogonError(-2)` as `rdp_logon_continuing` and still requires completed
+logon and an owned WTS child. Other logon error values or malformed event arguments end the
+connection attempt. [OnLogonError event codes](https://learn.microsoft.com/en-us/windows/win32/termserv/imstscaxevents-onlogonerror)
+
 In the guarded trial, expect `native_initial_EnableCredSspSupport`,
 `native_set_EnableCredSspSupport`, `native_verify_EnableCredSspSupport` and
 `native_preconnect_EnableCredSspSupport`. Match the boolean `native_control_property` records to

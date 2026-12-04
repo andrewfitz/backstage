@@ -14,6 +14,7 @@
 
 #include "LimitedViewerChannel.h"
 #include "RdpDispatchDiagnostics.h"
+#include "RdpLogonEvent.h"
 
 #ifdef __MINGW32__
 // MinGW exports these documented Wtsapi32 imports, but its header omits them.
@@ -450,17 +451,31 @@ public:
         case 4: report_failure("rdp_disconnected", args); break;
         case 10: report_failure("rdp_fatal_error", args); break;
         case 18: report_failure("rdp_authentication_dialog", args); break;
-        case 22: report_failure("rdp_logon_error", args); break;
+        case 22: {
+            const auto code = event_code(args);
+            if (rdp_logon::continues(code))
+                std::printf("{\"event\":\"rdp_logon_continuing\",\"code\":%ld}\n", static_cast<long>(*code));
+            else
+                report_failure("rdp_logon_error", args);
+            break;
+        }
         }
         return S_OK;
     }
 private:
     LONG refs_ = 1;
 
+    static std::optional<std::int32_t> event_code(const DISPPARAMS* args) {
+        if (!args || args->cArgs != 1 || !args->rgvarg || args->rgvarg[0].vt != VT_I4)
+            return std::nullopt;
+        return args->rgvarg[0].lVal;
+    }
+
     void report_failure(const char* name, DISPPARAMS* args) {
         failed = true;
-        if (args && args->cArgs == 1 && args->rgvarg[0].vt == VT_I4)
-            std::printf("{\"event\":\"%s\",\"code\":%ld}\n", name, args->rgvarg[0].lVal);
+        const auto code = event_code(args);
+        if (code)
+            std::printf("{\"event\":\"%s\",\"code\":%ld}\n", name, static_cast<long>(*code));
         else
             std::printf("{\"event\":\"%s\"}\n", name);
     }
