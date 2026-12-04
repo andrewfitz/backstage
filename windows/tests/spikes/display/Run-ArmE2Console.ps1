@@ -387,7 +387,7 @@ function Get-E3PilotResult([string]$Mode, [ref]$EvidenceSha256) {
 function Invoke-Exercise {
     $exerciseMode = $config.exerciseMode
     if ($exerciseMode -isnot [string] -or
-        $exerciseMode -cnotin @('e2', 'e1-firstparty', 'e1-firstparty-doctor', 'e3-cursor', 'e8-pre-show')) {
+        $exerciseMode -cnotin @('e2', 'e1-firstparty', 'e1-firstparty-doctor', 'e3-cursor', 'e3-focus', 'e8-pre-show')) {
         throw 'Expected one exact protected console exercise mode.'
     }
     $result.exerciseMode = $exerciseMode
@@ -398,6 +398,14 @@ function Invoke-Exercise {
         }
     } elseif ($null -ne $e3Property) {
         throw 'Only the protected E3 exercise may carry cursor configuration.'
+    }
+    $focusProperty = $config.PSObject.Properties['e3Focus']
+    if ($exerciseMode -ceq 'e3-focus') {
+        if ($null -eq $focusProperty -or $focusProperty.Value -isnot [pscustomobject]) {
+            throw 'The protected focus exercise requires its own configuration.'
+        }
+    } elseif ($null -ne $focusProperty) {
+        throw 'Only the protected focus exercise may carry focus configuration.'
     }
     Assert-Baseline 'staging'
     Invoke-LoggedProbe 'discover' $probe (@('discover') + $pins)
@@ -436,6 +444,30 @@ function Invoke-Exercise {
     }
     Invoke-LoggedProbe 'control-contract' $contract @($device.devicePath)
     Assert-Baseline 'control-contract'
+    if ($exerciseMode -ceq 'e3-focus') {
+        $focus = $config.e3Focus
+        $runner = Join-Path $focus.stage 'run_e3_focus_control.py'
+        Invoke-LoggedProbe 'e3-focus' $focus.python @('-I', '-B', $runner, $focus.config)
+        $file = Get-Item -LiteralPath (Join-Path $config.output 'E3Focus\result.json')
+        if (($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $file.Length -gt 64KB) {
+            throw 'Unexpected E3 focus evidence.'
+        }
+        $measurement = Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json
+        $children = @($measurement.processes)
+        if ($measurement.diagnosticComplete -isnot [bool] -or !$measurement.diagnosticComplete -or
+            $measurement.cleanupVerified -isnot [bool] -or !$measurement.cleanupVerified -or
+            $measurement.measurement.diagnostic -cne 'guard interruption followed by fixture self-yield' -or
+            $children.Count -ne 3 -or (($children.name | Sort-Object) -join ',') -cne 'controller,observer,sink' -or
+            @($children | Where-Object {
+                $_.joined -isnot [bool] -or !$_.joined -or $null -eq $_.exit -or $_.exit -ne 0 -or
+                    $_.forced -isnot [bool] -or $_.forced -or @($_.errors).Count
+            }).Count) {
+            throw 'The protected ordinary focus diagnostic or its child joins did not verify.'
+        }
+        Assert-Baseline 'e3-focus'
+        $result.e3Focus = [ordered]@{ archiveSha256 = $focus.archiveSha256; measurement = $measurement }
+        return
+    }
     if ($exerciseMode -ceq 'e3-cursor') {
         $e3 = $e3Property.Value
         $repeat = $e3.PSObject.Properties['repeatMode']

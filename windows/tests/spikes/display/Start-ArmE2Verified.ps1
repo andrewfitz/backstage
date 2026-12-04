@@ -23,6 +23,7 @@ param(
     [switch]$E3Cursor,
     [switch]$E8PreShow,
     [string]$E3Archive,
+    [string]$E3FocusArchive,
     [guid]$E3VmUuid,
     [string]$E3QemuName,
     [int]$E3LauncherPid,
@@ -41,9 +42,13 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if ($FirstPartyE1Doctor -and -not $FirstPartyE1) { throw 'FirstPartyE1Doctor requires FirstPartyE1.' }
-if ($FirstPartyE1 -and $E3Cursor) { throw 'Select only one protected first-party E1 or E3 exercise.' }
-if ($E8PreShow -and ($FirstPartyE1 -or $E3Cursor)) { throw 'Select the protected E8 fixture separately.' }
-if (-not $E3Cursor -and @($PSBoundParameters.Keys | Where-Object { $_ -like 'E3*' -and $_ -ne 'E3Cursor' }).Count) {
+if (($FirstPartyE1 -and ($E3Cursor -or $E3FocusArchive)) -or ($E3Cursor -and $E3FocusArchive)) {
+    throw 'Select only one protected first-party E1 or E3 exercise.'
+}
+if ($E8PreShow -and ($FirstPartyE1 -or $E3Cursor -or $E3FocusArchive)) { throw 'Select the protected E8 fixture separately.' }
+if (-not $E3Cursor -and @($PSBoundParameters.Keys | Where-Object {
+    $_ -like 'E3*' -and $_ -notin @('E3Cursor', 'E3FocusArchive')
+}).Count) {
     throw 'E3 pins require the separate E3Cursor exercise.'
 }
 $doctorPins = [ordered]@{
@@ -412,6 +417,28 @@ if ($E3Cursor) {
     }
 }
 
+if ($E3FocusArchive) {
+    if ($TaskWaitSeconds -lt 125 -or $TaskWaitSeconds -gt 180) {
+        throw 'Use a 125-180 second cutoff for the protected focus exercise.'
+    }
+    $version = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+    if ([string]$version.CurrentBuildNumber -cne '26100' -or [int]$version.UBR -ne 9974) {
+        throw 'This sealed focus probe requires ARM64 Windows 26100.9974.'
+    }
+    $e3Names = @('backstage-display-probe.exe', 'events.exe', 'keys.exe', 'e8-launch.exe',
+        'e8-fixture.exe', 'run_e3_cursor.py', 'check_e3_focus_control.py', 'run_e3_focus_control.py')
+    $e3ArchiveHash = '1f8ed513656c240fd218d488d2c6a18a053facca1477f6ce818def0b9c60a025'
+    $e3 = Read-PinnedArchive $E3FocusArchive $e3ArchiveHash $e3Names
+    $e3Stage = Join-Path $programFiles.FullName ($run.Name -ireplace '^Backstage-E2-', 'Backstage-E3-')
+    if (Test-Path -LiteralPath $e3Stage) { throw 'Expected a fresh E3 focus stage.' }
+    $runtime = Join-Path $programFiles.FullName 'BackstageNative266ea5d\python'
+    Assert-PinnedRuntime $runtime 'b9a797d73f5775ff485160e08ef86bc7d2c9e0543a51220835e17db9ac5d50dd'
+    $e3FocusPin = @{
+        stage = $e3Stage; python = (Join-Path $runtime 'python.exe'); inputs = $e3.pins
+        archiveSha256 = $e3ArchiveHash
+    }
+}
+
 $acl = [Security.AccessControl.DirectorySecurity]::new()
 $acl.SetOwner([Security.Principal.SecurityIdentifier]::new($trustedOwners[1]))
 $acl.SetAccessRuleProtection($true, $false)
@@ -429,7 +456,7 @@ foreach ($name in $archiveNames) {
         throw "Protected input did not round-trip: $name."
     }
 }
-if ($E3Cursor) {
+if ($E3Cursor -or $E3FocusArchive) {
     [IO.Directory]::CreateDirectory($e3Stage, $acl) | Out-Null
     Assert-TrustedDirectory ([IO.DirectoryInfo]::new($e3Stage)) $false
     foreach ($name in $e3Names) {
@@ -455,5 +482,6 @@ $entryArgs = @{
     E8PreShow = $E8PreShow
 }
 if ($E3Cursor) { $entryArgs.E3CursorPin = $e3Pin }
+if ($E3FocusArchive) { $entryArgs.E3FocusPin = $e3FocusPin }
 $entryScript = Join-Path $bundle 'Invoke-ArmE2.ps1'
 & $entryScript @entryArgs

@@ -17,7 +17,8 @@ param(
     [switch]$FirstPartyE1,
     [switch]$FirstPartyE1Doctor,
     [switch]$E8PreShow,
-    [hashtable]$E3CursorPin
+    [hashtable]$E3CursorPin,
+    [hashtable]$E3FocusPin
 )
 
 Set-StrictMode -Version Latest
@@ -25,6 +26,9 @@ $ErrorActionPreference = 'Stop'
 if ($FirstPartyE1Doctor -and -not $FirstPartyE1) { throw 'FirstPartyE1Doctor requires FirstPartyE1.' }
 if ($FirstPartyE1 -and $PSBoundParameters.ContainsKey('E3CursorPin')) {
     throw 'Select only one protected first-party E1 or E3 exercise.'
+}
+if ($E3FocusPin -and ($FirstPartyE1 -or $E8PreShow -or $E3CursorPin)) {
+    throw 'Select the protected E3 focus exercise separately.'
 }
 if ($E8PreShow -and ($FirstPartyE1 -or $PSBoundParameters.ContainsKey('E3CursorPin'))) {
     throw 'Select the protected E8 fixture separately.'
@@ -263,6 +267,7 @@ function Save-ConsoleConfig {
         elseif ($FirstPartyE1Doctor.IsPresent) { 'e1-firstparty-doctor' }
         elseif ($FirstPartyE1.IsPresent) { 'e1-firstparty' }
         elseif ($null -ne $E3CursorPin) { 'e3-cursor' }
+        elseif ($null -ne $E3FocusPin) { 'e3-focus' }
         else { 'e2' }
     $payload = [ordered]@{
         output = $consoleOutput; consoleSid = $consoleSid.Value
@@ -284,9 +289,34 @@ function Save-ConsoleConfig {
         }
         $payload.e3Cursor = $e3Cursor
     }
+    if ($exerciseMode -ceq 'e3-focus') {
+        $payload.e3Focus = @{
+            stage = $E3FocusPin.stage; python = $E3FocusPin.python; config = $e3FocusConfig
+            archiveSha256 = $E3FocusPin.archiveSha256
+        }
+    }
     $payload | ConvertTo-Json -Depth 30 | Set-Content -LiteralPath $pending -Encoding UTF8
     if ([IO.File]::Exists($config)) { [IO.File]::Replace($pending, $config, [NullString]::Value) }
     else { [IO.File]::Move($pending, $config) }
+}
+function Save-E3FocusConfig {
+    $interfaceGuid = '75af3b33-656e-4d8b-b70a-2b58b93ebb38'
+    $focusInputs = @{}
+    foreach ($name in $E3FocusPin.inputs.Keys) {
+        $digest = $E3FocusPin.inputs[$name]
+        if ($digest -isnot [string] -or $digest -cnotmatch '\A[0-9a-fA-F]{64}\z') {
+            throw "Invalid E3 focus input SHA-256: $name."
+        }
+        $focusInputs[$name] = $digest.ToLowerInvariant()
+    }
+    [ordered]@{
+        output = (Join-Path $consoleOutput 'E3Focus')
+        computer = $ExpectedComputerName; machineGuid = $machineGuid; mac = $mac
+        devicePath = '\\?\ROOT#BACKSTAGEDISPLAY#0000#{' + $interfaceGuid + '}'
+        instanceId = $instance; interfaceGuid = $interfaceGuid
+        inputs = $focusInputs
+    } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $e3FocusConfig -Encoding ASCII
+    Assert-TrustedFile $e3FocusConfig
 }
 function Save-E3CursorConfig {
     $movement = foreach ($index in 0, 1) {
@@ -596,6 +626,7 @@ if ($FirstPartyE1) {
     $expectedFrameRequests = "$($frameTriggers[0])`n$($frameTriggers[1])`n"
 }
 $e3Config = Join-Path $inputs 'e3-cursor.json'
+$e3FocusConfig = Join-Path $inputs 'e3-focus.json'
 $nodeMarker = Join-Path $protected 'ws2-root-ownership.txt'
 $nodePending = Join-Path $protected 'ws2-root-registration-pending.txt'
 $instance = 'ROOT\BACKSTAGEDISPLAY\0000'
@@ -620,23 +651,26 @@ if ($FirstPartyE1) {
         configuration = 'not-started'; directory = $captureDirectory
         triggers = $frameTriggers; applied = @(); dumpsRemoved = $false
     }
-} elseif ($E3CursorPin) {
+} elseif ($E3CursorPin -or $E3FocusPin) {
+    $e3 = if ($E3FocusPin) { $E3FocusPin } else { $E3CursorPin }
     if ($TaskWaitSeconds -lt 125 -or $TaskWaitSeconds -gt 180) {
         throw 'Use a 125-180 second console cutoff for the E3 cursor exercise.'
     }
-    Assert-TrustedDirectory ([IO.DirectoryInfo]::new($E3CursorPin.stage)) $false
-    Assert-Arm64File $E3CursorPin.python
-    foreach ($name in $E3CursorPin.inputs.Keys) {
-        $file = Join-Path $E3CursorPin.stage $name
+    Assert-TrustedDirectory ([IO.DirectoryInfo]::new($e3.stage)) $false
+    Assert-Arm64File $e3.python
+    foreach ($name in $e3.inputs.Keys) {
+        $file = Join-Path $e3.stage $name
         Assert-TrustedFile $file
         if ($name.EndsWith('.exe')) { Assert-Arm64File $file }
-        if ((Get-FileHash -LiteralPath $file).Hash -ine $E3CursorPin.inputs[$name]) {
+        if ((Get-FileHash -LiteralPath $file).Hash -ine $e3.inputs[$name]) {
             throw "Protected E3 input failed verification: $name."
         }
     }
-    $report.exercise = if ($E3CursorPin.calibrationMode) { 'E3Calibration' } else { 'E3Cursor' }
-    $report.e3ArchiveSha256 = $E3CursorPin.archiveSha256
-    if ($E3CursorPin.ContainsKey('pilot')) {
+    $report.exercise = if ($E3FocusPin) { 'E3Focus' } elseif ($E3CursorPin.calibrationMode) {
+        'E3Calibration'
+    } else { 'E3Cursor' }
+    $report.e3ArchiveSha256 = $e3.archiveSha256
+    if ($E3CursorPin -and $E3CursorPin.ContainsKey('pilot')) {
         $report.exercise = 'E3Cursor'
         $report.e3PilotMode = $E3CursorPin.pilot.repeatMode
         $report.e3PilotOperatorNonce = $E3CursorPin.pilot.operatorNonce
@@ -751,6 +785,7 @@ try {
 
     Set-Phase 'exercise'
     if ($E3CursorPin) { Save-E3CursorConfig }
+    if ($E3FocusPin) { Save-E3FocusConfig }
     Save-ConsoleConfig
     $null = Invoke-ConsolePhase 'Exercise'
     $success = $true
