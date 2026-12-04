@@ -179,6 +179,38 @@ before connection, at login and at owned-child release. A successful trial
 provides a cloaked child connection. E5's frame test also needs a child-side
 paint fixture and matched capture from the viewer while it is cloaked.
 
+Build the standalone child paint fixture and portable protocol test with C++17.
+
+```bat
+cl /nologo /std:c++17 /EHsc /W4 /WX /MT E5ChildPaintFixture.cpp /link user32.lib gdi32.lib wtsapi32.lib
+cl /nologo /std:c++17 /EHsc /W4 /WX /MT E5ChildPaintProtocol.Tests.cpp
+E5ChildPaintProtocol.Tests.exe
+```
+
+The future visible-control launcher passes the persisted child session ID and
+WTS logon time as decimal arguments followed by a fresh, lowercase 32-digit
+hex nonce. Launch only the digest-pinned fixture in that owned child's default
+desktop, inherit only its command and acknowledgement pipe handles, and keep a
+verified process handle for joining. `ready`, `painted A` and `painted B` report
+fixture state. The fixture accepts `A`, `B`, `Q` in that order and requires all
+three commands before its 20-second deadline.
+
+The coordinator consumes samples from a separate capture of the pinned viewer
+window. Map the 320 × 320 fixture at child-desktop origin (64, 64) through the
+actual viewer's scale, padding and clipping. Read the center of each of its
+16 tiles in row order and use capture timestamps on the same monotonic clock
+as the coordinator. Send `A` and capture its fresh pattern, then send `B` and
+capture the changed pattern. Send `Q` only after both sample sets match and
+join the pinned fixture before releasing the child. The pipe callbacks alone
+show that GDI paint completed in the fixture. The independent viewer samples
+are the rendering evidence.
+
+The existing supervisor still releases the child immediately after ownership
+and logon. An integration must insert a bounded hold only in the separate frame
+trial, revalidate child ownership before release, and retain the current
+watchdogs and exact cleanup. The fixture and coordinator do not set WTS,
+install a Run entry, or change the normal viewer.
+
 Install `Invoke-LinkedChildSessionProbe.ps1` and the same-architecture prebuilt `ChildSessionProbe.exe` and `RdpNativeHost.exe` under `%ProgramFiles%\BackstageTests\E0ChildSession` in the dedicated guest. Use administrators or system ownership and write access for the kit, with read and execute access for the console account. Run the protected launcher from an existing elevated console for the signed-in user. Supply separate SHA-256 digests from the external trusted build. The launcher checks ownership, checks both digests, and holds both binaries open without write or delete sharing before invoking the supervisor. The supervisor independently repeats the checks before launching the viewer.
 
 ```powershell
