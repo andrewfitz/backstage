@@ -159,6 +159,7 @@ pub(crate) struct WarmPermit {
     yield_request: Option<PathBuf>,
     delegate: bool,
     extended_startup: bool,
+    flutter_child_diagnostic: bool,
 }
 
 impl WarmPermit {
@@ -279,11 +280,16 @@ impl WarmPermit {
             yield_request,
             delegate,
             extended_startup,
+            flutter_child_diagnostic: delegate && profile == "flutter" && flutter_v2,
         })
     }
 
     pub fn extended_startup(&self) -> bool {
         self.extended_startup
+    }
+
+    pub fn flutter_child_diagnostic(&self) -> bool {
+        self.flutter_child_diagnostic
     }
 
     pub fn fixture_argument(&self) -> Option<OsString> {

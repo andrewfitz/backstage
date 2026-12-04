@@ -514,18 +514,21 @@ fn run_operation(
     let element = trace("target-search", window, || {
         wait(Duration::from_secs(3), || uia.find(name))
     })?;
+    if diagnose_flutter_uia {
+        let reading = trace("flutter-uia-boundary", window, || {
+            flutter_uia_boundary(window, uia, watch)
+        });
+        let mut reading = reading.unwrap_or_else(
+            |error| json!({"status": "query-failed", "detail": format!("{error:#}")}),
+        );
+        reading["outerTargetPresent"] = json!(element.is_some());
+        emit(trial.annotate("flutter-uia-boundary", reading))?;
+        return Ok(result(
+            "read-only",
+            "Flutter child-root diagnostic completed",
+        ));
+    }
     let Some(element) = element else {
-        if diagnose_flutter_uia {
-            let reading = trace("flutter-uia-boundary", window, || {
-                flutter_uia_boundary(window, uia, watch)
-            });
-            let reading = reading.unwrap_or_else(|error| {
-                json!({
-                    "status": "query-failed", "detail": format!("{error:#}"),
-                })
-            });
-            emit(trial.annotate("flutter-uia-boundary", reading))?;
-        }
         return Ok(result(
             "unsupported",
             format!("UIA element {name} was absent"),
