@@ -27,6 +27,77 @@ internal static class E5FrameHoldTests
         if (!predicate) throw new InvalidOperationException("E5 frame hold test failed.");
     }
 
+
+    private sealed class VisibleRun : IE5VisibleProofRun
+    {
+        internal bool Exited;
+        internal int ExitCode;
+        internal int Stops;
+        internal string Line;
+        public bool TryGetExit(out int exitCode, out string resultLine)
+        {
+            exitCode = ExitCode;
+            resultLine = Line;
+            return Exited;
+        }
+        public void Stop() { ++Stops; }
+    }
+
+    private sealed class Launcher : IE5VisibleProofLauncher
+    {
+        internal E5VisibleProofRequest Request;
+        internal int Starts;
+        internal readonly VisibleRun Run = new VisibleRun();
+        public IE5VisibleProofRun Start(E5VisibleProofRequest request)
+        {
+            ++Starts;
+            Request = request;
+            return Run;
+        }
+    }
+
+    private static bool Refused(Action attempt)
+    {
+        try { attempt(); }
+        catch (InvalidOperationException) { return true; }
+        return false;
+    }
+
+    private static void TestVisibleProvider(ChildOwnership owner)
+    {
+        var launcher = new Launcher();
+        var region = new E5PaintRegion(64, 64, 320, 320);
+        string fixtureDigest = new string('a', 64), runnerDigest = new string('b', 64);
+        var proof = new E5VisibleProofProvider(launcher, region, fixtureDigest, runnerDigest);
+        Require(proof.Poll() == E5FrameResult.Failed);
+        using (var held = new Microsoft.Win32.SafeHandles.SafeProcessHandle(new IntPtr(123), false))
+        {
+            var target = new E5FrameTarget(held, 321, 456, new IntPtr(789), 42, 1024, 768);
+            var clipped = new E5VisibleProofProvider(launcher, new E5PaintRegion(900, 64, 320, 320), fixtureDigest, runnerDigest);
+            Require(Refused(() => clipped.Begin(target, owner)) && launcher.Starts == 0);
+            var invalid = new E5VisibleProofProvider(launcher, region, fixtureDigest, runnerDigest);
+            Require(Refused(() => invalid.Begin(target, new ChildOwnership(0, 5))) && launcher.Starts == 0);
+            proof.Begin(target, owner);
+            Require(launcher.Starts == 1 && launcher.Request.Viewer == target && launcher.Request.Child == owner &&
+                    launcher.Request.FixtureSha256 == fixtureDigest && launcher.Request.RunnerSha256 == runnerDigest &&
+                    launcher.Request.Region.Left == 64 && launcher.Request.Nonce.Length == 32 &&
+                    launcher.Request.Nonce.Trim("0123456789abcdef".ToCharArray()).Length == 0);
+            Require(Refused(() => proof.Begin(target, owner)) && launcher.Starts == 1);
+            Require(proof.Poll() == E5FrameResult.Pending);
+            launcher.Run.Exited = true;
+            launcher.Run.Line = "{\"event\":\"visible_frame_proof\",\"result\":\"captured\"}";
+            launcher.Run.ExitCode = 1;
+            Require(proof.Poll() == E5FrameResult.Failed);
+            launcher.Run.ExitCode = 0;
+            Require(proof.Poll() == E5FrameResult.Captured);
+            launcher.Run.Line += "\nextra";
+            Require(proof.Poll() == E5FrameResult.Failed);
+            proof.Stop();
+            proof.Stop();
+            Require(launcher.Run.Stops == 1 && !held.IsClosed && proof.Poll() == E5FrameResult.Failed);
+        }
+    }
+
     public static void Main()
     {
         var descriptor = new byte[] { 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10, 0, 0, 4, 0, 0, 0, 3, 0, 0 };
@@ -78,7 +149,8 @@ internal static class E5FrameHoldTests
         Require(expiredBeforeTarget.Poll() == E5FrameResult.Failed);
         expiredBeforeTarget.Stop();
         Require(noTarget.Target == null && noTarget.Stopped == 0);
-        Console.WriteLine("E5 frame hold tests passed.");
+        TestVisibleProvider(owner);
+        Console.WriteLine("E5 frame hold and visible provider tests passed.");
     }
 }
 #endif

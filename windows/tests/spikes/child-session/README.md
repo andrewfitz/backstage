@@ -184,8 +184,11 @@ Build the standalone child paint fixture and portable protocol test with C++17.
 ```bat
 cl /nologo /std:c++17 /EHsc /W4 /WX /MT E5ChildPaintFixture.cpp /link user32.lib gdi32.lib wtsapi32.lib
 cl /nologo /std:c++17 /EHsc /W4 /WX /MT E5ViewerCapture.cpp /link user32.lib gdi32.lib dwmapi.lib
+cl /nologo /std:c++17 /EHsc /W4 /WX /MT E5VisibleProof.cpp /link user32.lib gdi32.lib dwmapi.lib wtsapi32.lib
 cl /nologo /std:c++17 /EHsc /W4 /WX /MT E5ChildPaintProtocol.Tests.cpp
+cl /nologo /std:c++17 /EHsc /W4 /WX /MT E5VisibleProof.Tests.cpp
 E5ChildPaintProtocol.Tests.exe
+E5VisibleProof.Tests.exe
 ```
 
 The future visible-control launcher passes the persisted child session ID and
@@ -244,8 +247,32 @@ supervisor rechecks the window identity and WTS child before sending `F`
 to finish the frame trial. The hold budgets are 24 seconds in the supervisor
 and 25 seconds in the viewer, subject to the existing outer watchdog. A failed
 provider is stopped before the supervisor joins its viewer and applies the
-existing child cleanup. No provider that launches the child fixture is wired
-yet. The paint fixture and coordinator do not set WTS or install a Run entry.
+existing child cleanup. The paint fixture and coordinator do not set WTS or
+install a Run entry.
+
+Include `E5VisibleProofProvider.cs` to use the visible provider. Construct it
+with an exact mapped region, the fixture and runner SHA-256 pins, and a trusted
+`IE5VisibleProofLauncher`. The launcher implementation still needs to open and
+hold the exact binaries in the protected kit, start the fixed fixture in the
+owned child, give the runner its exclusive pipe endpoints and restricted process
+handles, drop the unused endpoints, and retain both cleanup jobs. The provider
+supplies the single-use nonce and requires the held runner's zero exit and exact
+captured result. The native runner also checks that the fixture image is the
+fixed sibling of the runner in the kit and that its held PID, creation time,
+session and WTS logon match. The launcher is responsible for verifying both SHA-256
+pins before process creation; the runner's sibling check supplements that pin.
+
+The launcher invokes `E5VisibleProof.exe` on the active parent console. It passes
+the viewer process handle, PID, creation FILETIME, HWND, thread ID, client width,
+and client height, then the mapped left, top, width and height. It follows those
+with the fixture process handle, PID, creation FILETIME, child session ID and
+WTS logon FILETIME, then the command-write and acknowledgement-read pipe handles
+and the nonce. All numeric values are decimal. The runner accepts one attempt
+with a 20-second total deadline. It consumes `ready`, `painted A` and `painted B`
+in order, captures both matching patterns from the actual viewer, sends `Q` and
+waits for the pinned fixture's successful exit. Failure closes the command pipe;
+the launcher must still terminate or join the owned processes before release.
+Only the final result is emitted. No viewer pixels are written to disk or stdout.
 
 Install `Invoke-LinkedChildSessionProbe.ps1` and the same-architecture prebuilt `ChildSessionProbe.exe` and `RdpNativeHost.exe` under `%ProgramFiles%\BackstageTests\E0ChildSession` in the dedicated guest. Use administrators or system ownership and write access for the kit, with read and execute access for the console account. Run the protected launcher from an existing elevated console for the signed-in user. Supply separate SHA-256 digests from the external trusted build. The launcher checks ownership, checks both digests, and holds both binaries open without write or delete sharing before invoking the supervisor. The supervisor independently repeats the checks before launching the viewer.
 

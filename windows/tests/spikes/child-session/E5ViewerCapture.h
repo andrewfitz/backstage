@@ -17,6 +17,7 @@ struct Target {
     HWND window;
     int width;
     int height;
+    DWORD windowThread = 0;
 };
 
 struct Frame {
@@ -40,7 +41,9 @@ inline bool verify_process(const Target& target) {
 inline bool visible_region(const Target& target, Region region, RECT& screen, DWORD& thread) {
     DWORD owner = 0;
     thread = GetWindowThreadProcessId(target.window, &owner);
-    if (thread == 0 || owner != target.pid || !IsWindowVisible(target.window)) return false;
+    if (thread == 0 || (target.windowThread != 0 && thread != target.windowThread) ||
+        owner != target.pid || !IsWindowVisible(target.window))
+        return false;
     const HWND root = GetAncestor(target.window, GA_ROOT);
     DWORD rootOwner = 0, cloak = 0;
     if (!root || !GetWindowThreadProcessId(root, &rootOwner) || rootOwner != target.pid || IsIconic(root) ||
