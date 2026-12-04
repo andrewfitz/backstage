@@ -597,6 +597,12 @@ fn run(mode: &str, endpoint: &str, output: PathBuf) -> Result<()> {
     if race && !session.muted()? {
         return Err("session mute did not read back during the first-tone race".into());
     }
+    if let Some(mute) = mute_qpc {
+        emit(
+            json!({"event":"race_mute_observed","recording":first.name,"fixture_pid":pid,
+            "session_notification_qpc":notification_qpc,"mute_qpc":mute,"mute_readback":true}),
+        )?;
+    }
     let interval = tone.finish()?;
     let command_qpc = interval.dispatch_qpc;
     let completed_qpc = interval.completed_qpc;
@@ -607,10 +613,20 @@ fn run(mode: &str, endpoint: &str, output: PathBuf) -> Result<()> {
         return Err("first-tone race mute arrived after fixture playback completed".into());
     }
     let first_detections = first.finish(command_qpc, completed_qpc, qpc_frequency);
+    // The fixture's renderer and the endpoint capture observe different
+    // streams. Keep their outcomes distinct if endpoint coverage is refused.
+    let tap_result = mute_qpc
+        .filter(|_| tap)
+        .map(|mute| render_tap::report(&tap_path, command_qpc, completed_qpc, mute, qpc_frequency))
+        .transpose();
+    if let Err(error) = &tap_result {
+        emit(json!({"event":"experimental_fixture_render_tap_failed","error":error.to_string()}))?;
+    }
     let process_result = process_read
         .map(|capture| capture.finish(command_qpc, completed_qpc))
         .transpose();
     let first_detections = first_detections?;
+    tap_result?;
     process_result?;
     sessions.assert_same_endpoints()?;
     sessions.assert_same_session(&session)?;
@@ -621,9 +637,6 @@ fn run(mode: &str, endpoint: &str, output: PathBuf) -> Result<()> {
     }))?;
 
     if race {
-        if let Some(mute) = mute_qpc.filter(|_| tap) {
-            render_tap::report(&tap_path, command_qpc, completed_qpc, mute, qpc_frequency)?;
-        }
         restore.restore()?;
     } else {
         if first_detections[endpoint_index] < 3
