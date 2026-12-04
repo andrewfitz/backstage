@@ -70,6 +70,28 @@ runs the executable against short-lived, locally generated signing keys and
 fixture bundles. Windows tests select the host's native architecture. On macOS
 and Linux the successful staging test covers both choices.
 
-The current commands consume downloaded files and stop at staging. Product
-updates still require WinSparkle runtime integration and a qualified installer
-handoff coordinated with daemon shutdown and driver replacement.
+## Manual WinSparkle staging
+
+Windows also exposes a manual WinSparkle command.
+
+```text
+backstage-update.exe sparkle-stage <bundle-dir> <staging-dir>
+```
+
+Supply the appcast and signed manifest in the bundle directory. WinSparkle
+downloads the installer from the Windows feed, and the callback re-verifies
+the downloaded bytes against the already verified local release context.
+The callback finishes staging synchronously before WinSparkle can reclaim its
+download. It returns handled on success and the documented error code on
+failure. WinSparkle's default installer execution is disabled because no
+callback path returns the fallback code. Automatic checks are disabled.
+[WinSparkle callback contract](https://winsparkle.org/c-api/callbacks/)
+
+A qualified build must provide the lowercase SHA-256 of its reviewed native
+WinSparkle DLL in `BACKSTAGE_WINSPARKLE_X64_SHA256` or
+`BACKSTAGE_WINSPARKLE_ARM64_SHA256` at compile time. Package the corresponding
+DLL beside the updater. The manual command requires that pinned SHA-256 and
+native PE32+ DLL headers before loading the absolute path. This branch has
+no pinned release DLL or live feed qualification. The manual command stages
+only. Daemon shutdown, driver replacement and installer execution remain
+outside the staging command.

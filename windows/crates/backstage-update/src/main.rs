@@ -3,7 +3,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -12,6 +12,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 mod appcast;
+#[cfg(any(windows, test))]
+mod sparkle_session;
+#[cfg(windows)]
+mod winsparkle;
 
 const RELEASE_PUBLIC_KEY: &str = env!("BACKSTAGE_SPARKLE_PUBLIC_KEY");
 const MAX_INSTALLER_BYTES: u64 = 128 * 1024 * 1024;
@@ -20,7 +24,7 @@ const MAX_KEY_OR_SIGNATURE_BYTES: u64 = 256;
 
 const COMMANDS: &str = "Usage:\n  backstage-update stage <bundle-dir> <staging-dir>\n  backstage-update stage-fixture <test-public-key> <bundle-dir> <staging-dir>";
 #[cfg(windows)]
-const PLATFORM_USAGE: &str = "";
+const PLATFORM_USAGE: &str = "\n  backstage-update sparkle-stage <bundle-dir> <staging-dir>";
 #[cfg(not(windows))]
 const PLATFORM_USAGE: &str = "\nAppend x64 or arm64 to either command on this platform.";
 
@@ -93,6 +97,23 @@ fn run(args: Vec<OsString>) -> Result<()> {
         _ => return Err(usage().into()),
     };
 
+    #[cfg(windows)]
+    if let [command, bundle, stage] = args
+        && command == "sparkle-stage"
+    {
+        let key = VerifyingKey::from_bytes(&decode_base64(RELEASE_PUBLIC_KEY)?)?;
+        let update = prepare_update(
+            key,
+            Path::new(bundle),
+            Path::new(stage),
+            architecture,
+            false,
+        )?;
+        let staged = winsparkle::manual_stage(update, architecture)?;
+        println!("{}", serde_json::to_string(&staged)?);
+        return Ok(());
+    }
+
     let (public_key, bundle, stage, fixture) = match args {
         [command, bundle, stage] if command == "stage" => {
             (RELEASE_PUBLIC_KEY.to_owned(), bundle, stage, false)
@@ -109,13 +130,14 @@ fn run(args: Vec<OsString>) -> Result<()> {
         _ => return Err(usage().into()),
     };
     let key = VerifyingKey::from_bytes(&decode_base64(&public_key)?)?;
-    let staged = stage_update(
-        &key,
+    let update = prepare_update(
+        key,
         Path::new(bundle),
         Path::new(stage),
         architecture,
         fixture,
     )?;
+    let staged = update.stage(&Path::new(bundle).join(&update.name))?;
     println!("{}", serde_json::to_string(&staged)?);
     Ok(())
 }
@@ -146,13 +168,22 @@ fn native_architecture() -> Result<Architecture> {
     }
 }
 
-fn stage_update(
-    key: &VerifyingKey,
+struct PreparedUpdate {
+    key: VerifyingKey,
+    installer: Installer,
+    signature: Signature,
+    staging_dir: PathBuf,
+    name: String,
+    version: String,
+}
+
+fn prepare_update(
+    key: VerifyingKey,
     bundle: &Path,
     staging_dir: &Path,
     architecture: Architecture,
     fixture: bool,
-) -> Result<Staged> {
+) -> Result<PreparedUpdate> {
     let manifest_bytes = read_bounded(&bundle.join("manifest.json"), MAX_MANIFEST_BYTES)?;
     let manifest_sig = read_bounded(
         &bundle.join("manifest.json.sig"),
@@ -205,37 +236,54 @@ fn stage_update(
         &installer.ed_signature,
         fixture.then_some(name.as_str()),
     )?;
-    let installer_bytes = read_bounded(&bundle.join(&name), installer.size)?;
-    if installer_bytes.len() as u64 != installer.size {
-        return Err("installer size does not match the manifest".into());
-    }
-    let digest = format!("{:x}", Sha256::digest(&installer_bytes));
-    if digest != installer.sha256 {
-        return Err("installer SHA-256 does not match the manifest".into());
-    }
     let signature = Signature::from_bytes(&decode_base64(&installer.ed_signature)?);
-    key.verify_strict(&installer_bytes, &signature)
-        .map_err(|_| "installer signature is invalid")?;
-    validate_executable(&installer_bytes, architecture)?;
-
-    // Publish only the bytes we verified, atomically and without replacing another file.
-    let staging_dir = staging_dir.canonicalize()?;
-    let path = staging_dir.join(name);
-    let display_path = path.to_str().ok_or("staging path must be valid Unicode")?;
-    let mut temporary = tempfile::NamedTempFile::new_in(&staging_dir)?;
-    temporary.write_all(&installer_bytes)?;
-    temporary.as_file().sync_all()?;
-    temporary.persist_noclobber(&path)?;
-    Ok(Staged {
+    Ok(PreparedUpdate {
+        key,
+        installer,
+        signature,
+        staging_dir: staging_dir.canonicalize()?,
+        name,
         version: manifest.version,
-        architecture,
-        sha256: digest,
-        path: display_path.to_owned(),
     })
 }
 
+impl PreparedUpdate {
+    fn stage(&self, source: &Path) -> Result<Staged> {
+        let installer = &self.installer;
+        let installer_bytes = read_bounded(source, installer.size)?;
+        if installer_bytes.len() as u64 != installer.size {
+            return Err("installer size does not match the manifest".into());
+        }
+        let digest = format!("{:x}", Sha256::digest(&installer_bytes));
+        if digest != installer.sha256 {
+            return Err("installer SHA-256 does not match the manifest".into());
+        }
+        self.key
+            .verify_strict(&installer_bytes, &self.signature)
+            .map_err(|_| "installer signature is invalid")?;
+        validate_pe(&installer_bytes, installer.architecture, false)?;
+
+        // Publish only the bytes we verified, atomically and without replacing another file.
+        let path = self.staging_dir.join(&self.name);
+        let display_path = path.to_str().ok_or("staging path must be valid Unicode")?;
+        let mut temporary = tempfile::NamedTempFile::new_in(&self.staging_dir)?;
+        temporary.write_all(&installer_bytes)?;
+        temporary.as_file().sync_all()?;
+        temporary.persist_noclobber(&path)?;
+        Ok(Staged {
+            version: self.version.clone(),
+            architecture: installer.architecture,
+            sha256: digest,
+            path: display_path.to_owned(),
+        })
+    }
+}
+
 fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>> {
-    let file = File::open(path)?;
+    read_bounded_file(&File::open(path)?, path, max)
+}
+
+fn read_bounded_file(file: &File, path: &Path, max: u64) -> Result<Vec<u8>> {
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(format!("{} must be a regular file", path.display()).into());
@@ -278,7 +326,7 @@ fn parse_version(version: &str) -> Result<[u16; 3]> {
     Ok(parsed)
 }
 
-fn validate_executable(bytes: &[u8], architecture: Architecture) -> Result<()> {
+fn validate_pe(bytes: &[u8], architecture: Architecture, dll: bool) -> Result<()> {
     if bytes.get(0..2) != Some(b"MZ") {
         return Err("installer is missing the DOS executable header".into());
     }
@@ -299,9 +347,10 @@ fn validate_executable(bytes: &[u8], architecture: Architecture) -> Result<()> {
     }
     let optional_size = u16::from_le_bytes(header[20..22].try_into()?) as usize;
     let characteristics = u16::from_le_bytes(header[22..24].try_into()?);
+    let expected_flags = if dll { 0x2002 } else { 0x0002 };
     if optional_size < 112
         || 24 + optional_size > header.len()
-        || characteristics & 0x2002 != 0x0002
+        || characteristics & 0x2002 != expected_flags
         || &header[24..26] != b"\x0b\x02"
     {
         return Err("installer is not a PE32+ executable".into());
