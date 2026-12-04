@@ -37,6 +37,8 @@ const FLUTTER_DELEGATE_KIT: &str = r"C:\Program Files\BackstageSensesFlutterDele
 const FLUTTER_DELEGATE_RESULTS: &str = r"C:\BackstageE0\senses-flutter-delegate-results";
 const ELECTRON_DELEGATE_KIT: &str = r"C:\Program Files\BackstageSensesElectronDelegate";
 const ELECTRON_DELEGATE_RESULTS: &str = r"C:\BackstageE0\senses-electron-delegate-results";
+const ELECTRON_DELEGATE_V2_KIT: &str = r"C:\Program Files\BackstageSensesElectronDelegateV2";
+const ELECTRON_DELEGATE_V2_RESULTS: &str = r"C:\BackstageE0\senses-electron-delegate-v2-results";
 
 pub(crate) struct Permit(());
 type ControlProof = (RECT, POINT, u32);
@@ -168,8 +170,15 @@ impl WarmPermit {
         let entry =
             warm_fixture_entry(profile, operation).context("unknown owned warm input case")?;
         let running = std::env::current_exe()?;
+        let electron_v2 = same_path(
+            &running,
+            &Path::new(ELECTRON_DELEGATE_V2_KIT).join("senses-probe.exe"),
+        );
         let (kit, results) = match (delegate, fixture_yield, profile) {
             (true, _, "flutter") => (FLUTTER_DELEGATE_KIT, FLUTTER_DELEGATE_RESULTS),
+            (true, _, "electron") if electron_v2 => {
+                (ELECTRON_DELEGATE_V2_KIT, ELECTRON_DELEGATE_V2_RESULTS)
+            }
             (true, _, _) => (ELECTRON_DELEGATE_KIT, ELECTRON_DELEGATE_RESULTS),
             (false, true, "flutter") => (FLUTTER_YIELD_KIT, FLUTTER_YIELD_RESULTS),
             (false, true, _) => (YIELD_KIT, YIELD_RESULTS),

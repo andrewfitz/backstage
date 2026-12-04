@@ -9,6 +9,19 @@
 
 namespace {
 
+const wchar_t* ExpectedProbe() {
+  wchar_t image[1024]{};
+  const DWORD length = GetModuleFileNameW(nullptr, image, 1024);
+  if (!length || length == 1024) return nullptr;
+  if (_wcsicmp(image, LR"(C:\Program Files\BackstageSensesElectronDelegate\fixtures\electron\electron.exe)") == 0) {
+    return LR"(C:\Program Files\BackstageSensesElectronDelegate\senses-probe.exe)";
+  }
+  if (_wcsicmp(image, LR"(C:\Program Files\BackstageSensesElectronDelegateV2\fixtures\electron\electron.exe)") == 0) {
+    return LR"(C:\Program Files\BackstageSensesElectronDelegateV2\senses-probe.exe)";
+  }
+  return nullptr;
+}
+
 FARPROC WINAPI LoadElectron(unsigned notification, PDelayLoadInfo info) {
   if (notification == dliNotePreLoadLibrary && _stricmp(info->szDll, "node.exe") == 0) {
     return reinterpret_cast<FARPROC>(GetModuleHandleW(nullptr));
@@ -29,9 +42,9 @@ napi_value Delegate(napi_env env, napi_callback_info info) {
       length > 0 && length < sizeof request - 1) {
     HWND fixture{};
     std::memcpy(&fixture, handle, sizeof fixture);
-    granted = backstage_fixture::DelegateForeground(
-        fixture, std::string(request, length),
-        LR"(C:\Program Files\BackstageSensesElectronDelegate\senses-probe.exe)");
+    if (const auto* probe = ExpectedProbe()) {
+      granted = backstage_fixture::DelegateForeground(fixture, std::string(request, length), probe);
+    }
   }
   napi_value result{};
   napi_get_boolean(env, granted, &result);
