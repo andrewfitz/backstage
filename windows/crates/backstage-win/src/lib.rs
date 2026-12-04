@@ -1,5 +1,10 @@
 //! Shared Windows platform requirements.
 
+#[cfg(any(windows, test))]
+mod machine_launch_gate;
+#[cfg(windows)]
+pub use machine_launch_gate::{MachineLaunchGate, MachineLaunchGateError};
+
 #[cfg(any(test, all(windows, feature = "wgc")))]
 mod wgc;
 #[cfg(all(windows, feature = "wgc"))]
