@@ -114,3 +114,10 @@ The pinned guard removed the two empty lock files and the empty owned
 directories after Inno exited. The later outer launcher verified the closed
 uninstall receipt during its native ARM64 install, repair, upgrade, and uninstall
 cycle. [Native test log](../docs/vm-log.md) · [Outer launcher coverage](LAUNCHER.md)
+
+Native ARM64 and x64 `deb515e` packages exercised the optional updater
+under `/APPFILES=1`. The four-file package installed the pinned updater and
+its DWORD ownership receipt. Same-version replacement with the three-file
+package removed both while retaining the three required executables. On x64,
+reapplying the four-file package restored the updater and its receipt.
+[Native test log](../docs/vm-log.md)

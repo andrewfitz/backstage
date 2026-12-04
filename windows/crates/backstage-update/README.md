@@ -81,6 +81,18 @@ checks rejected the same manifest and left staging empty. The x64 upgrade
 ran from the native staged path. The ARM64 upgrade used an independently
 verified copy with the same SHA-256 as the staged file. [Native test log](../../docs/vm-log.md)
 
+For an app-files installation, build the native updater and supply its
+trusted build digest with `--updater-sha256` when composing the outer
+package. Install with `/APPFILES=1` and invoke
+`%ProgramFiles%\Backstage\backstage-update.exe` explicitly. The local
+staging commands work without a WinSparkle DLL.
+[Outer package instructions](../../installer/LAUNCHER.md)
+
+On native ARM64 and x64, the installed `deb515e` verifier checked a local
+0.1.1 fixture. The release-key command refused the fixture signature, and
+the fixture-key command staged the exact installer for its architecture.
+[Native test log](../../docs/vm-log.md)
+
 ## Manual WinSparkle staging
 
 Windows also exposes a manual WinSparkle command.

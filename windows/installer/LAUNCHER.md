@@ -78,3 +78,13 @@ All four operations exited zero. The installed executable hashes matched each
 version, and the final machine and user PATH values matched the baseline.
 Both machine-phase tests started elevated. Interactive UAC handoff still
 needs native coverage. [VM log](../docs/vm-log.md)
+
+The `deb515e` outer launchers completed native `/APPFILES=1` cycles with
+both package variants. On ARM64, same-package repair retained the verified
+updater and its ownership receipt. On x64, replacing the four-file package
+with the three-file package and then restoring the four-file package
+preserved the single owned machine PATH entry throughout. Guarded uninstall
+restored the original machine PATH and registry baseline on both
+architectures. On x64 the independent signed-out postflight also confirmed the original
+PATH value type and the absence of app files, state, and setup scratch.
+[Native test log](../docs/vm-log.md)
