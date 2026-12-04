@@ -7,6 +7,7 @@ import socket
 import struct
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -43,18 +44,19 @@ def frame(kind, body, *, authenticate=True):
 
 
 def receive(sock, kind):
-    source = sock.makefile("rb", buffering=0)
-    try:
-        length, = struct.unpack(">I", source.read(4))
-        data = source.read(length)
-        while len(data) < length:
-            chunk = source.read(length - len(data))
+    def read_exact(size, part):
+        data = bytearray()
+        while len(data) < size:
+            chunk = sock.recv(size - len(data))
             if not chunk:
-                raise AssertionError("Early end of E3 mock response")
-            data += chunk
-        message = json.loads(data)
-    finally:
-        source.close()
+                raise AssertionError(
+                    f"Truncated E3 mock {kind} response {part}: got {len(data)} of {size} bytes"
+                )
+            data.extend(chunk)
+        return data
+
+    length, = struct.unpack(">I", read_exact(4, "header"))
+    message = json.loads(read_exact(length, "body"))
     assert message["kind"] == kind and message["version"] == "e3-cursor-batch-1"
     unsigned = dict(message)
     assert unsigned.pop("signature") == signature(unsigned)
@@ -249,7 +251,8 @@ class LoopbackTests(unittest.TestCase):
 
         native = Guard()
         listener = guest.bind_loopback()
-        addresses = listener.getsockname()
+        self.addCleanup(listener.close)
+        endpoint = listener.getsockname()
         outcome = Queue()
         frames = 0
 
@@ -257,10 +260,17 @@ class LoopbackTests(unittest.TestCase):
             nonlocal frames
             frames += 1
 
+        # Transcript length is a protocol assertion. Advance the guest clock with
+        # frame progress so the batch deadline does not depend on runner load.
+        def transcript_time_ns():
+            return (frames + 1) * 100_000
+
         def run():
             try:
-                guest.serve(listener, KEY, identity, native, audit=audit,
-                            hard_deadline_ns=time.monotonic_ns() + 45_000_000_000)
+                clock = SimpleNamespace(monotonic_ns=transcript_time_ns, sleep=time.sleep)
+                with patch.object(guest, "time", clock):
+                    guest.serve(listener, KEY, identity, native, audit=audit,
+                                hard_deadline_ns=transcript_time_ns() + 45_000_000_000)
             except Exception as error:
                 outcome.put(error)
             else:
@@ -269,7 +279,7 @@ class LoopbackTests(unittest.TestCase):
         server = threading.Thread(target=run)
         server.start()
         self.addCleanup(server.join, 4)
-        with socket.create_connection(addresses, timeout=3) as sock:
+        with socket.create_connection(endpoint, timeout=3) as sock:
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             sock.sendall(frame("begin", session))
             self.assertEqual(receive(sock, "hello")["identity"], identity)
