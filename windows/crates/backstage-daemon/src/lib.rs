@@ -1,6 +1,8 @@
 //! The per-user Backstage daemon and its command dispatcher.
 
 mod commands;
+#[cfg(any(windows, test))]
+mod guard_check;
 pub mod parity;
 mod settings;
 #[cfg(test)]

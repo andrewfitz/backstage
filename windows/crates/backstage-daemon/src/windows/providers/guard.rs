@@ -8,6 +8,7 @@ use backstage_guard::{
 use backstage_launch::Monitor;
 
 use super::super::console::{ConsoleObservation, ConsoleObserver};
+use crate::guard_check::{check_scope, lost_scope};
 
 pub(super) const UNQUALIFIED: &str = "the native cursor and focus guard has not been qualified";
 
@@ -115,32 +116,24 @@ impl ActiveGuard {
 
     pub fn check(
         &self,
-        verify_output: impl FnOnce() -> BackendResult<Output>,
+        verify_output: impl Fn() -> BackendResult<Output>,
     ) -> BackendResult<&Output> {
         let live = || {
             self.actor.status() == GuardActorStatus::Active
                 && self.console_lease.is_live()
                 && self.private_session.is_live()
         };
-        let lost_scope = || guard_error("the native guard lost its qualified output scope");
-        let failure = if live() {
-            // The worker's last sample may predate a desktop or focus change.
-            // Observe on both sides of the exact output-authority check.
-            let decision = Guard::default().check(&[], &[self.output.bounds], || {
-                verify_output().is_ok_and(|current| current == self.output) && live()
-            });
-            match decision {
-                GuardDecision::Allow if live() => return Ok(&self.output),
-                GuardDecision::Allow | GuardDecision::Pause(PauseReason::SafetyUnproven) => {
-                    lost_scope()
-                }
-                GuardDecision::Pause(reason) => guard_error(reason),
-            }
-        } else {
-            lost_scope()
-        };
-        self.revoke();
-        Err(failure)
+        check_scope(
+            live,
+            || self.revoke(),
+            || verify_output().is_ok_and(|current| current == self.output),
+            |prove| match Guard::default().check(&[], &[self.output.bounds], prove) {
+                GuardDecision::Allow => Ok(()),
+                GuardDecision::Pause(PauseReason::SafetyUnproven) => Err(lost_scope()),
+                GuardDecision::Pause(reason) => Err(guard_error(reason)),
+            },
+        )?;
+        Ok(&self.output)
     }
 
     pub fn revoke(&self) {
