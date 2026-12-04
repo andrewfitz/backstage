@@ -46,8 +46,23 @@ try {
         # The plugin resolves the native root window when it registers.
         $window = $window.Replace("$registration`r`n", '').Replace("$registration`n", '')
         $window = $window.Replace($parenting, "$parenting`n$registration`n$callback")
-        [IO.File]::WriteAllText($windowPath, $window)
     }
+
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'owned_yield.h') -Destination (Split-Path $windowPath) -Force
+    if (-not $window.Contains('backstage_fixture::ArmYield')) {
+        $include = '#include "flutter_window.h"'
+        $startup = '    this->Show();'
+        $message = '  // Give Flutter, including plugins, an opportunity to handle window messages.'
+        foreach ($anchor in @($include, $startup, $message)) {
+            if ([regex]::Matches($window, [regex]::Escape($anchor)).Count -ne 1) {
+                throw 'The Flutter runner window template has changed.'
+            }
+        }
+        $window = $window.Replace($include, ($include + [Environment]::NewLine + '#include "owned_yield.h"'))
+        $window = $window.Replace($startup, ($startup + [Environment]::NewLine + '    backstage_fixture::ArmYield(GetHandle());'))
+        $window = $window.Replace($message, ('  if (backstage_fixture::HandleYield(hwnd, message, wparam)) return 0;' + [Environment]::NewLine + $message))
+    }
+    [IO.File]::WriteAllText($windowPath, $window)
 
     flutter build windows --release
     if ($LASTEXITCODE -ne 0) { throw 'Flutter could not build the fixture.' }

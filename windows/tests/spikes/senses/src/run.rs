@@ -13,7 +13,7 @@ senses-probe capture <wgc|printwindow> <uncovered|covered|locked|uac> <fixture> 
 senses-probe input <operation> <plain|pretend> <cold|warm> <fixture> <absolute.exe> [fixture args...]
 senses-probe input-guided <uia-invoke|posted-click> plain cold win32 <absolute.exe> [--activate-owned-control]
 senses-probe input-warm-owned <uia-invoke|posted-click> plain warm <flutter|electron> <absolute.exe> [fixture args...]
-senses-probe input-warm-yield uia-invoke plain warm electron <absolute.exe> [fixture args...]
+senses-probe input-warm-yield <uia-invoke|posted-click> plain warm <flutter|electron> <absolute.exe> [fixture args...]
 senses-probe list";
 
 pub fn run(arguments: Vec<OsString>) -> Result<u8> {

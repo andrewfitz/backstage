@@ -31,6 +31,8 @@ const WARM_RESULTS: &str = r"C:\BackstageE0\senses-framework-warm-results";
 const FRAMEWORK_FIXTURES: &str = r"C:\Program Files\BackstageSensesFrameworks\fixtures";
 const YIELD_KIT: &str = r"C:\Program Files\BackstageSensesFrameworksYield";
 const YIELD_RESULTS: &str = r"C:\BackstageE0\senses-framework-yield-results";
+const FLUTTER_YIELD_KIT: &str = r"C:\Program Files\BackstageSensesFrameworksFlutterYield";
+const FLUTTER_YIELD_RESULTS: &str = r"C:\BackstageE0\senses-framework-flutter-yield-results";
 
 pub(crate) struct Permit(());
 type ControlProof = (RECT, POINT, u32);
@@ -160,15 +162,10 @@ impl WarmPermit {
         let entry =
             warm_fixture_entry(profile, operation).context("unknown owned warm input case")?;
         let running = std::env::current_exe()?;
-        ensure!(
-            !fixture_yield || (profile == "electron" && operation == "uia-invoke"),
-            "fixture yield requires the protected Electron Invoke case"
-        );
-        let kit = if fixture_yield { YIELD_KIT } else { WARM_KIT };
-        let results = if fixture_yield {
-            YIELD_RESULTS
-        } else {
-            WARM_RESULTS
+        let (kit, results) = match (fixture_yield, profile) {
+            (true, "flutter") => (FLUTTER_YIELD_KIT, FLUTTER_YIELD_RESULTS),
+            (true, _) => (YIELD_KIT, YIELD_RESULTS),
+            (false, _) => (WARM_KIT, WARM_RESULTS),
         };
         let fixtures = if fixture_yield {
             Path::new(kit).join("fixtures")
