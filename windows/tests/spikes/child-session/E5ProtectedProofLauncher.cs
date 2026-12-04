@@ -239,7 +239,35 @@ internal sealed partial class LimitedNativeViewer
             else
                 exitCode = exitCode == 0 ? 1 : exitCode;
             ChildSessionProbe.Trace("e5_paint_runner_exit", "\"exit_code\":" + exitCode);
+            TraceRunnerStartupRefusal(exitCode);
             return true;
+        }
+
+        private static void TraceRunnerStartupRefusal(int code)
+        {
+            string stage = code switch
+            {
+                60 => "challenge",
+                61 => "transport",
+                62 => "pipe_type",
+                63 => "fixture_process",
+                64 => "region",
+                65 => "viewer_process",
+                66 => "control_window",
+                67 => "root_window",
+                68 => "client_dimensions",
+                69 => "client_mapping",
+                70 => "monitor_bounds",
+                71 => "sample_point",
+                72 => "wgc_target",
+                73 => "arguments",
+                74 => "dpi_context",
+                75 => "fixture_image",
+                76 => "child_session",
+                _ => null
+            };
+            if (stage != null)
+                ChildSessionProbe.Trace("e5_paint_capture_startup_refused_stage", "\"stage\":\"" + stage + "\",\"exit_code\":" + code);
         }
 
         private string ReadRunnerResult()
