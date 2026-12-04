@@ -88,6 +88,25 @@ function Assert-Pin([string]$Path, [string]$Hash) {
     }
 }
 
+function Get-SignerValidity([datetime]$UtcNow, [TimeZoneInfo]$Zone = [TimeZoneInfo]::Local) {
+    if ($UtcNow.Kind -ne [DateTimeKind]::Utc) { throw 'Expected a UTC clock reading.' }
+    $start = $UtcNow.AddTicks(-($UtcNow.Ticks % [TimeSpan]::TicksPerSecond))
+    $end = $start.AddDays(1)
+    $localStart = [TimeZoneInfo]::ConvertTimeFromUtc($start, $Zone)
+    $localEnd = [TimeZoneInfo]::ConvertTimeFromUtc($end, $Zone)
+    if ($Zone.IsAmbiguousTime($localStart) -or $Zone.IsAmbiguousTime($localEnd)) {
+        throw 'The signing window endpoint falls in an ambiguous local clock hour.'
+    }
+    return @{ StartUtc = $start; EndUtc = $end; StartLocal = $localStart; EndLocal = $localEnd }
+}
+
+function Assert-ExactSignerValidity($Certificate, [hashtable]$Validity) {
+    if ($Certificate.NotBefore.ToUniversalTime() -ne $Validity.StartUtc -or
+        $Certificate.NotAfter.ToUniversalTime() -ne $Validity.EndUtc) {
+        throw 'The exported signer does not have the exact requested 24-hour UTC validity interval.'
+    }
+}
+
 function Invoke-Bridge([string]$Operation, [string[]]$Arguments) {
     $result = @(& $bridgePath $Operation $machine @Arguments)
     if ($LASTEXITCODE -ne 0) { throw "Driver setup $Operation failed with exit $LASTEXITCODE." }
@@ -342,6 +361,7 @@ try {
         subject = "CN=Backstage Display $id"; thumbprint = $null; trustedStores = @()
         publishedInf = $null; infSha256 = $InfSha256; dllSha256 = $null; catSha256 = $null; signerSha256 = $null
         priorOperation = $previousId
+        signerNotBeforeUtc = $null; signerNotAfterUtc = $null
     }
     Save-State
     if (@(Get-ChildItem Cert:\CurrentUser\My | Where-Object Subject -CEQ $state.subject).Count) {
@@ -352,17 +372,26 @@ try {
     $deviceCommitted = $false
     try {
         try {
+            $validity = Get-SignerValidity ([DateTime]::UtcNow)
             $keyOptions = @{
                 Type = 'CodeSigningCert'; Subject = $state.subject; CertStoreLocation = 'Cert:\CurrentUser\My'
-                KeyExportPolicy = 'NonExportable'; KeyAlgorithm = 'RSA'; HashAlgorithm = 'SHA256'; NotAfter = [DateTime]::UtcNow.AddDays(1)
+                KeyExportPolicy = 'NonExportable'; KeyAlgorithm = 'RSA'; HashAlgorithm = 'SHA256'
+                NotBefore = $validity.StartLocal; NotAfter = $validity.EndLocal
             }
             $key = New-SelfSignedCertificate @keyOptions
             $state.thumbprint = $key.Thumbprint
             Save-State
+            Export-Certificate -Cert $key -FilePath $certificatePath | Out-Null
+            $certificate = [Security.Cryptography.X509Certificates.X509Certificate2]::new($certificatePath)
+            if ($certificate.Thumbprint -ine $state.thumbprint -or $certificate.Subject -cne $state.subject -or
+                $certificate.HasPrivateKey) { throw 'The exported public signer differs from the created signing certificate.' }
+            Assert-ExactSignerValidity $certificate $validity
+            $state.signerNotBeforeUtc = $certificate.NotBefore.ToUniversalTime().ToString('o')
+            $state.signerNotAfterUtc = $certificate.NotAfter.ToUniversalTime().ToString('o')
+            Save-State
             Invoke-LocalTool $signToolPath @('sign','/fd','SHA256','/sha1',$state.thumbprint,$dll)
             Invoke-LocalTool $inf2CatPath @("/driver:$package",'/os:10_GE_X64','/uselocaltime')
             Invoke-LocalTool $signToolPath @('sign','/fd','SHA256','/sha1',$state.thumbprint,$cat)
-            Export-Certificate -Cert $key -FilePath $certificatePath | Out-Null
         } finally {
             if ($key) {
                 $entry = "Cert:\CurrentUser\My\$($key.Thumbprint)"
@@ -370,7 +399,6 @@ try {
                 if (Test-Path -LiteralPath $entry) { throw 'The signing certificate remains in the personal store.' }
             }
         }
-        $certificate = [Security.Cryptography.X509Certificates.X509Certificate2]::new($certificatePath)
         $state.signerSha256 = (Get-FileHash -LiteralPath $certificatePath).Hash
         $state.dllSha256 = (Get-FileHash -LiteralPath $dll).Hash
         $state.catSha256 = (Get-FileHash -LiteralPath $cat).Hash
