@@ -8,6 +8,14 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $config = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
+function Assert-WorkerPlatform {
+    $native = switch -CaseSensitive ($config.platform) {
+        'ARM64' { [BackstageE0.Native]::IsNativeArm64() }
+        'x64' { [BackstageE0.Native]::IsNativeX64() }
+        default { $false }
+    }
+    if (-not $native) { throw 'The worker is not native to the pinned platform.' }
+}
 if ($Phase -eq 'Cue') {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $principal = [Security.Principal.WindowsPrincipal]::new($identity)
@@ -21,8 +29,8 @@ if ($Phase -eq 'Cue') {
         [System.Windows.Int32Rect].Assembly.Location, [System.Windows.Media.Imaging.WmpBitmapDecoder].Assembly.Location,
         [System.Xaml.XamlReader].Assembly.Location)
     Add-Type -Path (Join-Path $PSScriptRoot 'IddSample.Native.cs') -ReferencedAssemblies $nativeReferences
-    if (-not [BackstageE0.Native]::IsNativeArm64() -or
-        $session -ne [BackstageE0.Native]::WTSGetActiveConsoleSessionId()) {
+    Assert-WorkerPlatform
+    if ($session -ne [BackstageE0.Native]::WTSGetActiveConsoleSessionId()) {
         throw 'The frame cue worker is outside the active console.'
     }
     $context = [BackstageE0.Native]::SetThreadDpiAwarenessContext([IntPtr]::new(-4))
@@ -686,7 +694,7 @@ public static class ArmE2Token {
             throw 'An unlocked active console with a medium-integrity user token is required.'
         }
     } finally { $identity.Dispose() }
-    if (-not [BackstageE0.Native]::IsNativeArm64()) { throw 'Expected native ARM64 PowerShell.' }
+    Assert-WorkerPlatform
     if ([BackstageE0.Native]::SetThreadDpiAwarenessContext([IntPtr](-4)) -eq [IntPtr]::Zero) {
         throw 'Cannot set per-monitor DPI awareness.'
     }

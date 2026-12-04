@@ -124,6 +124,7 @@ impl Capture<'_> {
                     "x":path.bounds.x, "y":path.bounds.y,
                     "width":path.bounds.width, "height":path.bounds.height,
                     "cue":cue, "captureDirectory":self.directory, "doctor":with_doctor,
+                    "platform": if cfg!(target_arch = "x86_64") {"x64"} else {"ARM64"},
                 }),
             )?;
             fs::write(&config, worker_config)?;

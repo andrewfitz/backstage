@@ -15,6 +15,8 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^(?:[0-9a-f]{12}|(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2})$')][string]$ExpectedMacAddress,
     [ValidateRange(45, 1200)][int]$TaskWaitSeconds = 420,
     [switch]$FirstPartyE1,
+    [switch]$X64FirstPartyE1,
+    [ValidatePattern('^[0-9a-f]{64}$')][string]$X64ToolManifestSha256,
     [switch]$FirstPartyE1Doctor,
     [switch]$E8PreShow,
     [hashtable]$E3CursorPin,
@@ -23,6 +25,12 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+if (($X64ToolManifestSha256 -and -not $X64FirstPartyE1) -or
+    ($X64FirstPartyE1 -and (-not $FirstPartyE1 -or $FirstPartyE1Doctor -or $E8PreShow -or $E3CursorPin -or $E3FocusPin))) {
+    throw 'The stock-policy x64 route requires the first-party E1 frame exercise.'
+}
+$platform = if ($X64FirstPartyE1) { 'x64' } else { 'ARM64' }
+$machineType = if ($X64FirstPartyE1) { 0x8664 } else { 0xaa64 }
 if ($FirstPartyE1Doctor -and -not $FirstPartyE1) { throw 'FirstPartyE1Doctor requires FirstPartyE1.' }
 if ($FirstPartyE1 -and $PSBoundParameters.ContainsKey('E3CursorPin')) {
     throw 'Select only one protected first-party E1 or E3 exercise.'
@@ -42,6 +50,14 @@ if ($TrustedBundle -ine "$run.inputs" -or $PSCommandPath -ine $entry -or
 Assert-TrustedDirectory ([IO.DirectoryInfo]::new($TrustedBundle)) $false
 $inputNames = @('Invoke-ArmE2.ps1', 'Run-ArmE2Console.ps1', 'IddSample.Native.cs',
     'backstage-display-probe.exe', 'control-contract.exe', 'BackstageDisplay.inf', 'BackstageDisplay.dll')
+$x64Sources = [ordered]@{
+    'Install-BackstageDisplayX64.ps1' = 'driver'
+    'Test-BackstageDisplayX64Package.ps1' = 'driver'
+    'WindowsTestContext.ps1' = 'scripts'
+    'IddSample.Trust.ps1' = 'tests\spikes\iddcx-x64-signing'
+    'IddSample.CertificateStore.cs' = 'tests\spikes\iddcx-x64-signing'
+}
+if ($X64FirstPartyE1) { $inputNames += @($x64Sources.Keys) + @('backstage-driver-setup-local.exe') }
 if ($FirstPartyE1Doctor) {
     $inputNames += @($doctorPins.Keys)
     foreach ($name in $doctorPins.Keys) {
@@ -66,7 +82,7 @@ $machineGuid = $ExpectedMachineGuid.ToString('D')
 if ($ExpectedMachineGuid -eq [guid]::Empty -or $mac -eq '000000000000' -or
     $env:COMPUTERNAME -ine $ExpectedComputerName -or
     [guid](Get-ItemPropertyValue -Path 'HKLM:\SOFTWARE\Microsoft\Cryptography' -Name MachineGuid) -ne $ExpectedMachineGuid) {
-    throw 'The host does not match the pinned disposable ARM64 guest.'
+    throw 'The host does not match the pinned disposable guest.'
 }
 $nics = @(Get-CimInstance Win32_NetworkAdapter | Where-Object {
     $_.MACAddress -and ($_.MACAddress -replace '[:-]') -ieq $mac
@@ -77,15 +93,29 @@ if ($nics.Count -ne 1 -or $computer.Manufacturer -notmatch 'QEMU|UTM|Apple' -or
     $computer.Model -notmatch 'QEMU|UTM|Virtual Machine' -or $os.ProductType -ne 1 -or [int]$os.BuildNumber -lt 26100) {
     throw 'Expected the pinned QEMU/UTM Windows 11 guest, build 26100 or newer.'
 }
-if ((Confirm-SecureBootUEFI) -ne $false) { throw 'Secure Boot must already be off in this disposable VM.' }
 $nativeSource = Join-Path $TrustedBundle 'IddSample.Native.cs'
 Add-Type -AssemblyName WindowsBase, PresentationCore, System.Xaml
 $nativeReferences = @('System.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll',
     [System.Windows.Int32Rect].Assembly.Location, [System.Windows.Media.Imaging.WmpBitmapDecoder].Assembly.Location,
     [System.Xaml.XamlReader].Assembly.Location)
 Add-Type -Path $nativeSource -ReferencedAssemblies $nativeReferences
-if (-not [BackstageE0.Native]::IsNativeArm64() -or ([BackstageE0.Native]::CodeIntegrityOptions() -band 2) -eq 0) {
-    throw 'Run native ARM64 Windows PowerShell on the already TESTSIGN-enabled guest.'
+function Read-BootPolicy {
+    [ordered]@{
+        secureBoot = Confirm-SecureBootUEFI
+        codeIntegrityOptions = [BackstageE0.Native]::CodeIntegrityOptions()
+    }
+}
+$bootPolicy = Read-BootPolicy
+$testSigning = ($bootPolicy.codeIntegrityOptions -band 2) -ne 0
+if ($X64FirstPartyE1) {
+    if (-not [BackstageE0.Native]::IsNativeX64() -or $bootPolicy.secureBoot -ne $true -or $testSigning -or
+        (Get-Process -Id $PID).SessionId -eq 0 -or
+        (Get-Process -Id $PID).SessionId -ne [BackstageE0.Native]::WTSGetActiveConsoleSessionId() -or
+        [BackstageE0.Native]::InputDesktopName() -cne 'Default') {
+        throw 'Run elevated native x64 PowerShell in the unlocked active console with Secure Boot on and TESTSIGN inactive.'
+    }
+} elseif (-not [BackstageE0.Native]::IsNativeArm64() -or $bootPolicy.secureBoot -ne $false -or -not $testSigning) {
+    throw 'Run native ARM64 Windows PowerShell with Secure Boot off and TESTSIGN enabled.'
 }
 if (-not $computer.UserName) { throw 'No signed-in console user.' }
 $consoleSid = ([Security.Principal.NTAccount]$computer.UserName).Translate([Security.Principal.SecurityIdentifier])
@@ -108,14 +138,14 @@ function New-TrialDirectory([string]$Path, [string]$ConsoleAccess) {
     [IO.Directory]::CreateDirectory($Path, $acl) | Out-Null
 }
 
-function Assert-Arm64File([string]$Path) {
+function Assert-NativeFile([string]$Path) {
     $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($Path))
     try {
         if ($reader.ReadUInt16() -ne 0x5a4d) { throw "Missing DOS header in $Path." }
         $reader.BaseStream.Position = 0x3c
         $reader.BaseStream.Position = $reader.ReadUInt32()
-        if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0xaa64) {
-            throw "Expected a native ARM64 PE file at $Path."
+        if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne $machineType) {
+            throw "Expected a native $platform PE file at $Path."
         }
     } finally { $reader.Dispose() }
 }
@@ -275,7 +305,7 @@ function Save-ConsoleConfig {
         inputs = $PinnedInputs; archiveSha256 = $ArchiveSha256
         signedDllSha256 = $report.signedDllSha256; catalogSha256 = $report.catalogSha256
         signedPackage = $consolePackage
-        baselineTopology = $topology; exerciseMode = $exerciseMode
+        baselineTopology = $topology; exerciseMode = $exerciseMode; platform = $platform
         frameCaptureDirectory = $captureDirectory; frameTriggers = $frameTriggers; frameMailbox = $frameMailbox
     }
     if ($exerciseMode -ceq 'e3-cursor') {
@@ -553,6 +583,85 @@ function Invoke-Cleanup([string]$Operation, [scriptblock]$Action) {
     catch { $report.cleanupErrors += "$Operation failed. $($_.ToString())" }
 }
 
+function Invoke-X64FrameInstall([string]$Mode) {
+    $arguments = @{
+        Mode = $Mode; MachineDirectory = $report.x64Installer.machineDirectory
+        OperationId = [guid]$runId; Bridge = $x64Bridge
+        BridgeSha256 = $PinnedInputs['backstage-driver-setup-local.exe']
+    }
+    if ($Mode -eq 'Install') {
+        $arguments.PackageDirectory = $TrustedBundle
+        $arguments.InfSha256 = $expectedInfSha256
+        $arguments.DllSha256 = $expectedDllSha256
+        $arguments.SignTool = $signTool
+        $arguments.Inf2Cat = $inf2Cat
+        $arguments.SignToolSha256 = $ExpectedSignToolSha256
+        $arguments.Inf2CatSha256 = $ExpectedInf2CatSha256
+    }
+    $status = @(& $x64Installer @arguments)
+    if ($status.Count -ne 1 -or $status[0] -cne 'complete') {
+        throw "The x64 installer $Mode did not complete. Inspect its protected signing journal."
+    }
+}
+
+function New-X64InstallerLayout {
+    $layout = Join-Path $protected 'x64-kit'
+    foreach ($name in $x64Sources.Keys) {
+        $directory = Join-Path $layout $x64Sources[$name]
+        [void][IO.Directory]::CreateDirectory($directory)
+        $file = Join-Path $directory $name
+        [IO.File]::Copy((Join-Path $TrustedBundle $name), $file)
+        if ((Get-FileHash -LiteralPath $file).Hash -ine $PinnedInputs[$name]) {
+            throw "The protected x64 installer input changed: $name."
+        }
+    }
+    $stateDirectory = $report.x64Installer.machineDirectory
+    if (Test-Path -LiteralPath $stateDirectory) { throw 'The x64 installer state directory already exists.' }
+    New-TrialDirectory $stateDirectory ''
+    $report.x64Installer.ownsState = $true
+    Save-Report
+}
+
+function Read-X64SigningJournal {
+    $journal = $report.x64Installer.signingJournal
+    if (-not (Test-Path -LiteralPath $journal -PathType Leaf)) { return }
+    $state = Get-Content -LiteralPath $journal -Raw | ConvertFrom-Json
+    if ($state.operation -cne $runId -or $state.bridgeSha256 -ine $PinnedInputs['backstage-driver-setup-local.exe'] -or
+        $state.infSha256 -ine $expectedInfSha256 -or
+        ($state.publishedInf -and $state.publishedInf -notmatch '^oem[0-9]+\.inf$')) {
+        throw 'The x64 installer journal does not identify this trial.'
+    }
+    return $state
+}
+
+function Remove-X64FrameInstall {
+    if (-not $report.x64Installer.ownsState) { return }
+    $state = Read-X64SigningJournal
+    if ($state) {
+        $report.x64Installer.phase = $state.phase
+        Save-Report
+        if ($state.phase -in 'installed','removing','removed') { Invoke-X64FrameInstall 'Remove' }
+        elseif ($state.phase -in 'signing','staging','device','rolled-back') { Invoke-X64FrameInstall 'Rollback' }
+        else { throw "The x64 installer requires recovery in phase $($state.phase)." }
+        $state = Read-X64SigningJournal
+        $report.x64Installer.phase = $state.phase
+        if ($state.phase -notin 'removed','rolled-back' -or $state.publishedInf -or @($state.trustedStores).Count) {
+            throw 'The x64 signing journal still records owned driver or trust resources.'
+        }
+        if ($state.thumbprint) {
+            foreach ($store in 'CurrentUser\My', 'LocalMachine\Root', 'LocalMachine\TrustedPublisher') {
+                if (Test-Path -LiteralPath "Cert:\$store\$($state.thumbprint)") {
+                    throw "The trial signer remains in $store."
+                }
+            }
+        }
+    }
+    if (@(Get-BackstageNodes @(Get-PnpDevice)).Count -or @(Get-BackstagePackages).Count) {
+        throw 'A Backstage devnode or package remains after x64 cleanup.'
+    }
+    $report.x64Installer.cleanupVerified = $true
+}
+
 function Invoke-ProtectedTeardown([scriptblock]$Action) {
     if ($report.exerciseProcessExit -eq 'unverified') {
         $report.cleanupErrors += 'Console exercise processes may still be active. The task, devnode, package and test certificate were retained. Verify process-tree exit before recovery.'
@@ -569,26 +678,35 @@ $sourceInf = Join-Path $TrustedBundle 'BackstageDisplay.inf'
 $sourceDll = Join-Path $TrustedBundle 'BackstageDisplay.dll'
 $nodeProbe = Join-Path $TrustedBundle 'backstage-display-probe.exe'
 $contract = Join-Path $TrustedBundle 'control-contract.exe'
-foreach ($path in $sourceDll, $nodeProbe, $contract) { Assert-Arm64File $path }
+foreach ($path in $sourceDll, $nodeProbe, $contract) { Assert-NativeFile $path }
+if ($X64FirstPartyE1) {
+    $x64Bridge = Join-Path $TrustedBundle 'backstage-driver-setup-local.exe'
+    Assert-NativeFile $x64Bridge
+}
 if ($E8PreShow) {
     foreach ($name in 'e8-launch.exe', 'e8-fixture.exe', 'backstage_fixture_hook.dll') {
-        Assert-Arm64File (Join-Path $TrustedBundle $name)
+        Assert-NativeFile (Join-Path $TrustedBundle $name)
     }
 }
 if ($FirstPartyE1Doctor) {
-    foreach ($name in $doctorPins.Keys) { Assert-Arm64File (Join-Path $TrustedBundle $name) }
+    foreach ($name in $doctorPins.Keys) { Assert-NativeFile (Join-Path $TrustedBundle $name) }
 }
 $expectedInfSha256 = $PinnedInputs['BackstageDisplay.inf']
 $expectedDllSha256 = $PinnedInputs['BackstageDisplay.dll']
 if ((Get-AuthenticodeSignature -LiteralPath $sourceDll).Status -ne 'NotSigned') {
-    throw 'Expected the pinned unsigned Backstage INF and ARM64 DLL.'
+    throw "Expected the pinned unsigned Backstage INF and $platform DLL."
 }
-$mountedKit = (Resolve-Path -LiteralPath $KitRoot).ProviderPath
-if ($mountedKit -notmatch '^([A-Z]:)\\') { throw 'Expected a local read-only mounted EWDK.' }
-$kitDrive = $Matches[1]
-$disk = @(Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$kitDrive'")
-if ($disk.Count -ne 1 -or $disk[0].DriveType -ne 5) { throw 'The EWDK must be on mounted read-only media.' }
-$kitBin = Join-Path $mountedKit "bin\$KitVersion"
+$resolvedKit = (Resolve-Path -LiteralPath $KitRoot).ProviderPath
+if ($resolvedKit -notmatch '^([A-Z]:)\\') { throw 'Expected a local EWDK tool path.' }
+if ($X64ToolManifestSha256) {
+    Assert-PinnedRuntime $resolvedKit $X64ToolManifestSha256 @('x64/SignTool.exe', 'x86/Inf2Cat.exe')
+    $kitBin = $resolvedKit
+} else {
+    $kitDrive = $Matches[1]
+    $disk = @(Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$kitDrive'")
+    if ($disk.Count -ne 1 -or $disk[0].DriveType -ne 5) { throw 'The EWDK must be on mounted read-only media.' }
+    $kitBin = Join-Path $resolvedKit "bin\$KitVersion"
+}
 $signTool = Find-PinnedKitTool 'signtool.exe' $ExpectedSignToolSha256
 $inf2Cat = Find-PinnedKitTool 'Inf2Cat.exe' $ExpectedInf2CatSha256
 
@@ -604,7 +722,7 @@ for ($ancestor = $parentDirectory; $ancestor; $ancestor = $ancestor.Parent) {
 }
 
 $runId = [guid]::NewGuid().ToString('N')
-$taskPrefix = "Backstage ARM E2 $runId"
+$taskPrefix = if ($X64FirstPartyE1) { "Backstage x64 E1 $runId" } else { "Backstage ARM E2 $runId" }
 $plannedTasks = [Collections.Generic.List[string]]::new()
 $protected = Join-Path $run 'protected'
 $consoleOutput = Join-Path $run 'console'
@@ -635,7 +753,7 @@ $pnputil = Join-Path $env:SystemRoot 'System32\pnputil.exe'
 $reportPath = Join-Path $protected 'result.json'
 $trialName = if ($E8PreShow) { 'e8-pre-show' } elseif ($FirstPartyE1Doctor) { 'e1-firstparty-doctor' } elseif ($FirstPartyE1) { 'e1-firstparty' } else { 'e2' }
 $report = [ordered]@{
-    ok = $false; phase = 'preflight'; runId = $runId; platform = 'ARM64'; kitVersion = $KitVersion
+    ok = $false; phase = 'preflight'; runId = $runId; platform = $platform; kitVersion = $KitVersion; bootPolicy = $bootPolicy
     trial = $trialName
     archiveSha256 = $ArchiveSha256; inputs = $PinnedInputs
     signToolSha256 = $ExpectedSignToolSha256; inf2CatSha256 = $ExpectedInf2CatSha256
@@ -645,6 +763,16 @@ $report = [ordered]@{
     baselinePnp = @(); restoredPnp = @()
     error = $null; cleanupErrors = @(); exerciseProcessExit = 'not-started'
     native = [ordered]@{}; nativeProcessExit = 'not-started'
+}
+if ($X64FirstPartyE1) {
+    $stateDirectory = "$run.x64-state-$runId"
+    $report.x64Installer = [ordered]@{
+        machineDirectory = $stateDirectory
+        signingJournal = Join-Path $stateDirectory "driver-$runId\signing.json"
+        ownsState = $false; phase = 'not-started'; cleanupVerified = $false
+        toolManifestSha256 = $X64ToolManifestSha256
+    }
+    $x64Installer = Join-Path $protected 'x64-kit\driver\Install-BackstageDisplayX64.ps1'
 }
 if ($FirstPartyE1) {
     $report.frameCapture = [ordered]@{
@@ -659,11 +787,11 @@ if ($FirstPartyE1) {
         throw 'The protected E3 exercise cutoff does not match its trial count.'
     }
     Assert-TrustedDirectory ([IO.DirectoryInfo]::new($e3.stage)) $false
-    Assert-Arm64File $e3.python
+    Assert-NativeFile $e3.python
     foreach ($name in $e3.inputs.Keys) {
         $file = Join-Path $e3.stage $name
         Assert-TrustedFile $file
-        if ($name.EndsWith('.exe')) { Assert-Arm64File $file }
+        if ($name.EndsWith('.exe')) { Assert-NativeFile $file }
         if ((Get-FileHash -LiteralPath $file).Hash -ine $e3.inputs[$name]) {
             throw "Protected E3 input failed verification: $name."
         }
@@ -681,10 +809,11 @@ if ($FirstPartyE1) {
 $stageAttempted = $false
 $success = $false
 $storePaths = 'LocalMachine\My', 'LocalMachine\Root', 'LocalMachine\TrustedPublisher'
-$mutex = [Threading.Mutex]::new($false, 'Global\Backstage-E2-Arm64')
+$mutexName = if ($X64FirstPartyE1) { 'Global\Backstage-E1-X64' } else { 'Global\Backstage-E2-Arm64' }
+$mutex = [Threading.Mutex]::new($false, $mutexName)
 try { $ownsMutex = $mutex.WaitOne(0) }
 catch [Threading.AbandonedMutexException] { $ownsMutex = $true }
-if (-not $ownsMutex) { $mutex.Dispose(); throw 'An ARM64 E2 trial is already running.' }
+if (-not $ownsMutex) { $mutex.Dispose(); throw 'A native display trial is already running.' }
 
 try {
     if ($FirstPartyE1) {
@@ -722,62 +851,89 @@ try {
         }
     }
 
-    Set-Phase 'sign'
-    $signing = Join-Path $protected 'package'
-    New-TrialDirectory $signing ''
-    $inf = Join-Path $signing 'BackstageDisplay.inf'
-    $dll = Join-Path $signing 'BackstageDisplay.dll'
-    $cat = Join-Path $signing 'BackstageDisplay.cat'
-    Copy-Item -LiteralPath $sourceInf, $sourceDll -Destination $signing
-    if ((Get-FileHash -LiteralPath $inf).Hash -ine $ExpectedInfSha256 -or
-        (Get-FileHash -LiteralPath $dll).Hash -ine $ExpectedDllSha256) { throw 'Copied package changed.' }
-    $certParams = @{
-        Type = 'CodeSigningCert'; Subject = "CN=Backstage ARM E2 $runId"
-        CertStoreLocation = 'Cert:\LocalMachine\My'; KeyExportPolicy = 'NonExportable'
-        HashAlgorithm = 'SHA256'; NotAfter = (Get-Date).AddDays(2)
-    }
-    $cert = New-SelfSignedCertificate @certParams
-    $report.certificate = $cert.Thumbprint
-    Save-Report
-    Invoke-LoggedNative 'sign-dll' $signTool @('sign', '/fd', 'SHA256', '/sm', '/sha1', $report.certificate, $dll)
-    Invoke-LoggedNative 'make-catalog' $inf2Cat @("/driver:$signing", '/os:10_GE_ARM64', '/uselocaltime')
-    Invoke-LoggedNative 'sign-catalog' $signTool @('sign', '/fd', 'SHA256', '/sm', '/sha1', $report.certificate, $cat)
-    $cer = Join-Path $protected 'trial-public.cer'
-    Export-Certificate -Cert $cert -FilePath $cer | Out-Null
-    foreach ($store in 'Root', 'TrustedPublisher') {
-        Import-Certificate -FilePath $cer -CertStoreLocation "Cert:\LocalMachine\$store" | Out-Null
-    }
-    Invoke-LoggedNative 'verify-catalog' $signTool @('verify', '/pa', $cat)
-    Invoke-LoggedNative 'verify-inf-member' $signTool @('verify', '/pa', '/c', $cat, $inf)
-    Invoke-LoggedNative 'verify-dll-member' $signTool @('verify', '/pa', '/c', $cat, $dll)
-    foreach ($file in $dll, $cat) {
-        $signature = Get-AuthenticodeSignature -LiteralPath $file
-        if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ine $report.certificate) {
-            throw "Signed file $file did not verify with this trial's certificate."
-        }
-    }
-    $keyEntry = "Cert:\LocalMachine\My\$($report.certificate)"
-    Remove-Item -LiteralPath $keyEntry -DeleteKey
-    if (Test-Path -LiteralPath $keyEntry) { throw 'The trial signing key still exists.' }
-    $report.catalogSha256 = (Get-FileHash -LiteralPath $cat).Hash
-    $report.signedDllSha256 = (Get-FileHash -LiteralPath $dll).Hash
-    Set-Phase 'stage'
-    $stageAttempted = $true
-    $report.publishedInf = [BackstageE0.Native]::StagePackage($inf)
-    Save-Report
-    $staged = @(Get-BackstagePackages | Where-Object Driver -eq $report.publishedInf)
-    if ($staged.Count -ne 1) { throw 'Cannot locate the exact staged trial package.' }
-    Assert-StagedOwnership $staged[0]
-    New-TrialDirectory $consolePackage 'ReadAndExecute'
-    Copy-Item -LiteralPath $inf, $dll, $cat -Destination $consolePackage
-
-    if ($FirstPartyE1) {
+    if ($X64FirstPartyE1) {
         Set-Phase 'frame-capture-setup'
         Initialize-FrameCapture
+        Set-Phase 'x64-install'
+        New-X64InstallerLayout
+        $stageAttempted = $true
+        Invoke-X64FrameInstall 'Install'
+        $signingState = Read-X64SigningJournal
+        if (-not $signingState -or $signingState.phase -cne 'installed' -or -not $signingState.publishedInf) {
+            throw 'The x64 installer did not record the exact started package.'
+        }
+        $report.x64Installer.phase = $signingState.phase
+        $report.publishedInf = $signingState.publishedInf
+        $report.certificate = $signingState.thumbprint
+        $report.signedDllSha256 = $signingState.dllSha256
+        $report.catalogSha256 = $signingState.catSha256
+        Save-Report
+        $staged = @(Get-BackstagePackages | Where-Object Driver -eq $report.publishedInf)
+        if ($staged.Count -ne 1) { throw 'Cannot locate the exact staged x64 trial package.' }
+        Assert-StagedOwnership $staged[0]
+        $package = Join-Path (Split-Path -Parent $report.x64Installer.signingJournal) 'package'
+        New-TrialDirectory $consolePackage 'ReadAndExecute'
+        foreach ($name in 'BackstageDisplay.inf', 'BackstageDisplay.dll', 'BackstageDisplay.cat') {
+            Copy-Item -LiteralPath (Join-Path $package $name) -Destination $consolePackage
+        }
+    } else {
+        Set-Phase 'sign'
+        $signing = Join-Path $protected 'package'
+        New-TrialDirectory $signing ''
+        $inf = Join-Path $signing 'BackstageDisplay.inf'
+        $dll = Join-Path $signing 'BackstageDisplay.dll'
+        $cat = Join-Path $signing 'BackstageDisplay.cat'
+        Copy-Item -LiteralPath $sourceInf, $sourceDll -Destination $signing
+        if ((Get-FileHash -LiteralPath $inf).Hash -ine $ExpectedInfSha256 -or
+            (Get-FileHash -LiteralPath $dll).Hash -ine $ExpectedDllSha256) { throw 'Copied package changed.' }
+        $certParams = @{
+            Type = 'CodeSigningCert'; Subject = "CN=Backstage ARM E2 $runId"
+            CertStoreLocation = 'Cert:\LocalMachine\My'; KeyExportPolicy = 'NonExportable'
+            HashAlgorithm = 'SHA256'; NotAfter = (Get-Date).AddDays(2)
+        }
+        $cert = New-SelfSignedCertificate @certParams
+        $report.certificate = $cert.Thumbprint
+        Save-Report
+        Invoke-LoggedNative 'sign-dll' $signTool @('sign', '/fd', 'SHA256', '/sm', '/sha1', $report.certificate, $dll)
+        Invoke-LoggedNative 'make-catalog' $inf2Cat @("/driver:$signing", '/os:10_GE_ARM64', '/uselocaltime')
+        Invoke-LoggedNative 'sign-catalog' $signTool @('sign', '/fd', 'SHA256', '/sm', '/sha1', $report.certificate, $cat)
+        $cer = Join-Path $protected 'trial-public.cer'
+        Export-Certificate -Cert $cert -FilePath $cer | Out-Null
+        foreach ($store in 'Root', 'TrustedPublisher') {
+            Import-Certificate -FilePath $cer -CertStoreLocation "Cert:\LocalMachine\$store" | Out-Null
+        }
+        Invoke-LoggedNative 'verify-catalog' $signTool @('verify', '/pa', $cat)
+        Invoke-LoggedNative 'verify-inf-member' $signTool @('verify', '/pa', '/c', $cat, $inf)
+        Invoke-LoggedNative 'verify-dll-member' $signTool @('verify', '/pa', '/c', $cat, $dll)
+        foreach ($file in $dll, $cat) {
+            $signature = Get-AuthenticodeSignature -LiteralPath $file
+            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ine $report.certificate) {
+                throw "Signed file $file did not verify with this trial's certificate."
+            }
+        }
+        $keyEntry = "Cert:\LocalMachine\My\$($report.certificate)"
+        Remove-Item -LiteralPath $keyEntry -DeleteKey
+        if (Test-Path -LiteralPath $keyEntry) { throw 'The trial signing key still exists.' }
+        $report.catalogSha256 = (Get-FileHash -LiteralPath $cat).Hash
+        $report.signedDllSha256 = (Get-FileHash -LiteralPath $dll).Hash
+        Set-Phase 'stage'
+        $stageAttempted = $true
+        $report.publishedInf = [BackstageE0.Native]::StagePackage($inf)
+        Save-Report
+        $staged = @(Get-BackstagePackages | Where-Object Driver -eq $report.publishedInf)
+        if ($staged.Count -ne 1) { throw 'Cannot locate the exact staged trial package.' }
+        Assert-StagedOwnership $staged[0]
+        New-TrialDirectory $consolePackage 'ReadAndExecute'
+        Copy-Item -LiteralPath $inf, $dll, $cat -Destination $consolePackage
+
+        if ($FirstPartyE1) {
+            Set-Phase 'frame-capture-setup'
+            Initialize-FrameCapture
+        }
+        Set-Phase 'node-create'
+        $pins = @($ExpectedComputerName, $machineGuid, $mac, $protected, $report.publishedInf)
+        Invoke-LoggedNative 'node-create' $nodeProbe (@('node-create') + $pins)
     }
-    Set-Phase 'node-create'
-    $pins = @($ExpectedComputerName, $machineGuid, $mac, $protected, $report.publishedInf)
-    Invoke-LoggedNative 'node-create' $nodeProbe (@('node-create') + $pins)
     $binding = Get-PnpDeviceProperty -InstanceId $instance -KeyName DEVPKEY_Device_DriverInfPath
     $problem = Get-PnpDeviceProperty -InstanceId $instance -KeyName DEVPKEY_Device_ProblemCode
     $report.binding = [ordered]@{ inf = $binding.Data; problem = $problem.Data }
@@ -800,8 +956,11 @@ try {
             Invoke-Cleanup "Remove scheduled task $name" { Remove-OwnedTask $name }
         }
         Invoke-ProtectedTeardown {
+            if ($X64FirstPartyE1) {
+                Invoke-Cleanup 'Remove owned x64 install' { Remove-X64FrameInstall }
+            }
             $registrationRecords = @($nodeMarker, $nodePending)
-            if (Test-Path -LiteralPath $registrationRecords -PathType Leaf | Where-Object { $_ }) {
+            if (-not $X64FirstPartyE1 -and (Test-Path -LiteralPath $registrationRecords -PathType Leaf | Where-Object { $_ })) {
                 Invoke-Cleanup 'Remove owned devnode' {
                     if ($report.publishedInf -notmatch '^oem\d+\.inf$') { throw 'No pinned published INF for removal.' }
                     $pins = @($ExpectedComputerName, $machineGuid, $mac, $protected, $report.publishedInf)
@@ -821,7 +980,7 @@ try {
                     Remove-FrameDumps
                 }
             }
-            if ($stageAttempted) {
+            if ($stageAttempted -and -not $X64FirstPartyE1) {
                 Invoke-Cleanup 'Remove owned driver package' {
                     if ((Test-Path -LiteralPath $registrationRecords | Where-Object { $_ }) -or
                         @(Get-BackstageNodes @(Get-PnpDevice)).Count) {
@@ -841,7 +1000,7 @@ try {
                     if (@(Get-BackstagePackages).Count) { throw 'A Backstage package remains staged.' }
                 }
             }
-            if ($report.certificate) {
+            if ($report.certificate -and -not $X64FirstPartyE1) {
                 foreach ($store in $storePaths) {
                     Invoke-Cleanup "Remove trial certificate from $store" {
                         $entry = "Cert:\$store\$($report.certificate)"
@@ -850,6 +1009,15 @@ try {
                             else { Remove-Item -LiteralPath $entry }
                         }
                         if (Test-Path -LiteralPath $entry) { throw 'The trial certificate remains.' }
+                    }
+                }
+            }
+            if ($X64FirstPartyE1) {
+                Invoke-Cleanup 'Verify stock boot policy' {
+                    $report.restoredBootPolicy = Read-BootPolicy
+                    if (-not $report.restoredBootPolicy.secureBoot -or
+                        $report.restoredBootPolicy.codeIntegrityOptions -ne $bootPolicy.codeIntegrityOptions) {
+                        throw 'The x64 boot policy differs from the preflight measurement.'
                     }
                 }
             }
@@ -881,14 +1049,16 @@ try {
         $report.ok = $success -and -not $report.cleanupErrors.Count
         $captureStillOwned = $FirstPartyE1 -and $report.frameCapture.configuration -ne 'not-started' -and
             ($report.frameCapture.configuration -ne 'removed' -or -not $report.frameCapture.dumpsRemoved)
+        $x64InstallStillOwned = $X64FirstPartyE1 -and $report.x64Installer.ownsState -and
+            -not $report.x64Installer.cleanupVerified
         $report.phase = if ($report.exerciseProcessExit -eq 'unverified' -or $report.nativeProcessExit -eq 'unverified' -or
-            $captureStillOwned) {
+            $captureStillOwned -or $x64InstallStillOwned) {
             'recovery-required'
         } else { 'complete' }
         try { Save-Report }
         finally {
             $label = if ($FirstPartyE1) { 'E1 first-party' } else { 'E2' }
-            Write-Host "ARM64 $label evidence: $reportPath"
+            Write-Host "$platform $label evidence: $reportPath"
         }
     }
     if ($ownsCaptureMutex) { $captureMutex.ReleaseMutex() }

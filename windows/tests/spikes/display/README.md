@@ -120,6 +120,42 @@ capture directory until the run verifies process-tree exit and removes its
 devnode, capture settings and dumps. If recovery is required, the protected
 report identifies any remaining configuration and files.
 
+### First-party E1 on x64 stock boot policy
+
+Build `backstage-display-probe.exe` with `e1-frames`, the driver and
+`control-contract.exe` for AMD64. Add the following six entries to the same
+flat seven-entry archive.
+
+| Archive entries | Source |
+| --- | --- |
+| `Install-BackstageDisplayX64.ps1`, `Test-BackstageDisplayX64Package.ps1` | `windows/driver` |
+| `WindowsTestContext.ps1` | `windows/scripts` |
+| `IddSample.Trust.ps1`, `IddSample.CertificateStore.cs` | `windows/tests/spikes/iddcx-x64-signing` |
+| `backstage-driver-setup-local.exe` | AMD64 build of `windows/driver/setup` |
+
+From elevated native Windows PowerShell on the unlocked x64 console in the
+pinned disposable guest, run the trusted `Start-ArmE2Verified.ps1` with
+`-X64FirstPartyE1` and the same archive, hardware and EWDK pins. The guest must
+already have Secure Boot enabled and TESTSIGN inactive. Use the console
+profile for the installer signing operation. The cue worker runs on the
+medium-integrity console.
+
+When using a sealed staged EWDK instead of mounted media, provide
+`-X64ToolManifestSha256` and point `-KitRoot` at the protected tool directory
+containing `x64/SignTool.exe` and `x86/Inf2Cat.exe`. The directory must include
+`BUNDLE-SHA256SUMS`, with one lowercase SHA-256, two spaces and a
+forward-slash relative path per file. Pin the manifest separately from the two
+individual tool hashes.
+
+The runner arms diagnostic capture before the stock installer starts the
+exact device. It requires two independently decoded IddCx frame dumps that
+match fresh, distinct test patterns on the same leased target. A successful
+protected `result.json` records both frames, the exact package binding,
+lease and topology restoration, package and signer removal, diagnostic
+cleanup and stock boot policy before and after the exercise. If process exit
+or driver cleanup cannot be verified, the report points to the protected
+signing journal and records recovery as required.
+
 ### First-party E1 with Windows doctor
 
 Pass both `-FirstPartyE1` and `-FirstPartyE1Doctor`. Add the ARM64 `backstage.exe`

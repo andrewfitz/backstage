@@ -19,6 +19,8 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^(?:[0-9a-f]{12}|(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2})$')][string]$ExpectedMacAddress,
     [ValidateRange(45, 1200)][int]$TaskWaitSeconds = 420,
     [switch]$FirstPartyE1,
+    [switch]$X64FirstPartyE1,
+    [ValidatePattern('^[0-9a-f]{64}$')][string]$X64ToolManifestSha256,
     [switch]$FirstPartyE1Doctor,
     [switch]$E3Cursor,
     [switch]$E8PreShow,
@@ -43,6 +45,15 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+if ($X64ToolManifestSha256 -and -not $X64FirstPartyE1) {
+    throw 'A sealed EWDK tool manifest is supported only for the stock-policy x64 trial.'
+}
+if ($X64FirstPartyE1) {
+    if ($FirstPartyE1 -or $FirstPartyE1Doctor -or $E3Cursor -or $E3FocusArchive -or $E8PreShow) {
+        throw 'Select the stock-policy x64 first-party E1 exercise by itself.'
+    }
+    $FirstPartyE1 = $true
+}
 if ($FirstPartyE1Doctor -and -not $FirstPartyE1) { throw 'FirstPartyE1Doctor requires FirstPartyE1.' }
 if (($FirstPartyE1 -and ($E3Cursor -or $E3FocusArchive)) -or ($E3Cursor -and $E3FocusArchive)) {
     throw 'Select only one protected first-party E1 or E3 exercise.'
@@ -194,6 +205,11 @@ if ((Test-Path -LiteralPath $run.FullName) -or (Test-Path -LiteralPath $bundle))
 
 $archiveNames = @('Invoke-ArmE2.ps1', 'Run-ArmE2Console.ps1', 'IddSample.Native.cs',
     'backstage-display-probe.exe', 'control-contract.exe', 'BackstageDisplay.inf', 'BackstageDisplay.dll')
+if ($X64FirstPartyE1) {
+    $archiveNames += @('Install-BackstageDisplayX64.ps1', 'Test-BackstageDisplayX64Package.ps1',
+        'WindowsTestContext.ps1', 'IddSample.Trust.ps1', 'IddSample.CertificateStore.cs',
+        'backstage-driver-setup-local.exe')
+}
 if ($FirstPartyE1Doctor) { $archiveNames += @($doctorPins.Keys) }
 if ($E8PreShow) { $archiveNames += @('e8-launch.exe', 'e8-fixture.exe', 'backstage_fixture_hook.dll') }
 Add-Type -AssemblyName System.IO.Compression
@@ -225,7 +241,11 @@ function Read-PinnedArchive([string]$Path, [string]$Hash, [string[]]$Names) {
     } finally { $zip.Dispose(); $zipStream.Dispose() }
 }
 
-function Assert-PinnedRuntime([string]$Runtime, [string]$ManifestHash) {
+function Assert-PinnedRuntime(
+    [string]$Runtime,
+    [string]$ManifestHash,
+    [string[]]$RequiredFiles = @('python.exe', 'python315._pth')
+) {
     $root = [IO.DirectoryInfo]::new($Runtime)
     $directories = [Collections.Generic.Stack[IO.DirectoryInfo]]::new()
     for ($ancestor = $root; $ancestor; $ancestor = $ancestor.Parent) { $directories.Push($ancestor) }
@@ -236,20 +256,20 @@ function Assert-PinnedRuntime([string]$Runtime, [string]$ManifestHash) {
     $manifest = Join-Path $root.FullName 'BUNDLE-SHA256SUMS'
     Assert-TrustedFile $manifest
     if ((Get-FileHash -LiteralPath $manifest).Hash -ine $ManifestHash) {
-        throw 'Recovered Python runtime manifest differs from the approved native package.'
+        throw 'The runtime manifest differs from the approved native package.'
     }
     $files = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)
     $folders = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($line in (Get-Content -LiteralPath $manifest)) {
         if ($line -cnotmatch '^([0-9a-f]{64})  ([A-Za-z0-9_-][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*)$') {
-            throw 'Malformed native Python manifest entry.'
+            throw 'Malformed native runtime manifest entry.'
         }
         $hash = $Matches[1]
         $relative = $Matches[2]
         $parts = $relative.Split('/')
         if ($relative -ieq 'BUNDLE-SHA256SUMS' -or $files.ContainsKey($relative) -or
             @($parts | Where-Object { $_.EndsWith('.') }).Count) {
-            throw 'Invalid or duplicate native Python manifest entry.'
+            throw 'Invalid or duplicate native runtime manifest entry.'
         }
         $files.Add($relative, $hash)
         for ($index = $relative.LastIndexOf('/'); $index -gt 0; $index = $parent.LastIndexOf('/')) {
@@ -257,8 +277,8 @@ function Assert-PinnedRuntime([string]$Runtime, [string]$ManifestHash) {
             [void]$folders.Add($parent)
         }
     }
-    if (!$files.ContainsKey('python.exe') -or !$files.ContainsKey('python315._pth')) {
-        throw 'Native Python runtime pins are incomplete.'
+    foreach ($required in $RequiredFiles) {
+        if (!$files.ContainsKey($required)) { throw "The native runtime manifest lacks $required." }
     }
 
     $directories.Push($root)
@@ -266,25 +286,28 @@ function Assert-PinnedRuntime([string]$Runtime, [string]$ManifestHash) {
         foreach ($item in (Get-ChildItem -LiteralPath $directories.Pop().FullName -Force)) {
             $relative = $item.FullName.Substring($root.FullName.Length + 1).Replace('\', '/')
             if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-                throw "Native Python runtime contains a reparse point: $relative."
+                throw "The native runtime contains a reparse point: $relative."
             }
             if ($item.PSIsContainer) {
-                if (!$folders.Remove($relative)) { throw "Unexpected native Python directory: $relative." }
+                if (!$folders.Remove($relative)) { throw "Unexpected native runtime directory: $relative." }
                 Assert-TrustedDirectory ([IO.DirectoryInfo]$item) $false
                 $directories.Push($item)
             } elseif ($relative -ine 'BUNDLE-SHA256SUMS') {
-                if (!$files.ContainsKey($relative)) { throw "Unexpected native Python file: $relative." }
+                if (!$files.ContainsKey($relative)) { throw "Unexpected native runtime file: $relative." }
                 Assert-TrustedFile $item.FullName
                 if ((Get-FileHash -LiteralPath $item.FullName).Hash -ine $files[$relative]) {
-                    throw "Native Python file differs from its approved hash: $relative."
+                    throw "Native runtime file differs from its approved hash: $relative."
                 }
                 [void]$files.Remove($relative)
             }
         }
     }
-    if ($files.Count -or $folders.Count) { throw 'Native Python runtime is missing manifest members.' }
+    if ($files.Count -or $folders.Count) { throw 'The native runtime is missing manifest members.' }
 }
 
+if ($X64ToolManifestSha256) {
+    Assert-PinnedRuntime $KitRoot $X64ToolManifestSha256 @('x64/SignTool.exe', 'x86/Inf2Cat.exe')
+}
 $main = Read-PinnedArchive $Archive $ArchiveSha256 $archiveNames
 if ($FirstPartyE1Doctor) {
     foreach ($name in $doctorPins.Keys) {
@@ -489,9 +512,10 @@ $entryArgs = @{
     ExpectedComputerName = $ExpectedComputerName; ExpectedMachineGuid = $ExpectedMachineGuid
     ExpectedMacAddress = $ExpectedMacAddress; TaskWaitSeconds = $TaskWaitSeconds
     FirstPartyE1 = $FirstPartyE1; FirstPartyE1Doctor = $FirstPartyE1Doctor
-    E8PreShow = $E8PreShow
+    E8PreShow = $E8PreShow; X64FirstPartyE1 = $X64FirstPartyE1
 }
 if ($E3Cursor) { $entryArgs.E3CursorPin = $e3Pin }
 if ($E3FocusArchive) { $entryArgs.E3FocusPin = $e3FocusPin }
+if ($X64ToolManifestSha256) { $entryArgs.X64ToolManifestSha256 = $X64ToolManifestSha256 }
 $entryScript = Join-Path $bundle 'Invoke-ArmE2.ps1'
 & $entryScript @entryArgs
