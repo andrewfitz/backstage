@@ -50,3 +50,12 @@ ten seconds each. Missing or contradictory receipt markers fail verification.
 
 The outer qualifies app-file install, repair and upgrade. The developer
 preview depends on backend, driver, child-session and native lifecycle evidence.
+
+The corrected AMD64 outer completed a native Windows 11 26300.9974
+machine-phase install with `/APPFILES=1 /MACHINEPATH=1` and generated uninstall.
+All three protected installed executable hashes matched the staged inputs.
+Uninstall waited for Inno's closed receipt and restored the original raw
+machine `PATH` and registry snapshot. Independent inspection confirmed no
+product files, state, registration, or temporary setup directory remained.
+The machine-phase test started elevated. The interactive UAC handoff and
+ARM64 outer execution still need native coverage. [VM log](../docs/vm-log.md)
