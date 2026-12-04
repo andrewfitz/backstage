@@ -316,7 +316,7 @@ pub fn run(arguments: Vec<OsString>) -> Result<u8> {
             input::trace("start-gate", window, || {
                 desktop::wait_for_evidence(gate.as_deref())
             })?;
-            let result = input::run(&trial, window, &watch);
+            let result = input::run(&trial, window, &watch, delegate && profile == "flutter");
             input::trace("completion-gate", window, || {
                 desktop::wait_for_evidence(done.as_deref())
             })?;

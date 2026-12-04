@@ -149,13 +149,21 @@ impl Automation {
     }
 
     fn find(&self, name: &str) -> Result<Option<IUIAutomationElement>> {
+        self.find_from(&self.root, name)
+    }
+
+    fn find_from(
+        &self,
+        root: &IUIAutomationElement,
+        name: &str,
+    ) -> Result<Option<IUIAutomationElement>> {
         unsafe {
             let value = VARIANT::from(BSTR::from(name));
             let condition = self
                 .client
                 .CreatePropertyCondition(UIA_NamePropertyId, &value)?;
             let Some(element) = optional_interface(
-                self.root.FindFirst(TreeScope_Descendants, &condition),
+                root.FindFirst(TreeScope_Descendants, &condition),
                 &[E_POINTER],
             )?
             else {
@@ -172,6 +180,98 @@ impl Automation {
     fn has(&self, name: &str) -> Result<bool> {
         Ok(self.find(name)?.is_some())
     }
+}
+
+fn is_owned_flutter_view(window: HWND, view: HWND, pid: u32) -> bool {
+    let mut class = [0; 32];
+    unsafe {
+        if GetAncestor(view, GA_PARENT) != window
+            || window_pid(view) != pid
+            || !IsWindowVisible(view).as_bool()
+        {
+            return false;
+        }
+        let length = GetClassNameW(view, &mut class).max(0) as usize;
+        class[..length]
+            .iter()
+            .copied()
+            .eq("FLUTTERVIEW".encode_utf16())
+    }
+}
+
+fn flutter_uia_boundary(window: HWND, uia: &Automation, watch: &ForegroundWatch) -> Result<Value> {
+    // Flutter's stock runner hosts its accessibility bridge in the view HWND.
+    // Query exactly that direct child, because native UIA and the MSAA proxy can differ.
+    const MAX_DIRECT_CHILDREN: usize = 16;
+    let mut view = None;
+    let mut child = unsafe { GetWindow(window, GW_CHILD) }.unwrap_or_default();
+    for _ in 0..MAX_DIRECT_CHILDREN {
+        if child.is_invalid() {
+            break;
+        }
+        if is_owned_flutter_view(window, child, uia.pid) {
+            ensure!(
+                view.replace(child).is_none(),
+                "ambiguous owned FLUTTERVIEW children"
+            );
+        }
+        child = unsafe { GetWindow(child, GW_HWNDNEXT) }.unwrap_or_default();
+    }
+    ensure!(
+        child.is_invalid(),
+        "owned Flutter window exceeds direct child scan bound"
+    );
+    let Some(view) = view else {
+        return Ok(json!({"status": "owned-view-absent"}));
+    };
+    let check_view = || {
+        watch.unchanged()?;
+        ensure!(
+            window_pid(window) == uia.pid && is_owned_flutter_view(window, view, uia.pid),
+            "owned FLUTTERVIEW changed during query"
+        );
+        Ok(())
+    };
+    check_view()?;
+    let root = trace("flutter-uia-child-root", view, || {
+        unsafe { uia.client.ElementFromHandle(view) }.context("FLUTTERVIEW UIA root")
+    })?;
+    ensure!(
+        unsafe { root.CurrentProcessId()? } as u32 == uia.pid,
+        "FLUTTERVIEW UIA root process differs"
+    );
+    let root_window = unsafe { root.CurrentNativeWindowHandle()? };
+    check_view()?;
+    let increment = trace("flutter-uia-child-increment", view, || {
+        uia.find_from(&root, "Increment")
+            .context("FLUTTERVIEW Increment")
+    })?;
+    check_view()?;
+    let fresh_counter = trace("flutter-uia-child-counter", view, || {
+        uia.find_from(&root, "Counter: 0")
+            .context("FLUTTERVIEW counter")
+    })?
+    .is_some();
+    let increment_patterns = increment
+        .as_ref()
+        .map(|element| -> Result<Value> {
+            check_view()?;
+            let button = unsafe { element.CurrentControlType()? } == UIA_ButtonControlTypeId;
+            let invoke =
+                pattern::<IUIAutomationInvokePattern>(element, UIA_InvokePatternId)?.is_some();
+            let legacy = pattern::<IUIAutomationLegacyIAccessiblePattern>(
+                element,
+                UIA_LegacyIAccessiblePatternId,
+            )?
+            .is_some();
+            Ok(json!({"button": button, "invokePattern": invoke, "legacyPattern": legacy}))
+        })
+        .transpose()?;
+    check_view()?;
+    Ok(json!({
+        "status": "queried", "view": view.0 as usize, "uiaRootWindow": root_window.0 as usize,
+        "increment": increment_patterns, "freshCounter": fresh_counter,
+    }))
 }
 
 fn pattern<T: Interface>(
@@ -400,6 +500,7 @@ fn run_operation(
     window: HWND,
     uia: &Automation,
     watch: &ForegroundWatch,
+    diagnose_flutter_uia: bool,
 ) -> Result<Value> {
     let operation = trial.operation;
     let name = match operation {
@@ -414,6 +515,17 @@ fn run_operation(
         wait(Duration::from_secs(3), || uia.find(name))
     })?;
     let Some(element) = element else {
+        if diagnose_flutter_uia {
+            let reading = trace("flutter-uia-boundary", window, || {
+                flutter_uia_boundary(window, uia, watch)
+            });
+            let reading = reading.unwrap_or_else(|error| {
+                json!({
+                    "status": "query-failed", "detail": format!("{error:#}"),
+                })
+            });
+            emit(trial.annotate("flutter-uia-boundary", reading))?;
+        }
         return Ok(result(
             "unsupported",
             format!("UIA element {name} was absent"),
@@ -580,7 +692,12 @@ fn run_operation(
     }
 }
 
-pub fn run(trial: &Trial<'_>, window: HWND, watch: &ForegroundWatch) -> Result<u8> {
+pub fn run(
+    trial: &Trial<'_>,
+    window: HWND,
+    watch: &ForegroundWatch,
+    diagnose_flutter_uia: bool,
+) -> Result<u8> {
     // Keep setup, routing and actual fixture effect separate in the output.
     watch.unchanged()?;
     let started = phase("action-start", window)?;
@@ -595,7 +712,7 @@ pub fn run(trial: &Trial<'_>, window: HWND, watch: &ForegroundWatch) -> Result<u
             Automation::connect(window, trial.fixture_pid)
         })?;
         watch.unchanged()?;
-        run_operation(trial, window, &uia, watch)
+        run_operation(trial, window, &uia, watch, diagnose_flutter_uia)
     })();
     let mut outcome = match outcome {
         Ok(reading) => reading,
