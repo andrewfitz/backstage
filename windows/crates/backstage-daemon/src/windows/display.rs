@@ -176,6 +176,11 @@ impl Drop for PendingPlacement<'_> {
 }
 
 impl DisplayBackend {
+    fn placement_available(&self, pixels_available: bool) -> BackendResult<bool> {
+        self.host.window_placement_ready()?;
+        let health = self.host.health()?;
+        Ok(pixels_available && health.allows_pixels())
+    }
     pub fn new(
         home: PathBuf,
         host: Arc<dyn DisplayHost>,
@@ -549,17 +554,19 @@ impl Backend for DisplayBackend {
         let Ok(pixels_available) = self.state().map(|state| state.pixels_available()) else {
             return Availability::unavailable("display state is unavailable");
         };
-        match self
-            .host
-            .window_placement_ready()
-            .and_then(|()| self.host.health())
-        {
+        match self.placement_available(pixels_available) {
             Err(error) => Availability::unavailable(error.error),
-            Ok(health) if !pixels_available || !health.allows_pixels() => {
-                Availability::suspended("hidden display is suspended")
-            }
-            Ok(_) => Availability::ready(),
+            Ok(false) => Availability::suspended("hidden display is suspended"),
+            Ok(true) => Availability::ready(),
         }
+    }
+
+    fn launch_ready(&self) -> BackendResult<()> {
+        let pixels_available = self.state()?.pixels_available();
+        if !self.placement_available(pixels_available)? {
+            return Err(suspended());
+        }
+        Ok(())
     }
 
     fn assess_launch(&self, request: &LaunchRequest) -> BackendResult<LaunchProfile> {
@@ -654,7 +661,7 @@ impl Backend for DisplayBackend {
             self.hook.as_deref(),
             &verify,
             |identity, ownership| {
-                if !self.host.audio_available() {
+                if profile.audio == Audio::Unsupported {
                     return Ok(None);
                 }
                 let id = ProcessIdentity {

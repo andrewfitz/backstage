@@ -261,6 +261,21 @@ impl LaunchCommit {
 pub trait Backend: Send + Sync {
     fn mode(&self) -> BackendMode;
     fn health(&self) -> Availability;
+
+    fn launch_ready(&self) -> BackendResult<()> {
+        let health = self.health();
+        if health.available && !health.suspended {
+            return Ok(());
+        }
+        let mode = self.mode();
+        Err(BackendError::new(
+            health
+                .reason
+                .unwrap_or_else(|| format!("{mode} mode is unavailable")),
+        )
+        .needs(mode.as_str()))
+    }
+
     fn assess_launch(&self, request: &LaunchRequest) -> BackendResult<LaunchProfile>;
     fn launch(
         &self,

@@ -5,9 +5,10 @@ description: Launch, test, screenshot and click through Windows GUI apps on a hi
 
 # backstage: use GUI apps without touching the user's screen
 
-`backstage` runs Windows apps on a hidden display or an isolated desktop. Use screenshots
-and the accessibility tree to inspect an app and send clicks, typing and menu actions while the
-user keeps working.
+Run `backstage doctor` first to see whether a hidden launch mode is available. The packaged
+Windows tray currently cannot start a hidden GUI app. Hidden display launches require qualified
+window placement. Isolated launches require a verified child session connected through an owned
+viewer. The commands below describe how to use each feature when its backend supports it.
 
 ## First decide: is this for you, or for the user?
 
@@ -111,27 +112,22 @@ modes or `backstage doctor` to diagnose one.
 - **Automatic** is the default. Backstage chooses a mode before starting the app.
 - **Display** uses a hidden monitor on the user's desktop. UI Automation and posted input
   depend on the app. Use `--mode display` when you need a feature tied to the hidden monitor.
-- **Isolated** uses a separate desktop with real input. Use `--mode isolated` to select it
-  for a launch. It requires Windows Pro or higher with the child session available.
+- **Isolated** uses a separate desktop. Use `--mode isolated` to select it for a launch.
+  It requires a verified Windows child session connected through an owned viewer.
+  Real input through Backstage is currently unavailable in this mode.
 
 Use `backstage settings mode automatic|display|isolated` to set the default. Existing apps
 stay in their launch mode. A launch with `--strict` requires full containment.
 `--strict=windows` also accepts containment of app windows on the hidden display.
 
 If an input command reports `"needs": "real-input"`, use an accessibility action if the
-control supports one. If you need real input, save any work, quit the managed instance, and
-relaunch with `--mode isolated` if available. Inspect the app before repeating an action
-whose delivery was unknown.
+control supports one. Inspect the app before repeating an action whose delivery was unknown.
 
 ## Checking sound
 
-A hooked hidden-display app or an isolated app can be silent from the start. Other apps
-may report that muting happened after launch, that audio is attenuated, or that muting is
-unsupported. Use `--inaudible` to require silence before an app starts.
-
-When sound measurement is available, opt in with `launch --audio`. Run `backstage audio`
-for levels and the clock, `backstage wait --sound` to detect playback, or `backstage audio
-record --seconds 5` for a WAV file.
+The display backend can only mute an app after startup when its audio provider is available.
+Isolated mode has no muting support. Both Windows modes currently refuse `launch --inaudible`
+and `launch --audio` because neither can guarantee silence from startup or measure playback.
 
 ## Computer-use tools
 

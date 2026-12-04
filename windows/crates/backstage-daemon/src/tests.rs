@@ -82,6 +82,8 @@ struct Fixture {
     waiting: Option<mpsc::Sender<()>>,
     registry_failure: Mutex<Option<(String, PathBuf)>>,
     app_actions: Mutex<Vec<(String, u32)>>,
+    placement_error: Option<BackendError>,
+    isolated_profile: LaunchProfile,
 }
 
 impl Fixture {
@@ -93,6 +95,14 @@ impl Fixture {
             waiting,
             registry_failure: Mutex::new(None),
             app_actions: Mutex::new(Vec::new()),
+            placement_error: None,
+            isolated_profile: LaunchProfile {
+                tier: LaunchTier::Isolated,
+                containment: Containment::Full,
+                audio: Audio::Silent,
+                audio_measurement: true,
+                requires_real_input: false,
+            },
         })
     }
 }
@@ -102,7 +112,15 @@ impl Backend for Fixture {
         self.mode
     }
     fn health(&self) -> Availability {
-        Availability::ready()
+        self.placement_error
+            .as_ref()
+            .map_or_else(Availability::ready, |failure| {
+                Availability::unavailable(&failure.error)
+            })
+    }
+
+    fn launch_ready(&self) -> BackendResult<()> {
+        self.placement_error.clone().map_or(Ok(()), Err)
     }
 
     fn assess_launch(&self, request: &LaunchRequest) -> BackendResult<LaunchProfile> {
@@ -117,13 +135,7 @@ impl Backend for Fixture {
                 audio_measurement: false,
                 requires_real_input: false,
             },
-            BackendMode::Isolated => LaunchProfile {
-                tier: LaunchTier::Isolated,
-                containment: Containment::Full,
-                audio: Audio::Silent,
-                audio_measurement: true,
-                requires_real_input: false,
-            },
+            BackendMode::Isolated => self.isolated_profile.clone(),
         })
     }
 
@@ -243,6 +255,119 @@ fn status_and_doctor_explain_a_missing_isolated_backend() {
         doctor["problems"],
         json!(["display backend is unavailable", reason])
     );
+}
+
+#[test]
+fn launch_refusals_preserve_guard_and_child_session_reasons() {
+    let home = tempfile::tempdir().unwrap();
+    let mut display = Fixture::new(BackendMode::Display, None);
+    let guard = "native guard window placement and re-arming have not been qualified";
+    Arc::get_mut(&mut display).unwrap().placement_error =
+        Some(BackendError::new(guard).needs("guard"));
+    let child_session = "Windows child sessions are disabled";
+    let daemon = Daemon::new(
+        home.path().into(),
+        true,
+        Some(display.clone()),
+        None,
+        Arc::new(TestPlatform {
+            missing_isolated_reason: Some(child_session),
+            ..Default::default()
+        }),
+        || {},
+    )
+    .unwrap();
+
+    let explicit = dispatch(
+        &daemon,
+        home.path(),
+        &["launch", "editor.exe", "--mode", "isolated"],
+    )
+    .unwrap_err();
+    assert_eq!(explicit.as_json()["needs"], "isolated");
+    assert_eq!(explicit.error, child_session);
+
+    let automatic = dispatch(&daemon, home.path(), &["launch", "editor.exe"]).unwrap_err();
+    assert_eq!(automatic.as_json()["needs"], "guard");
+    assert_eq!(
+        automatic.error,
+        format!("Hidden display: {guard}. Isolated desktop: {child_session}")
+    );
+    let explicit_display = dispatch(
+        &daemon,
+        home.path(),
+        &["launch", "editor.exe", "--display", "new"],
+    )
+    .unwrap_err();
+    assert_eq!(explicit_display.as_json()["needs"], "guard");
+    assert_eq!(explicit_display.error, guard);
+    assert_eq!(display.launches.load(Ordering::Acquire), 0);
+    assert_eq!(
+        dispatch(&daemon, home.path(), &["list"]).unwrap()["apps"],
+        json!([])
+    );
+}
+
+#[test]
+fn automatic_reports_unsatisfied_requirements_before_starting_an_app() {
+    let home = tempfile::tempdir().unwrap();
+    let mut display = Fixture::new(BackendMode::Display, None);
+    Arc::get_mut(&mut display).unwrap().placement_error =
+        Some(BackendError::new("display guard unavailable").needs("guard"));
+    let mut isolated = Fixture::new(BackendMode::Isolated, None);
+    {
+        let profile = &mut Arc::get_mut(&mut isolated).unwrap().isolated_profile;
+        profile.containment = Containment::BestEffort;
+        profile.audio = Audio::Unsupported;
+        profile.audio_measurement = false;
+    }
+    let daemon = Daemon::new(
+        home.path().into(),
+        true,
+        Some(display.clone()),
+        Some(isolated.clone()),
+        Arc::new(TestPlatform::default()),
+        || {},
+    )
+    .unwrap();
+
+    for (flag, need, reason) in [
+        (
+            "--strict",
+            "containment",
+            "required containment is unavailable",
+        ),
+        (
+            "--strict=windows",
+            "containment",
+            "required containment is unavailable",
+        ),
+        (
+            "--inaudible",
+            "inaudible",
+            "inaudible launch is unavailable",
+        ),
+        ("--audio", "audio", "audio measurement is unavailable"),
+    ] {
+        let refusal = dispatch(&daemon, home.path(), &["launch", "editor.exe", flag]).unwrap_err();
+        assert_eq!(refusal.as_json()["needs"], need);
+        assert_eq!(
+            refusal.error,
+            format!("Hidden display: display guard unavailable. Isolated desktop: {reason}")
+        );
+    }
+    assert_eq!(display.launches.load(Ordering::Acquire), 0);
+    assert_eq!(isolated.launches.load(Ordering::Acquire), 0);
+    assert_eq!(
+        dispatch(&daemon, home.path(), &["list"]).unwrap()["apps"],
+        json!([])
+    );
+
+    let fallback = dispatch(&daemon, home.path(), &["launch", "editor.exe"]).unwrap();
+    assert_eq!(fallback["mode"], "isolated");
+    assert_eq!(fallback["modeReason"], "display guard unavailable");
+    assert_eq!(fallback["audio"], "unsupported");
+    assert_eq!(isolated.launches.load(Ordering::Acquire), 1);
 }
 
 #[test]

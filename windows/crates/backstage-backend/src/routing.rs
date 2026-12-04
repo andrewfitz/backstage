@@ -10,71 +10,38 @@ pub struct LaunchSelection {
     pub profile: LaunchProfile,
 }
 
-pub fn select_backend(
+pub fn select_backend<'a>(
     request: &LaunchRequest,
-    display: Option<&dyn Backend>,
-    isolated: Option<&dyn Backend>,
+    display: impl FnOnce() -> BackendResult<&'a dyn Backend>,
+    isolated: impl FnOnce() -> BackendResult<&'a dyn Backend>,
 ) -> BackendResult<LaunchSelection> {
     if request.display.is_some() && request.mode == RequestedMode::Isolated {
         return Err(BackendError::new("--display requires display mode").needs("display"));
     }
     match request.mode {
-        RequestedMode::Display => select(
-            request,
-            display,
-            BackendMode::Display,
-            "display mode requested",
-        ),
-        RequestedMode::Isolated => select(
-            request,
-            isolated,
-            BackendMode::Isolated,
-            "isolated mode requested",
-        ),
-        RequestedMode::Automatic if request.display.is_some() => select(
-            request,
-            display,
-            BackendMode::Display,
-            "--display requires display mode",
-        ),
-        RequestedMode::Automatic if request.strictness != Strictness::BestEffort => select(
-            request,
-            isolated,
-            BackendMode::Isolated,
-            "strict containment requested",
-        )
-        .or_else(|isolated_error| {
-            select(
-                request,
-                display,
-                BackendMode::Display,
-                &isolated_error.error,
-            )
-            .map_err(|display_error| combined(display_error, &isolated_error))
-        }),
+        RequestedMode::Display => select(request, display(), "display mode requested"),
+        RequestedMode::Isolated => select(request, isolated(), "isolated mode requested"),
+        RequestedMode::Automatic if request.display.is_some() => {
+            select(request, display(), "--display requires display mode")
+        }
+        RequestedMode::Automatic if request.strictness != Strictness::BestEffort => {
+            select(request, isolated(), "strict containment requested").or_else(|isolated_error| {
+                select(request, display(), &isolated_error.error)
+                    .map_err(|display_error| combined(display_error, &isolated_error))
+            })
+        }
         RequestedMode::Automatic => {
-            let display_selection = select(
-                request,
-                display,
-                BackendMode::Display,
-                "hidden display available",
-            );
+            let display_selection = select(request, display(), "hidden display available");
             match display_selection {
                 Ok(selection) if !selection.profile.requires_real_input => Ok(selection),
                 Ok(selection) => select(
                     request,
-                    isolated,
-                    BackendMode::Isolated,
-                    "application needs real input",
+                    isolated(),
+                    "application matched the isolated-mode preference",
                 )
                 .or(Ok(selection)),
-                Err(display_error) => select(
-                    request,
-                    isolated,
-                    BackendMode::Isolated,
-                    &display_error.error,
-                )
-                .map_err(|isolated_error| combined(display_error, &isolated_error)),
+                Err(display_error) => select(request, isolated(), &display_error.error)
+                    .map_err(|isolated_error| combined(display_error, &isolated_error)),
             }
         }
     }
@@ -82,17 +49,11 @@ pub fn select_backend(
 
 fn select(
     request: &LaunchRequest,
-    backend: Option<&dyn Backend>,
-    mode: BackendMode,
+    backend: BackendResult<&dyn Backend>,
     reason: &str,
 ) -> BackendResult<LaunchSelection> {
-    let backend = backend
-        .filter(|backend| backend.mode() == mode)
-        .ok_or_else(|| unavailable(mode, None))?;
-    let health = backend.health();
-    if !health.available || health.suspended {
-        return Err(unavailable(mode, health.reason));
-    }
+    let backend = backend?;
+    backend.launch_ready()?;
     let profile = backend.assess_launch(request)?;
     let strict = match request.strictness {
         Strictness::BestEffort => true,
@@ -109,21 +70,32 @@ fn select(
         return Err(BackendError::new("audio measurement is unavailable").needs("audio"));
     }
     Ok(LaunchSelection {
-        mode,
+        mode: backend.mode(),
         reason: reason.into(),
         profile,
     })
 }
 
-fn unavailable(mode: BackendMode, reason: Option<String>) -> BackendError {
-    let name = match mode {
-        BackendMode::Display => "display",
-        BackendMode::Isolated => "isolated",
+fn combined(display: BackendError, isolated: &BackendError) -> BackendError {
+    // An available backend can explain which explicit launch requirement it
+    // could not honor, even when the other backend could not assess the request.
+    let explicit_requirement = |failure: &BackendError| {
+        matches!(
+            failure
+                .details
+                .get("needs")
+                .and_then(|value| value.as_str()),
+            Some("containment" | "inaudible" | "audio")
+        )
     };
-    BackendError::new(reason.unwrap_or_else(|| format!("{name} mode is unavailable"))).needs(name)
-}
-
-fn combined(mut display: BackendError, isolated: &BackendError) -> BackendError {
-    display.error = format!("{}. {}", display.error, isolated.error);
-    display
+    let mut failure = if !explicit_requirement(&display) && explicit_requirement(isolated) {
+        isolated.clone()
+    } else {
+        display.clone()
+    };
+    failure.error = format!(
+        "Hidden display: {}. Isolated desktop: {}",
+        display.error, isolated.error
+    );
+    failure
 }

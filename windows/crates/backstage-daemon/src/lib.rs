@@ -241,7 +241,15 @@ impl Daemon {
 
     fn backend_required(&self, mode: BackendMode) -> BackendResult<&dyn Backend> {
         self.backend(mode).ok_or_else(|| {
-            BackendError::new(format!("{mode} mode is unavailable")).needs(mode.as_str())
+            let reason = if mode == BackendMode::Isolated {
+                self.platform.missing_isolated_reason(self.default_home)
+            } else {
+                None
+            };
+            BackendError::new(
+                reason.map_or_else(|| format!("{mode} mode is unavailable"), str::to_owned),
+            )
+            .needs(mode.as_str())
         })
     }
 

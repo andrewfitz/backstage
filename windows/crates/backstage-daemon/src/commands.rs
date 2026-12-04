@@ -323,8 +323,8 @@ impl Daemon {
         let _lease = self.platform.launch_lease()?;
         let selected = select_backend(
             &request,
-            self.backend(BackendMode::Display),
-            self.backend(BackendMode::Isolated),
+            || self.backend_required(BackendMode::Display),
+            || self.backend_required(BackendMode::Isolated),
         )?;
         cancellation.check()?;
         let backend = self.backend_required(selected.mode)?;
