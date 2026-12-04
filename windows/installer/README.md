@@ -28,6 +28,14 @@ Keep it local for build validation.
 
 ## Remaining integration
 
+The Rust setup library now journals requested driver changes before touching
+the device and commits the verified binding afterward. The separate machine
+launch gate passed a two-process contention test on ARM64 Windows build
+26100.9974. Shared launch leases blocked exclusive setup, while exclusive
+setup blocked both types of opener. The test used a disposable local file.
+The installed daemon and launcher still need to use the same protected
+machine path and acquire their respective leases.
+
 The launcher must make the machine transaction authoritative for install,
 repair, upgrade, and uninstall. It needs a protected machine lock shared with
 daemon startup and launch paths, honest cross-session checks, a fixed native
