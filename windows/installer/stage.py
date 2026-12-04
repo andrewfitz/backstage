@@ -56,6 +56,7 @@ def stage(args):
     files = {
         "backstage.exe": read_payload(args.product / "backstage.exe", args.cli_sha256, machine),
         "backstage-tray.exe": read_payload(args.product / "backstage-tray.exe", args.tray_sha256, machine),
+        "backstage-stage.exe": read_payload(args.product / "backstage-stage.exe", args.stage_sha256, machine),
         "backstage-install-guard.exe": read_payload(
             args.product / "backstage-install-guard.exe", args.guard_sha256, machine),
     }
@@ -69,6 +70,7 @@ def stage(args):
               .replace("@GUARD_SHA256@", args.guard_sha256)
               .replace("@CLI_SHA256@", args.cli_sha256)
               .replace("@TRAY_SHA256@", args.tray_sha256)
+              .replace("@STAGE_SHA256@", args.stage_sha256)
               .replace("@WITH_UPDATER@", "1" if args.updater_sha256 is not None else "0")
               .replace("@UPDATER_SHA256@", args.updater_sha256 or ""))
 
@@ -90,6 +92,7 @@ def package_arguments(description):
     parser.add_argument("--product", required=True, type=Path, help="directory with the app executables")
     parser.add_argument("--cli-sha256", required=True, help="trusted build digest for backstage.exe")
     parser.add_argument("--tray-sha256", required=True, help="trusted build digest for backstage-tray.exe")
+    parser.add_argument("--stage-sha256", required=True, help="trusted build digest for backstage-stage.exe")
     parser.add_argument("--guard-sha256", required=True, help="trusted build digest for backstage-install-guard.exe")
     parser.add_argument("--updater-sha256", help="trusted build digest to include backstage-update.exe")
     parser.add_argument("--stage", required=True, type=Path, help="new staging directory")

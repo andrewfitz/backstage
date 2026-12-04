@@ -15,6 +15,7 @@ MACHINES = {"x64": 0x8664, "arm64": 0xAA64}
 BASE_PAYLOAD = {
     "cli": "backstage.exe",
     "tray": "backstage-tray.exe",
+    "stage": "backstage-stage.exe",
     "guard": "backstage-install-guard.exe",
 }
 UPDATER = "backstage-update.exe"

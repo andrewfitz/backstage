@@ -6,6 +6,9 @@
 #if LowerCase(GetSHA256OfFile("payload\backstage-tray.exe")) != "@TRAY_SHA256@"
   #error Tray payload does not match the pinned SHA-256
 #endif
+#if LowerCase(GetSHA256OfFile("payload\backstage-stage.exe")) != "@STAGE_SHA256@"
+  #error Isolated stage payload does not match the pinned SHA-256
+#endif
 #if LowerCase(GetSHA256OfFile("payload\backstage-install-guard.exe")) != "@GUARD_SHA256@"
   #error Machine guard does not match the pinned SHA-256
 #endif
@@ -41,6 +44,7 @@ Source: "payload\backstage-install-guard.exe"; Flags: dontcopy
 Source: "payload\backstage-install-guard.exe"; DestDir: "{app}"; Flags: ignoreversion uninsneveruninstall
 Source: "payload\backstage.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "payload\backstage-tray.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "payload\backstage-stage.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 #if WithUpdater
 Source: "payload\backstage-update.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -190,6 +194,7 @@ begin
   begin
     if FileExists(FixedAppDir + '\backstage.exe') or
        FileExists(FixedAppDir + '\backstage-tray.exe') or
+       FileExists(FixedAppDir + '\backstage-stage.exe') or
        FileExists(FixedAppDir + '\' + GuardName) then
       Result := 'The install directory already contains Backstage files of unknown ownership.';
     Exit;
@@ -295,7 +300,8 @@ begin
   if CurUninstallStep <> usPostUninstall then
     Exit;
   if FileExists(FixedAppDir + '\backstage.exe') or DirExists(FixedAppDir + '\backstage.exe') or
-     FileExists(FixedAppDir + '\backstage-tray.exe') or DirExists(FixedAppDir + '\backstage-tray.exe') then
+     FileExists(FixedAppDir + '\backstage-tray.exe') or DirExists(FixedAppDir + '\backstage-tray.exe') or
+     FileExists(FixedAppDir + '\backstage-stage.exe') or DirExists(FixedAppDir + '\backstage-stage.exe') then
     IncompleteUninstall('Backstage files remain on disk. Retry uninstall before removing its machine PATH.');
   if RegValueExists(HKLM64, AppFilesKey, 'Version') then
     IncompleteUninstall('The installed Backstage version receipt remains. Retry uninstall.');

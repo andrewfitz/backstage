@@ -7,14 +7,14 @@ only its matching native architecture.
 
 ## Stage and compile
 
-Use Python 3.11 or later. Put the native `backstage.exe`, `backstage-tray.exe`
-and `backstage-install-guard.exe` in one directory. Supply the build version and
-all three digests from trusted build records. The version must match
+Use Python 3.11 or later. Put the native `backstage.exe`, `backstage-tray.exe`,
+`backstage-stage.exe`, and `backstage-install-guard.exe` in one directory. Supply
+the build version and all four digests from trusted build records. The version must match
 `windows/Cargo.toml`. The stager checks each digest and PE machine header
 before writing a fresh directory.
 
 ```text
-python windows/installer/stage.py --arch arm64 --version 0.1.0 --product <build-directory> --cli-sha256 <cli-digest> --tray-sha256 <tray-digest> --guard-sha256 <guard-digest> --stage <new-directory>
+python windows/installer/stage.py --arch arm64 --version 0.1.0 --product <build-directory> --cli-sha256 <cli-digest> --tray-sha256 <tray-digest> --stage-sha256 <stage-digest> --guard-sha256 <guard-digest> --stage <new-directory>
 ```
 
 Add the native `backstage-update.exe` from the same build to the product
