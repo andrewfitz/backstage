@@ -8,7 +8,8 @@ use std::{
 
 use backstage_backend::{
     Adoption, AppTarget, Audio, BackendError, BackendMode, BackendResult, Cancellation,
-    CommandRequest, DisplayRequest, LaunchRequest, OperationContext, Strictness, select_backend,
+    CommandRequest, DisplayRequest, LaunchRequest, OperationContext, Strictness,
+    select_backend_with,
     tray::{TrayAction, TrayWindow},
 };
 use backstage_core::{
@@ -321,7 +322,7 @@ impl Daemon {
                 .map(|seconds| (seconds * 1000.0) as u64),
         };
         let _lease = self.platform.launch_lease()?;
-        let selected = select_backend(
+        let selected = select_backend_with(
             &request,
             || self.backend_required(BackendMode::Display),
             || self.backend_required(BackendMode::Isolated),

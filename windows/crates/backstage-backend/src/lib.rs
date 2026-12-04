@@ -21,7 +21,7 @@ pub use authority::{
     DisplayBounds, OperationAuthority, ProcessAuthority, ProcessIdentity, WindowIdentity,
 };
 pub use backstage_core::settings::{BackendMode, Mode as RequestedMode};
-pub use routing::{LaunchSelection, select_backend};
+pub use routing::{LaunchSelection, select_backend, select_backend_with};
 
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

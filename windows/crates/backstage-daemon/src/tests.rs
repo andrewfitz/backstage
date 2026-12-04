@@ -12,7 +12,7 @@ use std::{
 use backstage_backend::{
     AppTarget, Audio, Availability, Backend, BackendError, BackendMode, BackendResult,
     Cancellation, CommandRequest, Containment, LaunchCommit, LaunchOutcome, LaunchProfile,
-    LaunchRequest, LaunchTier,
+    LaunchRequest, LaunchTier, RequestedMode, select_backend, select_backend_with,
 };
 use backstage_core::{registry::Registry, settings::AutoSendTarget};
 use backstage_ipc::{PROTOCOL_VERSION, Request};
@@ -255,6 +255,30 @@ fn status_and_doctor_explain_a_missing_isolated_backend() {
         doctor["problems"],
         json!(["display backend is unavailable", reason])
     );
+}
+
+#[test]
+fn launch_selection_rejects_backends_registered_under_the_wrong_mode() {
+    let display = Fixture::new(BackendMode::Display, None);
+    let isolated = Fixture::new(BackendMode::Isolated, None);
+    let request = LaunchRequest {
+        mode: RequestedMode::Display,
+        ..Default::default()
+    };
+
+    let invalid =
+        select_backend(&request, Some(isolated.as_ref()), Some(display.as_ref())).unwrap_err();
+    assert_eq!(invalid.as_json()["needs"], "display");
+    assert_eq!(invalid.error, "display mode is unavailable");
+
+    let fallback = select_backend_with(
+        &LaunchRequest::default(),
+        || Ok(isolated.as_ref()),
+        || Ok(isolated.as_ref()),
+    )
+    .unwrap();
+    assert_eq!(fallback.mode, BackendMode::Isolated);
+    assert_eq!(fallback.reason, "display mode is unavailable");
 }
 
 #[test]
