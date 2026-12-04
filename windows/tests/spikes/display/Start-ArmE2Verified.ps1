@@ -163,8 +163,11 @@ $nics = @(Get-CimInstance Win32_NetworkAdapter | Where-Object {
     $_.MACAddress -and ($_.MACAddress -replace '[:-]') -ieq $mac
 })
 $os = Get-CimInstance Win32_OperatingSystem
+$knownModel = $computer.Model -match 'QEMU|UTM|Virtual Machine' -or
+    ($X64FirstPartyE1 -and $computer.Manufacturer -ceq 'QEMU' -and
+        $computer.Model -ceq 'Standard PC (Q35 + ICH9, 2009)')
 if ($nics.Count -ne 1 -or $computer.Manufacturer -notmatch 'QEMU|UTM|Apple' -or
-    $computer.Model -notmatch 'QEMU|UTM|Virtual Machine' -or $os.ProductType -ne 1 -or [int]$os.BuildNumber -lt 26100) {
+    -not $knownModel -or $os.ProductType -ne 1 -or [int]$os.BuildNumber -lt 26100) {
     throw 'Bootstrap requires the pinned QEMU/UTM Windows 11 guest, build 26100 or newer.'
 }
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
