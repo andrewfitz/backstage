@@ -92,11 +92,14 @@ class E11RenderTap {
     }
 
 public:
-    bool play(const wchar_t* endpointId) {
+    bool play(const wchar_t* endpointId, bool productTap) {
+        if (productTap && trial >= 2) return false;
         const auto endpoint = exactDevice(endpointId);
         if (!endpoint || (!client && !initialize(*endpoint.Get()))) return false;
         ++trial;
-        const UINT32 total = rate / 5;
+        const UINT32 durationMs = productTap && trial == 2 ? 300 : 200;
+        if (rate * durationMs % 1000) return false;
+        const UINT32 total = rate * durationMs / 1000;
         const auto start = GetTickCount64();
         bool started = false;
         bool complete = false;

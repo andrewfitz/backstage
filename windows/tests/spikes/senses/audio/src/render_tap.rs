@@ -37,6 +37,17 @@ enum RenderEvent {
     },
 }
 
+impl RenderEvent {
+    fn trial(&self) -> u32 {
+        match self {
+            Self::Submit { trial, .. }
+            | Self::Start { trial, .. }
+            | Self::Clock { trial, .. }
+            | Self::Done { trial, .. } => *trial,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct ClockReading {
     position: u64,
@@ -127,18 +138,37 @@ impl ClockInterval {
     }
 }
 
-pub fn report(
+struct Trial {
+    clock: ClockInterval,
+    start: i64,
+    frames_submitted: u32,
+    rate: u32,
+    maximum: f64,
+}
+
+fn read_trial(
     path: &Path,
+    trial: u32,
+    duration_ms: u32,
     dispatch: i64,
     completed: i64,
-    mute: [i64; 2],
     frequency: i64,
-    mute_source: &str,
-) -> Result<()> {
+) -> Result<Trial> {
     if fs::metadata(path)?.len() > 256 * 1024 {
         return Err("fixture render tap evidence exceeded its size bound".into());
     }
     let raw = fs::read_to_string(path)?;
+    parse_trial(&raw, trial, duration_ms, dispatch, completed, frequency)
+}
+
+fn parse_trial(
+    raw: &str,
+    trial: u32,
+    duration_ms: u32,
+    dispatch: i64,
+    completed: i64,
+    frequency: i64,
+) -> Result<Trial> {
     let mut clock = ClockInterval::default();
     let mut start = 0;
     let mut frames_submitted = 0u32;
@@ -148,12 +178,15 @@ pub fn report(
     let mut done = false;
     for line in raw.lines() {
         let event = serde_json::from_str::<RenderEvent>(line)?;
-        if done {
+        if trial == 2 && event.trial() == 1 && frames_submitted == 0 {
+            continue;
+        }
+        if done || event.trial() != trial {
             return Err("unexpected fixture render tap suffix".into());
         }
         match event {
             RenderEvent::Submit {
-                trial: 1,
+                trial: _,
                 first_frame,
                 frames,
                 sample_rate,
@@ -177,7 +210,7 @@ pub fn report(
                 previous = qpc_after;
             }
             RenderEvent::Start {
-                trial: 1,
+                trial: _,
                 qpc_before,
                 qpc_after,
             } if start == 0
@@ -189,7 +222,7 @@ pub fn report(
                 start = qpc_before;
                 previous = qpc_after;
             }
-            RenderEvent::Clock { trial: 1, reading }
+            RenderEvent::Clock { trial: _, reading }
                 if previous <= reading.qpc_before
                     && reading.qpc_before <= reading.qpc_after
                     && reading.qpc_after <= completed =>
@@ -200,10 +233,14 @@ pub fn report(
                 }
             }
             RenderEvent::Done {
-                trial: 1,
+                trial: _,
                 completed: true,
                 first_nonzero_frame: 0,
-            } if start > 0 && frames_submitted == rate / 5 && maximum > 0.0 => {
+            } if start > 0
+                && u64::from(frames_submitted) * 1_000
+                    == u64::from(rate) * u64::from(duration_ms)
+                && maximum > 0.0 =>
+            {
                 done = true;
             }
             _ => return Err("invalid fixture render tap evidence".into()),
@@ -212,6 +249,30 @@ pub fn report(
     if !done {
         return Err("incomplete fixture render tap evidence".into());
     }
+    Ok(Trial {
+        clock,
+        start,
+        frames_submitted,
+        rate,
+        maximum,
+    })
+}
+
+pub fn report(
+    path: &Path,
+    dispatch: i64,
+    completed: i64,
+    mute: [i64; 2],
+    frequency: i64,
+    mute_source: &str,
+) -> Result<()> {
+    let Trial {
+        clock,
+        start,
+        frames_submitted,
+        rate,
+        maximum,
+    } = read_trial(path, 1, 200, dispatch, completed, frequency)?;
     let interval = clock.mute_delay_ms(mute, start, frequency);
     emit(
         json!({"event":"experimental_fixture_render_tap","frames_submitted":frames_submitted,
@@ -220,6 +281,25 @@ pub fn report(
         "unusable_clock_observations":clock.unusable,
         "first_render_to_mute_ms_bounds":interval}),
     )
+}
+
+pub fn report_positive_control(
+    path: &Path,
+    dispatch: i64,
+    completed: i64,
+    frequency: i64,
+) -> Result<()> {
+    let duration_ms = 300;
+    let Trial {
+        frames_submitted,
+        rate,
+        maximum,
+        ..
+    } = read_trial(path, 2, duration_ms, dispatch, completed, frequency)?;
+    emit(json!({"event": "product_guard_positive_control_render",
+        "rendered_duration_ms": duration_ms, "frames_submitted": frames_submitted,
+        "sample_rate": rate, "render_buffer_peak": maximum,
+        "command_qpc": dispatch, "completed_qpc": completed}))
 }
 
 #[cfg(test)]
@@ -237,6 +317,27 @@ mod tests {
             qpc_after: expected + 10,
             hresult: 0,
         }
+    }
+
+    #[test]
+    fn positive_control_requires_the_full_longer_second_render() {
+        let make_trial = |trial, frames, start| {
+            let submitted = json!({"event":"render_submit","trial":trial,"first_frame":0,
+                "frames":frames,"sample_rate":48000,"peak":0.1,
+                "qpc_before":start,"qpc_after":start});
+            let started = json!({"event":"render_start","trial":trial,
+                "qpc_before":start,"qpc_after":start});
+            let done = json!({"event":"render_done","trial":trial,
+                "completed":true,"first_nonzero_frame":0});
+            format!("{submitted}\n{started}\n{done}\n")
+        };
+        let first = make_trial(1, 9600, 100);
+        assert!(parse_trial(&first, 1, 200, 90, 1000, FREQUENCY).is_ok());
+        let full = first.clone() + &make_trial(2, 14400, 1100);
+        assert!(parse_trial(&full, 2, 300, 1010, 2000, FREQUENCY).is_ok());
+        let short = first + &make_trial(2, 9600, 1100);
+        assert!(parse_trial(&short, 2, 300, 1010, 2000, FREQUENCY).is_err());
+        assert!(parse_trial(&full, 2, 300, 1101, 2000, FREQUENCY).is_err());
     }
 
     #[test]

@@ -566,7 +566,14 @@ fn run(mode: &str, endpoint: &str, output: PathBuf) -> Result<()> {
             .create_new(true)
             .open(&tap_path)?;
         fixture_command
-            .args(["--e11-render-tap", endpoint])
+            .args([
+                if product {
+                    "--e11-product-render-tap"
+                } else {
+                    "--e11-render-tap"
+                },
+                endpoint,
+            ])
             .stdout(Stdio::from(evidence));
     } else {
         fixture_command.arg("--e11-audio");
@@ -669,7 +676,14 @@ fn run(mode: &str, endpoint: &str, output: PathBuf) -> Result<()> {
         sessions.require_sole_endpoint(endpoint)?;
         let played = play(pid, &control.name, qpc_frequency, approved)?.finish()?;
         let control_windows =
-            control.finish(played.dispatch_qpc, played.completed_qpc, qpc_frequency)?;
+            control.finish(played.dispatch_qpc, played.completed_qpc, qpc_frequency);
+        render_tap::report_positive_control(
+            &tap_path,
+            played.dispatch_qpc,
+            played.completed_qpc,
+            qpc_frequency,
+        )?;
+        let control_windows = control_windows?;
         sessions.assert_same_session(&session)?;
         if !matches!(control_windows.as_slice(), [count] if *count >= 3) {
             return Err(

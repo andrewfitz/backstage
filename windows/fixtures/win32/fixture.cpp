@@ -43,6 +43,7 @@ struct Options {
     bool isChild = false;
     bool captureRefresh = false;
     bool measureAudio = false;
+    bool productAudioTap = false;
     std::wstring tapEndpoint;
 };
 
@@ -57,6 +58,7 @@ struct MainWindow {
     bool captureRefresh = false;
     bool refreshLit = false;
     bool measureAudio = false;
+    bool productAudioTap = false;
     std::wstring tapEndpoint;
     E11RenderTap audioTap;
 };
@@ -84,7 +86,9 @@ bool ParseOptions(Options& options) {
             options.captureRefresh = true;
         } else if (argument == L"--e11-audio" && argc == 2) {
             options.measureAudio = true;
-        } else if (argument == L"--e11-render-tap" && argc == 3 && argv[2][0]) {
+        } else if ((argument == L"--e11-render-tap" || argument == L"--e11-product-render-tap")
+                   && argc == 3 && argv[2][0]) {
+            options.productAudioTap = argument == L"--e11-product-render-tap";
             options.tapEndpoint = argv[++i];
         } else {
             valid = false;
@@ -330,7 +334,7 @@ LRESULT CALLBACK MainProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
                     return 0;
                 case PlayTone:
                     if (!state->tapEndpoint.empty()) {
-                        return state->audioTap.play(state->tapEndpoint.c_str()) ? 1 : 0;
+                        return state->audioTap.play(state->tapEndpoint.c_str(), state->productAudioTap) ? 1 : 0;
                     }
                     if (state->measureAudio) {
                         return PlayFixtureTone(SND_SYNC) ? 1 : 0;
@@ -418,6 +422,7 @@ int RunFixture(HINSTANCE instance, int show, const Options& options, IAccPropSer
     state.accessibility = accessibility;
     state.captureRefresh = options.captureRefresh;
     state.measureAudio = options.measureAudio;
+    state.productAudioTap = options.productAudioTap;
     state.tapEndpoint = options.tapEndpoint;
     HMENU menu = CreateFixtureMenu();
     if (!menu) {
