@@ -8,10 +8,14 @@ const secondWindowURL = pathToFileURL(secondWindowPath).href;
 let secondWindow;
 
 function allowOwnedYield(main) {
-  const argument = process.argv.find(value => value.startsWith('--backstage-yield-request='));
+  const delegation = process.argv.find(value => value.startsWith('--backstage-delegate-request='));
+  const argument = delegation || process.argv.find(value => value.startsWith('--backstage-yield-request='));
   if (!argument || process.platform !== 'win32') return;
-  const request = argument.slice('--backstage-yield-request='.length);
-  if (!/^C:\\BackstageE0\\senses-framework-yield-results\\run-[a-f0-9]{32}\\electron-uia-invoke\\fixture-yield\.json$/i.test(request)) return;
+  const request = argument.slice(argument.indexOf('=') + 1);
+  const expectedPath = delegation
+    ? /^C:\\BackstageE0\\senses-electron-delegate-results\\run-[a-f0-9]{32}\\electron-uia-invoke\\fixture-delegate\.json$/i
+    : /^C:\\BackstageE0\\senses-framework-yield-results\\run-[a-f0-9]{32}\\electron-uia-invoke\\fixture-yield\.json$/i;
+  if (!expectedPath.test(request)) return;
   const deadline = Date.now() + 20000;
   const poll = setInterval(() => {
     if (Date.now() >= deadline || main.isDestroyed()) {
@@ -28,8 +32,12 @@ function allowOwnedYield(main) {
     const handle = main.getNativeWindowHandle().readBigUInt64LE().toString();
     if (message.pid !== process.pid || message.hwnd !== handle ||
         !/^[a-f0-9]{32}$/.test(message.nonce) || !main.isFocused()) return;
-    main.hide();
-    main.showInactive();
+    if (delegation) {
+      if (!require('./delegate.node').delegate(main.getNativeWindowHandle(), JSON.stringify(message))) return;
+    } else {
+      main.hide();
+      main.showInactive();
+    }
     fs.writeFileSync(request + '.ack', JSON.stringify(message), { flag: 'wx' });
   }, 25);
   poll.unref();

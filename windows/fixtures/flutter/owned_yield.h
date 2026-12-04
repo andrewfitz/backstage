@@ -6,25 +6,42 @@
 #include <regex>
 #include <string>
 
+#include "foreground_delegation.h"
+
 namespace backstage_fixture {
 
 constexpr UINT_PTR kYieldTimer = 0x42594c44;
 inline std::wstring yield_request;
 inline ULONGLONG yield_deadline;
+inline bool delegate_foreground;
 
 inline void ArmYield(HWND hwnd) {
   int count = 0;
   auto args = CommandLineToArgvW(GetCommandLineW(), &count);
   if (!args) return;
   const std::wstring prefix = L"--backstage-yield-request=";
+  const std::wstring delegate_prefix = L"--backstage-delegate-request=";
   const std::wregex path(
       LR"(C:\\BackstageE0\\senses-framework-flutter-yield-results\\run-[a-f0-9]{32}\\flutter-(uia-invoke|posted-click)\\fixture-yield\.json)",
       std::regex::icase);
+  const std::wregex delegate_path(
+      LR"(C:\\BackstageE0\\senses-flutter-delegate-results\\run-[a-f0-9]{32}\\flutter-(uia-invoke|posted-click)\\fixture-delegate\.json)",
+      std::regex::icase);
   for (int index = 1; index < count; ++index) {
     const std::wstring argument(args[index]);
-    if (argument.compare(0, prefix.size(), prefix) != 0) continue;
-    const auto candidate = argument.substr(prefix.size());
-    if (std::regex_match(candidate, path)) yield_request = candidate;
+    if (argument.compare(0, delegate_prefix.size(), delegate_prefix) == 0) {
+      const auto candidate = argument.substr(delegate_prefix.size());
+      if (std::regex_match(candidate, delegate_path)) {
+        yield_request = candidate;
+        delegate_foreground = true;
+      }
+    } else if (argument.compare(0, prefix.size(), prefix) == 0) {
+      const auto candidate = argument.substr(prefix.size());
+      if (std::regex_match(candidate, path)) {
+        yield_request = candidate;
+        delegate_foreground = false;
+      }
+    }
   }
   LocalFree(args);
   if (!yield_request.empty()) {
@@ -59,9 +76,13 @@ inline bool HandleYield(HWND hwnd, UINT message, WPARAM timer) {
   const std::regex expected("\\{\"hwnd\":\"" + std::to_string(reinterpret_cast<UINT_PTR>(hwnd)) +
                             "\",\"nonce\":\"[a-f0-9]{32}\",\"pid\":" +
                             std::to_string(GetCurrentProcessId()) + "\\}");
-  if (!std::regex_match(proof, expected) || GetForegroundWindow() != hwnd) return true;
-  ShowWindow(hwnd, SW_HIDE);
-  ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+  if (delegate_foreground) {
+    if (!DelegateForeground(hwnd, proof, LR"(C:\Program Files\BackstageSensesFlutterDelegate\senses-probe.exe)")) return true;
+  } else {
+    if (!std::regex_match(proof, expected) || GetForegroundWindow() != hwnd) return true;
+    ShowWindow(hwnd, SW_HIDE);
+    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+  }
   file = CreateFileW(acknowledgement.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
                      CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
   if (file != INVALID_HANDLE_VALUE) {

@@ -14,6 +14,7 @@ senses-probe input <operation> <plain|pretend> <cold|warm> <fixture> <absolute.e
 senses-probe input-guided <uia-invoke|posted-click> plain cold win32 <absolute.exe> [--activate-owned-control]
 senses-probe input-warm-owned <uia-invoke|posted-click> plain warm <flutter|electron> <absolute.exe> [fixture args...]
 senses-probe input-warm-yield <uia-invoke|posted-click> plain warm <flutter|electron> <absolute.exe> [fixture args...]
+senses-probe input-warm-delegate <uia-invoke|posted-click> plain warm <flutter|electron> <absolute.exe> [fixture args...]
 senses-probe list";
 
 pub fn run(arguments: Vec<OsString>) -> Result<u8> {
@@ -144,10 +145,15 @@ pub fn run(arguments: Vec<OsString>) -> Result<u8> {
                 covered,
             )
         }
-        "input" | "input-guided" | "input-warm-owned" | "input-warm-yield" => {
+        "input"
+        | "input-guided"
+        | "input-warm-owned"
+        | "input-warm-yield"
+        | "input-warm-delegate" => {
             let guided = command == "input-guided";
             let fixture_yield = command == "input-warm-yield";
-            let warm_owned = command == "input-warm-owned" || fixture_yield;
+            let delegate = command == "input-warm-delegate";
+            let warm_owned = command == "input-warm-owned" || fixture_yield || delegate;
             let requested_native =
                 guided && arguments.len() == 7 && arg(6)? == "--activate-owned-control";
             let done = evidence_gate("BACKSTAGE_SENSES_DONE")?;
@@ -203,6 +209,7 @@ pub fn run(arguments: Vec<OsString>) -> Result<u8> {
                         .context("owned warm input needs the completion gate")?,
                     &arguments[6..],
                     fixture_yield,
+                    delegate,
                 )?)
             } else {
                 None

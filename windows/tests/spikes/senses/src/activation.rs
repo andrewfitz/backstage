@@ -33,6 +33,10 @@ const YIELD_KIT: &str = r"C:\Program Files\BackstageSensesFrameworksYield";
 const YIELD_RESULTS: &str = r"C:\BackstageE0\senses-framework-yield-results";
 const FLUTTER_YIELD_KIT: &str = r"C:\Program Files\BackstageSensesFrameworksFlutterYield";
 const FLUTTER_YIELD_RESULTS: &str = r"C:\BackstageE0\senses-framework-flutter-yield-results";
+const FLUTTER_DELEGATE_KIT: &str = r"C:\Program Files\BackstageSensesFlutterDelegate";
+const FLUTTER_DELEGATE_RESULTS: &str = r"C:\BackstageE0\senses-flutter-delegate-results";
+const ELECTRON_DELEGATE_KIT: &str = r"C:\Program Files\BackstageSensesElectronDelegate";
+const ELECTRON_DELEGATE_RESULTS: &str = r"C:\BackstageE0\senses-electron-delegate-results";
 
 pub(crate) struct Permit(());
 type ControlProof = (RECT, POINT, u32);
@@ -147,6 +151,7 @@ impl Permit {
 
 pub(crate) struct WarmPermit {
     yield_request: Option<PathBuf>,
+    delegate: bool,
 }
 
 impl WarmPermit {
@@ -158,16 +163,19 @@ impl WarmPermit {
         done: &Path,
         arguments: &[OsString],
         fixture_yield: bool,
+        delegate: bool,
     ) -> Result<Self> {
         let entry =
             warm_fixture_entry(profile, operation).context("unknown owned warm input case")?;
         let running = std::env::current_exe()?;
-        let (kit, results) = match (fixture_yield, profile) {
-            (true, "flutter") => (FLUTTER_YIELD_KIT, FLUTTER_YIELD_RESULTS),
-            (true, _) => (YIELD_KIT, YIELD_RESULTS),
-            (false, _) => (WARM_KIT, WARM_RESULTS),
+        let (kit, results) = match (delegate, fixture_yield, profile) {
+            (true, _, "flutter") => (FLUTTER_DELEGATE_KIT, FLUTTER_DELEGATE_RESULTS),
+            (true, _, _) => (ELECTRON_DELEGATE_KIT, ELECTRON_DELEGATE_RESULTS),
+            (false, true, "flutter") => (FLUTTER_YIELD_KIT, FLUTTER_YIELD_RESULTS),
+            (false, true, _) => (YIELD_KIT, YIELD_RESULTS),
+            (false, false, _) => (WARM_KIT, WARM_RESULTS),
         };
-        let fixtures = if fixture_yield {
+        let fixtures = if fixture_yield || delegate {
             Path::new(kit).join("fixtures")
         } else {
             PathBuf::from(FRAMEWORK_FIXTURES)
@@ -226,19 +234,30 @@ impl WarmPermit {
             .create_new(true)
             .open(case.join("warm-activation.claim"))
             .context("this case already has a warm activation claim")?;
-        let yield_request = fixture_yield.then(|| case.join("fixture-yield.json"));
+        let yield_request = if delegate {
+            Some(case.join("fixture-delegate.json"))
+        } else {
+            fixture_yield.then(|| case.join("fixture-yield.json"))
+        };
         if let Some(path) = &yield_request {
             ensure!(
                 !path.exists() && !path.with_extension("json.ack").exists(),
                 "fixture yield needs a fresh request and acknowledgement"
             );
         }
-        Ok(Self { yield_request })
+        Ok(Self {
+            yield_request,
+            delegate,
+        })
     }
 
     pub fn fixture_argument(&self) -> Option<OsString> {
         self.yield_request.as_ref().map(|path| {
-            let mut argument = OsString::from("--backstage-yield-request=");
+            let mut argument = OsString::from(if self.delegate {
+                "--backstage-delegate-request="
+            } else {
+                "--backstage-yield-request="
+            });
             argument.push(path);
             argument
         })
@@ -262,18 +281,38 @@ impl WarmPermit {
         if let Some(path) = self.yield_request {
             let mut initial = POINT::default();
             unsafe { GetPhysicalCursorPos(&mut initial)? };
-            let request = json!({
+            let mut request = json!({
                 "pid": desktop::window_pid(fixture),
                 "hwnd": fixture.0.addr().to_string(),
                 "nonce": nonce
             });
+            if self.delegate {
+                let mut created = FILETIME::default();
+                let mut exited = FILETIME::default();
+                let mut kernel = FILETIME::default();
+                let mut user = FILETIME::default();
+                unsafe {
+                    GetProcessTimes(
+                        GetCurrentProcess(),
+                        &mut created,
+                        &mut exited,
+                        &mut kernel,
+                        &mut user,
+                    )?
+                };
+                let birth =
+                    (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+                request["probeBirth"] = json!(birth.to_string());
+                request["probeHwnd"] = json!(control.0.addr().to_string());
+                request["probePid"] = json!(unsafe { GetCurrentProcessId() });
+            }
             std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&path)?
                 .write_all(request.to_string().as_bytes())?;
             let ack = path.with_extension("json.ack");
-            let observed = wait(Duration::from_secs(2), || {
+            let acknowledged = wait(Duration::from_secs(2), || {
                 let mut cursor = POINT::default();
                 unsafe { GetPhysicalCursorPos(&mut cursor)? };
                 ensure!(cursor == initial, "pointer moved during fixture yield");
@@ -290,18 +329,54 @@ impl WarmPermit {
                         receipt == request,
                         "fixture yield acknowledgement did not bind to its request"
                     );
-                    return Ok((foreground == control && verify_fixture()?).then_some(()));
+                    let expected = if self.delegate { fixture } else { control };
+                    return Ok((foreground == expected && verify_fixture()?).then_some(()));
                 }
                 Ok(None)
             })?
             .is_some();
+            if self.delegate {
+                let can_request = acknowledged
+                    && verify_fixture()?
+                    && unsafe { GetForegroundWindow() } == fixture;
+                if !can_request {
+                    emit(json!({
+                        "event":"warm-control-restore", "method":"fixture-delegation",
+                        "fixtureHwnd":fixture.0.addr(), "controlHwnd":control.0.addr(),
+                        "runNonce":nonce, "acknowledged":acknowledged,
+                        "requestReported":false, "restored":false
+                    }))?;
+                    bail!("foreground fixture did not grant the exact delegation");
+                }
+                let requested = unsafe { SetForegroundWindow(control) }.as_bool();
+                let restored = wait(Duration::from_millis(400), || {
+                    let mut cursor = POINT::default();
+                    unsafe { GetPhysicalCursorPos(&mut cursor)? };
+                    ensure!(
+                        cursor == initial,
+                        "pointer moved during delegated foreground return"
+                    );
+                    Ok(
+                        (unsafe { GetForegroundWindow() } == control && verify_fixture()?)
+                            .then_some(()),
+                    )
+                })?
+                .is_some();
+                emit(json!({
+                    "event":"warm-control-restore", "method":"fixture-delegation",
+                    "fixtureHwnd":fixture.0.addr(), "controlHwnd":control.0.addr(),
+                    "runNonce":nonce, "acknowledged":true, "requestReported":requested, "restored":restored
+                }))?;
+                ensure!(restored, "Windows rejected the delegated foreground return");
+                return Ok(());
+            }
             emit(json!({
                 "event":"warm-control-restore", "method":"fixture-self-yield",
                 "fixtureHwnd":fixture.0.addr(), "controlHwnd":control.0.addr(),
-                "runNonce": nonce, "restored":observed
+                "runNonce": nonce, "restored":acknowledged
             }))?;
             ensure!(
-                observed,
+                acknowledged,
                 "Windows did not return foreground to the owned control after fixture yield"
             );
             return Ok(());

@@ -49,6 +49,7 @@ try {
     }
 
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'owned_yield.h') -Destination (Split-Path $windowPath) -Force
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../foreground_delegation.h') -Destination (Split-Path $windowPath) -Force
     if (-not $window.Contains('backstage_fixture::ArmYield')) {
         $include = '#include "flutter_window.h"'
         $startup = '    this->Show();'
