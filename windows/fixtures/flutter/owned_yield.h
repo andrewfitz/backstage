@@ -14,6 +14,7 @@ constexpr UINT_PTR kYieldTimer = 0x42594c44;
 inline std::wstring yield_request;
 inline ULONGLONG yield_deadline;
 inline bool delegate_foreground;
+inline bool delegate_v2;
 
 inline void ArmYield(HWND hwnd) {
   int count = 0;
@@ -25,15 +26,17 @@ inline void ArmYield(HWND hwnd) {
       LR"(C:\\BackstageE0\\senses-framework-flutter-yield-results\\run-[a-f0-9]{32}\\flutter-(uia-invoke|posted-click)\\fixture-yield\.json)",
       std::regex::icase);
   const std::wregex delegate_path(
-      LR"(C:\\BackstageE0\\senses-flutter-delegate-results\\run-[a-f0-9]{32}\\flutter-(uia-invoke|posted-click)\\fixture-delegate\.json)",
+      LR"(C:\\BackstageE0\\senses-flutter-delegate(-v2)?-results\\run-[a-f0-9]{32}\\flutter-(uia-invoke|posted-click)\\fixture-delegate\.json)",
       std::regex::icase);
   for (int index = 1; index < count; ++index) {
     const std::wstring argument(args[index]);
     if (argument.compare(0, delegate_prefix.size(), delegate_prefix) == 0) {
       const auto candidate = argument.substr(delegate_prefix.size());
-      if (std::regex_match(candidate, delegate_path)) {
+      std::wsmatch scope;
+      if (std::regex_match(candidate, scope, delegate_path)) {
         yield_request = candidate;
         delegate_foreground = true;
+        delegate_v2 = scope[1].matched;
       }
     } else if (argument.compare(0, prefix.size(), prefix) == 0) {
       const auto candidate = argument.substr(prefix.size());
@@ -77,7 +80,10 @@ inline bool HandleYield(HWND hwnd, UINT message, WPARAM timer) {
                             "\",\"nonce\":\"[a-f0-9]{32}\",\"pid\":" +
                             std::to_string(GetCurrentProcessId()) + "\\}");
   if (delegate_foreground) {
-    if (!DelegateForeground(hwnd, proof, LR"(C:\Program Files\BackstageSensesFlutterDelegate\senses-probe.exe)")) return true;
+    const auto* probe = delegate_v2
+        ? LR"(C:\Program Files\BackstageSensesFlutterDelegateV2\senses-probe.exe)"
+        : LR"(C:\Program Files\BackstageSensesFlutterDelegate\senses-probe.exe)";
+    if (!DelegateForeground(hwnd, proof, probe)) return true;
   } else {
     if (!std::regex_match(proof, expected) || GetForegroundWindow() != hwnd) return true;
     ShowWindow(hwnd, SW_HIDE);

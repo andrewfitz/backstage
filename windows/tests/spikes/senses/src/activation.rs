@@ -35,6 +35,8 @@ const FLUTTER_YIELD_KIT: &str = r"C:\Program Files\BackstageSensesFrameworksFlut
 const FLUTTER_YIELD_RESULTS: &str = r"C:\BackstageE0\senses-framework-flutter-yield-results";
 const FLUTTER_DELEGATE_KIT: &str = r"C:\Program Files\BackstageSensesFlutterDelegate";
 const FLUTTER_DELEGATE_RESULTS: &str = r"C:\BackstageE0\senses-flutter-delegate-results";
+const FLUTTER_DELEGATE_V2_KIT: &str = r"C:\Program Files\BackstageSensesFlutterDelegateV2";
+const FLUTTER_DELEGATE_V2_RESULTS: &str = r"C:\BackstageE0\senses-flutter-delegate-v2-results";
 const ELECTRON_DELEGATE_KIT: &str = r"C:\Program Files\BackstageSensesElectronDelegate";
 const ELECTRON_DELEGATE_RESULTS: &str = r"C:\BackstageE0\senses-electron-delegate-results";
 const ELECTRON_DELEGATE_V2_KIT: &str = r"C:\Program Files\BackstageSensesElectronDelegateV2";
@@ -173,6 +175,10 @@ impl WarmPermit {
         let entry =
             warm_fixture_entry(profile, operation).context("unknown owned warm input case")?;
         let running = std::env::current_exe()?;
+        let flutter_v2 = same_path(
+            &running,
+            &Path::new(FLUTTER_DELEGATE_V2_KIT).join("senses-probe.exe"),
+        );
         let electron_v2 = same_path(
             &running,
             &Path::new(ELECTRON_DELEGATE_V2_KIT).join("senses-probe.exe"),
@@ -184,6 +190,9 @@ impl WarmPermit {
                 &Path::new(ELECTRON_STARTUP_KIT).join("senses-probe.exe"),
             );
         let (kit, results) = match (delegate, fixture_yield, profile) {
+            (true, _, "flutter") if flutter_v2 => {
+                (FLUTTER_DELEGATE_V2_KIT, FLUTTER_DELEGATE_V2_RESULTS)
+            }
             (true, _, "flutter") => (FLUTTER_DELEGATE_KIT, FLUTTER_DELEGATE_RESULTS),
             (true, _, "electron") if extended_startup => {
                 (ELECTRON_STARTUP_KIT, ELECTRON_STARTUP_RESULTS)
