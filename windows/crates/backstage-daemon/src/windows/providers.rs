@@ -2,6 +2,7 @@
 
 mod audio;
 mod driver;
+mod guard;
 
 use std::{
     io,
@@ -28,12 +29,22 @@ use crate::{error, lock_error};
 use audio::AudioAdapter;
 use driver::DriverAdapter;
 
-const GUARD_REASON: &str = "the native cursor and focus guard has not been qualified";
+use guard::{ActiveGuard, Qualification, UNQUALIFIED, guard_error};
 
 pub(super) fn open(home: &Path, default_home: bool) -> io::Result<ConfiguredBackends> {
+    open_with_qualification(home, default_home, None)
+}
+
+fn open_with_qualification(
+    home: &Path,
+    default_home: bool,
+    qualification: Option<Qualification>,
+) -> io::Result<ConfiguredBackends> {
     let host = NativeDisplayHost {
         home: home.to_path_buf(),
         default_home,
+        qualification,
+        guard: Mutex::new(GuardState::default()),
         driver: Mutex::new(None),
         console: ConsoleObserver::start().map_err(error),
         audio: AudioAdapter::open(&home.join("journal").join("audio.json")),
@@ -48,10 +59,28 @@ pub(super) fn open(home: &Path, default_home: bool) -> io::Result<ConfiguredBack
 struct NativeDisplayHost {
     home: PathBuf,
     default_home: bool,
+    qualification: Option<Qualification>,
+    guard: Mutex<GuardState>,
     driver: Mutex<Option<Arc<DriverAdapter>>>,
     console: BackendResult<ConsoleObserver>,
     audio: BackendResult<AudioAdapter>,
     senses: Senses,
+}
+
+#[derive(Default)]
+struct GuardState {
+    active: Option<ActiveGuard>,
+    pending_cleanup: Option<u32>,
+}
+
+impl GuardState {
+    fn cleanup(&mut self, driver: &DriverAdapter) -> BackendResult<()> {
+        if let Some(slot) = self.pending_cleanup {
+            driver.unplug(slot)?;
+            self.pending_cleanup = None;
+        }
+        Ok(())
+    }
 }
 
 impl NativeDisplayHost {
@@ -66,15 +95,31 @@ impl NativeDisplayHost {
         *driver = Some(opened.clone());
         Ok(opened)
     }
-}
 
-fn require_qualified_guard() -> BackendResult<()> {
-    Err(BackendError::new(GUARD_REASON).needs("guard"))
-}
+    fn qualification(&self) -> BackendResult<&Qualification> {
+        self.qualification
+            .as_ref()
+            .filter(|proof| proof.private_session.is_live())
+            .ok_or_else(|| guard_error(UNQUALIFIED))
+    }
 
-impl DisplayHost for NativeDisplayHost {
-    fn health(&self) -> BackendResult<DisplayHealth> {
-        require_qualified_guard()?;
+    fn check_output<T>(
+        &self,
+        slot: u32,
+        use_output: impl FnOnce(&guard::Output) -> T,
+    ) -> BackendResult<T> {
+        let guard = self.guard.lock().map_err(lock_error)?;
+        let active = guard
+            .active
+            .as_ref()
+            .filter(|active| active.slot() == slot)
+            .ok_or_else(|| guard_error("no guard is active for the leased output"))?;
+        active
+            .check(|| self.driver()?.guarded_output(slot))
+            .map(use_output)
+    }
+
+    fn console_health(&self) -> BackendResult<DisplayHealth> {
         let first = self.console.as_ref().map_err(Clone::clone)?.snapshot();
         if !first.on_console || !first.real_display_on {
             return Ok(DisplayHealth {
@@ -87,8 +132,40 @@ impl DisplayHost for NativeDisplayHost {
         let mut health = self.driver()?.health()?;
         let last = self.console.as_ref().map_err(Clone::clone)?.snapshot();
         health.on_console &= last.on_console;
-        health.real_display_on &= last.real_display_on && first.generation == last.generation;
+        health.real_display_on &=
+            last.real_display_on && last.session_display_on && first.generation == last.generation;
         Ok(health)
+    }
+}
+
+impl DisplayHost for NativeDisplayHost {
+    fn health(&self) -> BackendResult<DisplayHealth> {
+        let mut guard = self.guard.lock().map_err(lock_error)?;
+        if guard.pending_cleanup.is_some() {
+            guard.cleanup(self.driver()?.as_ref())?;
+        }
+        self.qualification()?;
+        let checked = self.console_health().and_then(|health| {
+            if health.allows_pixels()
+                && let Some(active) = guard.active.as_ref()
+            {
+                active.check(|| self.driver()?.guarded_output(active.slot()))?;
+            }
+            Ok(health)
+        });
+        if !checked.as_ref().is_ok_and(|health| health.allows_pixels())
+            && let Some(active) = guard.active.as_ref()
+        {
+            active.revoke();
+        }
+        checked
+    }
+
+    fn window_placement_ready(&self) -> BackendResult<()> {
+        self.qualification()?;
+        Err(guard_error(
+            "native guard window placement and re-arming have not been qualified",
+        ))
     }
 
     fn console_version(&self) -> u64 {
@@ -109,15 +186,14 @@ impl DisplayHost for NativeDisplayHost {
     }
 
     fn monitor(&self, slot: u32) -> BackendResult<Monitor> {
-        self.driver()?.monitor(slot)
+        self.check_output(slot, |output| output.bounds)
     }
 
     fn display_version(&self, slot: u32) -> BackendResult<(u64, u64)> {
         let console = self.console.as_ref().map_err(Clone::clone)?;
-        Ok((
-            self.driver()?.lease_epoch(slot)?,
-            console.snapshot().topology_generation,
-        ))
+        self.check_output(slot, |output| {
+            (output.epoch, console.snapshot().topology_generation)
+        })
     }
 
     fn user_monitor(&self) -> BackendResult<Monitor> {
@@ -129,14 +205,79 @@ impl DisplayHost for NativeDisplayHost {
     }
 
     fn plug(&self, slot: u32, context: &OperationContext) -> BackendResult<Monitor> {
-        if !self.health()?.allows_pixels() {
+        let proof = self.qualification()?;
+        if slot != proof.slot {
+            return Err(guard_error(
+                "only one qualified hidden output can be leased",
+            ));
+        }
+        let mut current = self.guard.lock().map_err(lock_error)?;
+        let driver = self.driver()?;
+        current.cleanup(&driver)?;
+        if let Some(active) = current.active.as_ref() {
+            return active
+                .check(|| driver.guarded_output(slot))
+                .map(|output| output.bounds);
+        }
+        if !self.console_health()?.allows_pixels() {
             return Err(BackendError::new("console display is unavailable").needs("display"));
         }
-        self.driver()?.plug(slot, context)
+
+        let console = self.console.as_ref().map_err(Clone::clone)?;
+        let before = console.snapshot();
+        proof.check_console(console, before)?;
+        let monitor = driver.plug(slot, context)?;
+        let started = (|| {
+            let after = console.snapshot();
+            if !after.on_console || before.generation != after.generation {
+                return Err(guard_error(
+                    "console changed while plugging the guarded output",
+                ));
+            }
+            let output = driver.guarded_output(slot)?;
+            if output.bounds != monitor {
+                return Err(guard_error(
+                    "the leased output changed before guard startup",
+                ));
+            }
+            ActiveGuard::start(proof, console, after, output, || {
+                driver.guarded_output(slot)
+            })
+        })();
+        match started {
+            Ok(active) => {
+                current.active = Some(active);
+                Ok(monitor)
+            }
+            Err(failure) => {
+                current.pending_cleanup = Some(slot);
+                match current.cleanup(&driver) {
+                    Ok(()) => Err(failure),
+                    Err(cleanup) => Err(guard_error(format!(
+                        "{}. Guarded output cleanup also failed ({})",
+                        failure.error, cleanup.error
+                    ))),
+                }
+            }
+        }
     }
 
     fn unplug(&self, slot: u32) -> BackendResult<()> {
-        self.driver()?.unplug(slot)
+        let mut guard = self.guard.lock().map_err(lock_error)?;
+        // Dropping the scope revokes the shared lease before joining the actor.
+        if guard
+            .active
+            .as_ref()
+            .is_some_and(|active| active.slot() == slot)
+        {
+            drop(guard.active.take());
+            guard.pending_cleanup = Some(slot);
+        }
+        let driver = self.driver()?;
+        if guard.pending_cleanup == Some(slot) {
+            return guard.cleanup(&driver);
+        }
+        driver.unplug(slot)
     }
 
     fn diagnostics(&self, include_frames: bool) -> BackendResult<Value> {
@@ -174,7 +315,7 @@ impl DisplayHost for NativeDisplayHost {
         result.insert("cooperativeHook".into(), json!({"qualified": false}));
         result.insert(
             "guard".into(),
-            json!({"qualified": false, "reason": GUARD_REASON}),
+            json!({"qualified": false, "reason": UNQUALIFIED}),
         );
         Ok(Value::Object(result))
     }
@@ -185,6 +326,7 @@ impl DisplayHost for NativeDisplayHost {
         scene: &DisplayScene,
         cancellation: &dyn Cancellation,
     ) -> BackendResult<Value> {
+        self.window_placement_ready()?;
         let authority = scene.authority.clone();
         let snapshot = scene.authority.clone();
         self.senses.execute(

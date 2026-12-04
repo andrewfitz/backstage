@@ -178,7 +178,8 @@ impl DisplayBackend {
             .map_err(error)?;
         let window = prepared.window().map_err(launch_error)?;
         let user_monitor = self.host.physical_monitor_of(&window)?;
-        let host_ready = self.host.health()?.allows_pixels();
+        let host_ready =
+            self.host.window_placement_ready().is_ok() && self.host.health()?.allows_pixels();
         let audio_available = self.host.audio_available();
         let elevated = process_is_elevated(id.pid).map_err(launch_error)?;
         let windows = if automatic && has_open_dialog(hwnd) {

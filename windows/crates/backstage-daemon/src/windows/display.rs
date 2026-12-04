@@ -50,6 +50,8 @@ pub struct DisplayScene {
 /// must include the console, topology and cursor/focus guard checks.
 pub trait DisplayHost: Send + Sync {
     fn health(&self) -> BackendResult<DisplayHealth>;
+    /// Guard qualification for any effect that puts managed windows on the output.
+    fn window_placement_ready(&self) -> BackendResult<()>;
     fn available_slots(&self) -> BackendResult<Vec<u32>>;
     fn primary_slot(&self) -> u32;
     fn monitor(&self, slot: u32) -> BackendResult<Monitor>;
@@ -231,6 +233,7 @@ impl DisplayBackend {
         bounds: Monitor,
         version: (u64, u64),
     ) -> BackendResult<()> {
+        self.host.window_placement_ready()?;
         let console = self.host.console_version();
         if !(self.host.health()?.allows_pixels()
             && self.host.monitor(slot)? == bounds
@@ -332,6 +335,7 @@ impl DisplayBackend {
                 Ok(json!({"pid": id.pid, "windows": window_summaries(&windows, origin)}))
             }
             "window" => {
+                self.host.window_placement_ready()?;
                 if !self.state()?.pixels_available() {
                     return Err(suspended());
                 }
@@ -544,7 +548,11 @@ impl Backend for DisplayBackend {
         let Ok(pixels_available) = self.state().map(|state| state.pixels_available()) else {
             return Availability::unavailable("display state is unavailable");
         };
-        match self.host.health() {
+        match self
+            .host
+            .window_placement_ready()
+            .and_then(|()| self.host.health())
+        {
             Err(error) => Availability::unavailable(error.error),
             Ok(health) if !pixels_available || !health.allows_pixels() => {
                 Availability::suspended("hidden display is suspended")
@@ -598,6 +606,7 @@ impl Backend for DisplayBackend {
         cancellation: &dyn Cancellation,
         commit: LaunchCommit,
     ) -> BackendResult<LaunchOutcome> {
+        self.host.window_placement_ready()?;
         let (target, eligibility) = self.resolve(request)?;
         if (eligibility == Eligibility::Hooked) != (profile.tier == LaunchTier::Hooked) {
             return Err(BackendError::new(

@@ -152,6 +152,7 @@ impl DisplayBackend {
         request: &CommandRequest,
         args: &Args,
     ) -> BackendResult<Value> {
+        self.host.window_placement_ready()?;
         let requested = args
             .opt("display")
             .ok_or_else(|| BackendError::new("move needs --display N or new"))?
@@ -247,6 +248,7 @@ impl DisplayBackend {
         let previous = if apps.is_empty() {
             None
         } else {
+            self.host.window_placement_ready()?;
             Some(self.verified_lease(slot)?)
         };
         let mut moved = Vec::new();
@@ -734,6 +736,9 @@ impl DisplayBackend {
                 })
                 .collect::<Vec<_>>()
         };
+        if !work.is_empty() {
+            self.host.window_placement_ready()?;
+        }
         for (mut transfer, monitor) in work {
             let app = transfer.app();
             if app.native.live() {
@@ -817,7 +822,10 @@ fn wall_epoch() -> u64 {
 mod tests {
     use super::*;
     use crate::windows::display::{DisplayHost, ManagedAudio};
-    use backstage_backend::Cancellation;
+    use backstage_backend::{
+        Audio, Backend, Cancellation, Containment, LaunchCommit, LaunchProfile, LaunchRequest,
+        LaunchTier,
+    };
     use backstage_launch::Window;
     use std::sync::{
         Arc, Mutex,
@@ -831,6 +839,7 @@ mod tests {
         lease_version: AtomicU64,
         primary_calls: AtomicU64,
         fail_secondary: AtomicBool,
+        block_window_placement: AtomicBool,
         fail_unplug_after_remove: AtomicBool,
         slots: Mutex<std::collections::BTreeMap<u32, Monitor>>,
     }
@@ -843,6 +852,13 @@ mod tests {
                 adapter_ready: true,
                 conflicting_layout: false,
             })
+        }
+
+        fn window_placement_ready(&self) -> BackendResult<()> {
+            if self.block_window_placement.load(Ordering::Acquire) {
+                return Err(BackendError::new("window placement is unqualified").needs("guard"));
+            }
+            Ok(())
         }
 
         fn console_version(&self) -> u64 {
@@ -934,6 +950,36 @@ mod tests {
         ) -> BackendResult<Box<dyn ManagedAudio>> {
             panic!("this test does not change audio")
         }
+    }
+
+    #[test]
+    fn empty_output_readiness_cannot_authorize_launch_or_reservation() {
+        let home = tempfile::tempdir().unwrap();
+        let host = Arc::new(Host::default());
+        host.console.store(true, Ordering::Release);
+        host.block_window_placement.store(true, Ordering::Release);
+        let backend = DisplayBackend::new(home.path().into(), host.clone(), None).unwrap();
+        let request = LaunchRequest {
+            target: "fixture.exe".into(),
+            ..Default::default()
+        };
+        let profile = LaunchProfile {
+            tier: LaunchTier::BestEffort,
+            containment: Containment::BestEffort,
+            audio: Audio::Unsupported,
+            audio_measurement: false,
+            requires_real_input: false,
+        };
+        let (commit, _publish) = LaunchCommit::pending();
+
+        assert!(host.health().unwrap().allows_pixels());
+        let failure = backend
+            .launch(&request, &profile, &|| false, commit)
+            .unwrap_err();
+        assert_eq!(failure.error, "window placement is unqualified");
+        assert!(backend.state().unwrap().slots.is_empty());
+        assert!(host.slots.lock().unwrap().is_empty());
+        assert_eq!(host.primary_calls.load(Ordering::Acquire), 0);
     }
 
     #[test]

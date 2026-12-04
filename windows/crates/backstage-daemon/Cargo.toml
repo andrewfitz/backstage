@@ -20,6 +20,7 @@ tempfile = "3"
 [target.'cfg(windows)'.dependencies]
 backstage-audio = { path = "../backstage-audio" }
 backstage-display = { path = "../backstage-display" }
+backstage-guard = { path = "../backstage-guard" }
 backstage-launch = { path = "../backstage-launch" }
 backstage-senses = { path = "../backstage-senses" }
 backstage-trayui = { path = "../backstage-trayui" }

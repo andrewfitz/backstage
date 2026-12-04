@@ -14,6 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use backstage_guard::GuardLease;
 use windows_sys::Win32::{
     Foundation::{ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM},
     System::{
@@ -71,14 +72,37 @@ struct State {
     detached: bool,
     suspended: bool,
     refresh_power: bool,
+    guard: Option<GuardLease>,
 }
 
 impl State {
+    fn revoke_guard(&mut self) {
+        if let Some(lease) = self.guard.take() {
+            lease.revoke();
+        }
+    }
+
+    fn bind_guard(&mut self, expected: ConsoleObservation, now: Instant) -> Option<GuardLease> {
+        if self.snapshot(now) != expected
+            || !expected.on_console
+            || !expected.real_display_on
+            || !expected.session_display_on
+            || self.guard.as_ref().is_some_and(GuardLease::is_live)
+        {
+            return None;
+        }
+        let lease = GuardLease::new();
+        self.guard = Some(lease.clone());
+        Some(lease)
+    }
+
     fn invalidate(&mut self) {
+        self.revoke_guard();
         self.observed.generation = self.observed.generation.saturating_add(1);
     }
 
     fn layout_change(&mut self) {
+        self.revoke_guard();
         self.observed.topology_generation = self.observed.topology_generation.saturating_add(1);
     }
 
@@ -212,6 +236,14 @@ impl ConsoleObserver {
         Ok(Self { shared, query })
     }
 
+    pub fn bind_guard(&self, expected: ConsoleObservation) -> Option<GuardLease> {
+        let mut state = self.shared.state.lock().ok()?;
+        if self.shared.stopped.load(Ordering::Acquire) {
+            return None;
+        }
+        state.bind_guard(expected, Instant::now())
+    }
+
     pub fn snapshot(&self) -> ConsoleObservation {
         // A panicking observer must never make a prior positive observation usable.
         let Ok(mut state) = self.shared.state.lock() else {
@@ -234,6 +266,12 @@ impl ConsoleObserver {
 impl Drop for ConsoleObserver {
     fn drop(&mut self) {
         self.shared.stopped.store(true, Ordering::Release);
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.revoke_guard();
         self.query.unpark();
     }
 }
@@ -298,6 +336,11 @@ fn watch_events(shared: Arc<Shared>, ready: mpsc::SyncSender<io::Result<()>>) {
     LISTENER.with(|listener| *listener.borrow_mut() = Some(Arc::clone(&shared)));
     let result = listen(&shared, &ready);
     shared.stopped.store(true, Ordering::Release);
+    shared
+        .state
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .revoke_guard();
     if let Err(error) = result {
         let _ = ready.try_send(Err(error));
     }
@@ -588,5 +631,50 @@ mod tests {
         let resumed = state.snapshot(late);
         assert!(resumed.on_console && resumed.real_display_on);
         assert!(resumed.generation > stale.generation);
+    }
+    #[test]
+    fn guard_lease_revokes_on_layout_power_and_session_changes() {
+        let now = Instant::now();
+        let mut state = State::default();
+        state.last_message = Some(now);
+        state.session_result(now, now, 0, true);
+        state.power(true, true);
+        state.power(false, true);
+
+        let first = state.snapshot(now);
+        let lease = state.bind_guard(first, now).unwrap();
+        assert!(state.bind_guard(first, now).is_none());
+        state.layout_change();
+        assert!(!lease.is_live());
+        assert!(state.bind_guard(first, now).is_none());
+
+        let refreshed = state.snapshot(now);
+        let lease = state.bind_guard(refreshed, now).unwrap();
+        state.power(false, false);
+        state.power(false, true);
+        assert!(!lease.is_live());
+        assert!(state.bind_guard(refreshed, now).is_none());
+
+        let refreshed = state.snapshot(now);
+        let lease = state.bind_guard(refreshed, now).unwrap();
+        state.session_change(true, WTS_SESSION_LOCK);
+        assert!(!lease.is_live());
+        let locked = state.snapshot(now);
+        assert!(state.bind_guard(locked, now).is_none());
+    }
+
+    #[test]
+    fn stale_console_cannot_keep_a_bound_guard_lease() {
+        let now = Instant::now();
+        let mut state = State::default();
+        state.last_message = Some(now);
+        state.session_result(now, now, 0, true);
+        state.power(true, true);
+        state.power(false, true);
+        let ready = state.snapshot(now);
+        let lease = state.bind_guard(ready, now).unwrap();
+
+        assert!(state.bind_guard(ready, now + FRESHNESS).is_none());
+        assert!(!lease.is_live());
     }
 }

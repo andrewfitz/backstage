@@ -285,6 +285,9 @@ fn controlled_unplug_validates_identity_and_modes_of_every_remaining_path() {
     let mut previous = current.clone();
     previous.slots.insert(1, (leased.target, leased.bounds));
     previous.snapshot.paths.insert(1, leased);
+    assert_eq!(previous.monitor_interface(1), Some("monitor-1"));
+    assert_eq!(previous.monitor_interface(2), None);
+    assert_eq!(current.monitor_interface(1), None);
     assert!(current.agrees_after_unplug(&previous, 1));
     assert!(!current.agrees_after_unplug(&previous, 3));
     assert!(!previous.agrees_after_unplug(&previous, 1));

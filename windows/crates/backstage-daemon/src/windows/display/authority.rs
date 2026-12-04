@@ -97,7 +97,8 @@ impl DeferredReveal {
         // Host operations run outside the display state mutex. Check the same
         // registration and lease again after consulting the console and driver.
         self.host
-            .health()
+            .window_placement_ready()
+            .and_then(|()| self.host.health())
             .is_ok_and(|health| health.allows_pixels())
             && self
                 .host
@@ -467,6 +468,10 @@ mod tests {
     }
 
     impl DisplayHost for Host {
+        fn window_placement_ready(&self) -> BackendResult<()> {
+            Ok(())
+        }
+
         fn health(&self) -> BackendResult<DisplayHealth> {
             Ok(DisplayHealth {
                 on_console: self.console.load(Ordering::Relaxed),

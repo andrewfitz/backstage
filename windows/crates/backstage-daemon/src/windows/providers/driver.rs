@@ -224,29 +224,25 @@ impl DriverAdapter {
         self.recover_if_unplugged(&state)
     }
 
-    pub(super) fn monitor(&self, slot: u32) -> BackendResult<Monitor> {
+    /// Return the exact identity of the sole verified local lease.
+    pub(super) fn guarded_output(&self, slot: u32) -> BackendResult<super::guard::Output> {
         let slot_id = slot_id(slot)?;
         let mut state = self.state()?;
-        if !state.placed.contains(&slot) {
-            return Err(BackendError::new(
-                "hidden display has no verified local lease",
-            ));
+        if state.placed.len() != 1 || !state.placed.contains(&slot) {
+            return Err(
+                BackendError::new("guard requires one locally leased output").needs("guard"),
+            );
         }
-        bounds(&self.current_layout(&mut state)?, slot_id)
-    }
-
-    /// Verify the full CCD identity last published for an owned lease.
-    /// Drift invalidates new scopes until the daemon removes and rebuilds the
-    /// affected displays.
-    pub(super) fn lease_epoch(&self, slot: u32) -> BackendResult<u64> {
-        let mut state = self.state()?;
-        if !state.placed.contains(&slot) {
-            return Err(BackendError::new(
-                "hidden display has no verified local lease",
-            ));
-        }
-        self.current_layout(&mut state)?;
-        Ok(state.lease_epoch)
+        let layout = self.current_layout(&mut state)?;
+        let interface = layout.monitor_interface(slot_id).ok_or_else(|| {
+            BackendError::new("leased output has no verified monitor interface").needs("guard")
+        })?;
+        Ok(super::guard::Output {
+            slot,
+            bounds: bounds(&layout, slot_id)?,
+            interface: interface.encode_utf16().collect(),
+            epoch: state.lease_epoch,
+        })
     }
 
     pub(super) fn user_monitor(&self) -> BackendResult<Monitor> {

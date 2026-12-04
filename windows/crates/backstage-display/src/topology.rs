@@ -371,6 +371,16 @@ impl VerifiedLayout {
         self.slots.get(&slot).map(|(_, bounds)| *bounds)
     }
 
+    /// Exact monitor device interface of this verified CCD target.
+    pub fn monitor_interface(&self, slot: u8) -> Option<&str> {
+        let (target, _) = self.slots.get(&slot)?;
+        self.snapshot
+            .paths
+            .iter()
+            .find(|path| path.target == *target)
+            .map(|path| path.monitor_path.as_str())
+    }
+
     /// Compare to a layout from before a single controlled unplug. Every
     /// remaining active path and verified slot must match the earlier layout.
     pub fn agrees_after_unplug(&self, previous: &Self, removed_slot: u8) -> bool {
