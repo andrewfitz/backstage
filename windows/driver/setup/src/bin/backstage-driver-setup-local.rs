@@ -19,6 +19,11 @@ fn run() -> anyhow::Result<()> {
         PublishedInf::new(value.to_str().context("expected a published INF name")?)
     };
     let progress = match (operation.to_str(), values) {
+        (Some("current" | "current-started"), []) => {
+            let committed = setup.committed_package(operation == "current-started")?;
+            println!("{}", committed.as_ref().map_or("none", PublishedInf::name));
+            return Ok(());
+        }
         (Some("stage"), [inf]) => {
             println!("{}", stage_fresh_package(Path::new(inf))?.name());
             return Ok(());

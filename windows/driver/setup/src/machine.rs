@@ -89,6 +89,10 @@ impl DriverMachineSetup {
     pub fn cancel_failed_install(&self, requested: &PublishedInf) -> Result<()> {
         self.machine.cancel_failed_install(requested)
     }
+
+    pub fn committed_package(&self, require_started: bool) -> Result<Option<PublishedInf>> {
+        self.machine.committed_package(require_started)
+    }
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -163,6 +167,28 @@ impl<D: Device> Machine<D> {
 
     fn resume(&self) -> Result<DriverProgress> {
         self.apply(self.read()?)
+    }
+
+    fn committed_package(&self, require_started: bool) -> Result<Option<PublishedInf>> {
+        let driver = self.read()?.driver.unwrap_or_default();
+        ensure!(
+            driver.pending.is_none(),
+            "the driver journal has a pending operation"
+        );
+        if require_started {
+            ensure!(
+                driver.installed.is_some()
+                    && self.device.state()?.is_some_and(|node| {
+                        node.started
+                            && node.problem.is_none()
+                            && node.published_inf == driver.installed
+                    }),
+                "the committed driver is not bound and started"
+            );
+        } else {
+            self.verify_binding(driver.installed.as_ref(), None)?;
+        }
+        Ok(driver.installed)
     }
 
     fn cancel_failed_install(&self, requested: &PublishedInf) -> Result<()> {

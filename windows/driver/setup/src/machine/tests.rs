@@ -271,3 +271,23 @@ fn failed_upgrade_cancels_only_the_exact_request_after_old_binding_restores() {
     assert_eq!(machine.device.durable_driver().pending, None);
     assert!(machine.cancel_failed_install(&inf(1)).is_err());
 }
+
+#[test]
+fn retirement_requires_a_committed_started_replacement() {
+    let fixture = Fixture::new();
+    let machine = &fixture.machine;
+    assert!(machine.committed_package(true).is_err());
+    machine.install_or_repair(&inf(1)).unwrap();
+    assert_eq!(machine.committed_package(true).unwrap(), Some(inf(1)));
+
+    machine.device.reboot.set(true);
+    machine.install_or_repair(&inf(2)).unwrap();
+    assert!(machine.committed_package(true).is_err());
+    machine.device.reboot.set(false);
+    machine.resume().unwrap();
+    machine.device.node.replace(Some(bound(&inf(2), false)));
+    assert!(machine.committed_package(true).is_err());
+    assert_eq!(machine.committed_package(false).unwrap(), Some(inf(2)));
+    machine.device.node.replace(Some(bound(&inf(3), true)));
+    assert!(machine.committed_package(true).is_err());
+}

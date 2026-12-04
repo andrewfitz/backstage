@@ -163,6 +163,55 @@ function Clear-OwnedTrust {
     if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
 }
 
+function Complete-LocalInstall {
+    if ($state.priorOperation) {
+        $state.phase = 'retirement'
+        Save-State
+        if ((Invoke-Bridge 'current-started' @()) -ine $state.publishedInf) {
+            throw 'The replacement driver is no longer the committed started package.'
+        }
+        Remove-PreviousInstall $state.priorOperation $state.thumbprint
+    }
+    $state.phase = 'installed'
+    Save-State
+}
+
+function Remove-PreviousInstall([string]$PreviousId, [string]$CurrentThumbprint) {
+    if ($PreviousId -notmatch '^[a-fA-F0-9]{32}$') { throw 'Invalid previous operation ID.' }
+    $journal = Join-Path $machine "driver-$PreviousId\signing.json"
+    $null = Get-PlainItem $journal
+    $state = Get-Content -LiteralPath $journal -Raw | ConvertFrom-Json
+    if ($state.operation -cne $PreviousId -or $state.subject -cne "CN=Backstage Display $PreviousId" -or
+        $state.phase -notin 'installed','retiring','retired' -or
+        $state.thumbprint -notmatch '^[a-fA-F0-9]{40}$' -or $state.thumbprint -ieq $CurrentThumbprint -or
+        ($state.publishedInf -and $state.publishedInf -notmatch '^oem[0-9]+\.inf$') -or
+        @($state.trustedStores | Where-Object { $_ -notin $trialTrustStores }).Count) {
+        throw 'The previous signed package has an invalid ownership journal.'
+    }
+    if ($state.publishedInf -and $state.publishedInf -ieq (Invoke-Bridge 'current-started' @())) {
+        throw 'The previous package is still the committed binding.'
+    }
+    if ($state.phase -eq 'retired') {
+        if ($state.publishedInf -or $state.trustedStores.Count) { throw 'The retired journal still records owned resources.' }
+        return
+    }
+    $certificatePath = Join-Path (Split-Path -Parent $journal) 'signer.cer'
+    $null = Get-PlainItem $certificatePath
+    Assert-Pin $certificatePath $state.signerSha256
+    $public = [Security.Cryptography.X509Certificates.X509Certificate2]::new($certificatePath)
+    try {
+        if ($public.Thumbprint -ine $state.thumbprint -or $public.Subject -cne $state.subject) {
+            throw 'The previous public signer differs from its journal.'
+        }
+    } finally { $public.Dispose() }
+    $state.phase = 'retiring'
+    Save-State
+    if ($state.publishedInf) { Remove-OwnedPackage }
+    Clear-OwnedTrust
+    $state.phase = 'retired'
+    Save-State
+}
+
 function Undo-LocalInstall {
     if ($state.phase -eq 'staging' -and -not $state.publishedInf) { Resolve-InterruptedStage }
     if ($state.publishedInf) {
@@ -214,12 +263,19 @@ try {
             ($state.thumbprint -and $state.thumbprint -notmatch '^[a-fA-F0-9]{40}$') -or
             ($state.publishedInf -and $state.publishedInf -notmatch '^oem[0-9]+\.inf$') -or
             @($state.trustedStores | Where-Object { $_ -notin $trialTrustStores }).Count) { throw 'Invalid signing journal.' }
+        if (-not $state.PSObject.Properties['priorOperation']) {
+            $state | Add-Member -NotePropertyName priorOperation -NotePropertyValue $null
+        }
         if ($Mode -eq 'Rollback') {
             if ($state.phase -notin 'signing','staging','device','rolled-back') { throw 'No failed or pending install to roll back.' }
             Undo-LocalInstall
             return 'complete'
         }
         if ($Mode -eq 'Resume') {
+            if ($state.phase -eq 'retirement') {
+                Complete-LocalInstall
+                return 'complete'
+            }
             if ($state.phase -notin 'staging','device','device-reboot') { throw 'No exact device binding is pending.' }
             if (-not $state.publishedInf) { Resolve-InterruptedStage }
             if (-not $state.publishedInf) { throw 'No matching staged package. Use Rollback before starting another install.' }
@@ -228,12 +284,14 @@ try {
             $state.phase = 'device'
             Save-State
             $progress = Invoke-Bridge 'resume' @($state.publishedInf)
-            $state.phase = if ($progress -eq 'complete') { 'installed' } else { 'device-reboot' }
-            Save-State
+            if ($progress -eq 'complete') { Complete-LocalInstall }
+            else { $state.phase = 'device-reboot'; Save-State }
             return $progress
         }
         if ($state.phase -notin 'installed','removing','removed') { throw 'No completed owned install to remove.' }
         if ($state.publishedInf) {
+            $publishedPath = Join-Path $env:SystemRoot "INF\$($state.publishedInf)"
+            if ($state.phase -eq 'installed' -or (Test-Path -LiteralPath $publishedPath)) { Assert-StagedPackage }
             $state.phase = 'removing'
             Save-State
             $progress = Invoke-Bridge 'remove' @($state.publishedInf)
@@ -246,16 +304,27 @@ try {
         return 'complete'
     }
 
+    $committed = Invoke-Bridge 'current' @()
+    if ($committed -notmatch '^(none|oem[0-9]+\.inf)$') { throw 'Unexpected committed package receipt.' }
+    $previousId = $null
     foreach ($dir in Get-ChildItem -LiteralPath $machine -Filter 'driver-*' -Directory) {
         $existingJournal = Join-Path $dir.FullName 'signing.json'
         if (Test-Path -LiteralPath $existingJournal) {
             $null = Get-PlainItem $existingJournal
             $existing = Get-Content -LiteralPath $existingJournal -Raw | ConvertFrom-Json
-            if ($existing.phase -in 'signing','staging','device','device-reboot','removing') {
+            if ($existing.phase -in 'signing','staging','device','device-reboot','removing','retirement','retiring') {
                 throw "Resolve the pending driver operation $($existing.operation) before starting an install."
+            }
+            if ($existing.phase -eq 'installed') {
+                if ($previousId -or $existing.publishedInf -ine $committed -or $committed -eq 'none' -or
+                    $existing.operation -notmatch '^[a-fA-F0-9]{32}$' -or $dir.Name -cne "driver-$($existing.operation)") {
+                    throw 'The committed driver has ambiguous local signing ownership.'
+                }
+                $previousId = $existing.operation
             }
         }
     }
+    if ($committed -ne 'none' -and -not $previousId) { throw 'The committed driver has no owned signing journal.' }
     $signToolPath = (Get-PlainItem $SignTool).FullName
     $inf2CatPath = (Get-PlainItem $Inf2Cat).FullName
     Assert-Pin $signToolPath $SignToolSha256
@@ -272,6 +341,7 @@ try {
         operation = $id; phase = 'signing'; bridgeSha256 = $BridgeSha256
         subject = "CN=Backstage Display $id"; thumbprint = $null; trustedStores = @()
         publishedInf = $null; infSha256 = $InfSha256; dllSha256 = $null; catSha256 = $null; signerSha256 = $null
+        priorOperation = $previousId
     }
     Save-State
     if (@(Get-ChildItem Cert:\CurrentUser\My | Where-Object Subject -CEQ $state.subject).Count) {
@@ -279,6 +349,7 @@ try {
     }
     $key = $null
     $certificate = $null
+    $deviceCommitted = $false
     try {
         try {
             $keyOptions = @{
@@ -322,11 +393,13 @@ try {
         $state.phase = 'device'
         Save-State
         $progress = Invoke-Bridge 'install' @($published)
-        $state.phase = if ($progress -eq 'complete') { 'installed' } else { 'device-reboot' }
-        Save-State
+        $deviceCommitted = $progress -eq 'complete'
+        if ($deviceCommitted) { Complete-LocalInstall }
+        else { $state.phase = 'device-reboot'; Save-State }
         return $progress
     } catch {
         $failure = $_
+        if ($deviceCommitted) { throw $failure }
         try { Undo-LocalInstall }
         catch { throw "$($failure.ToString()) Rollback: $($_.ToString())" }
         throw $failure
