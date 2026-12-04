@@ -8,11 +8,14 @@ from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from pathlib import Path
 from threading import Barrier
 
+from lifecycle import process_exit_probe
 from support import Suite, SuiteSkip, require
 
 
 SESSIONS = ("a", "b")
 COMMAND_TIMEOUT = 20
+RESTART_CYCLES = 3
+STOP_BUSY = "another Backstage command is still running"
 COUNTER = re.compile(r"Counter: ([0-9]+)")
 
 
@@ -70,8 +73,13 @@ def _input(suite, session, pid, verb, *args):
 
 def _type(suite, session, pid, marker):
     field = _ref(suite, session, pid, "--role", "edit", "--text", "Text")
-    _input(suite, session, pid, "set", field, "")
-    _input(suite, session, pid, "type", marker, "--ref", field)
+    if suite.mode == "display":
+        _input(suite, session, pid, "set", field, "")
+    # Display typing uses the focused control in the selected process.
+    _input(suite, session, pid, "focus", field)
+    if suite.mode == "isolated":
+        _input(suite, session, pid, "key", "ctrl+a")
+    _input(suite, session, pid, "type", marker)
 
 
 def _observe(suite, session, pid, counter, marker=None):
@@ -137,9 +145,33 @@ def _launch(suite, session):
     return data["pid"]
 
 
-def _stop(suite, session):
-    result = suite.json("stop", session=session, timeout=COMMAND_TIMEOUT)
-    require(result.get("ok") is True, f"{session} stop failed: {result!r}")
+def _stop(suite, session, session_id, pid):
+    def stopped():
+        result = suite.json("stop", session=session, expected=(0, 1), timeout=COMMAND_TIMEOUT)
+        # The daemon refuses before changing state if a peer command holds its
+        # lifecycle lease. Any other stop failure must surface immediately.
+        if result.get("ok") is False and result.get("error") == STOP_BUSY:
+            return False
+        require(result.get("ok") is True and result.get("session") == session_id
+                and result.get("quit") == [pid], f"{session} did not stop PID {pid}: {result!r}")
+        return True
+
+    suite.eventually(stopped, f"{session} stop for PID {pid}", timeout=COMMAND_TIMEOUT)
+
+
+def _restart_cycles(suite, session_ids, peer, report):
+    for cycle in range(1, RESTART_CYCLES + 1):
+        pid = _launch(suite, "a")
+        with process_exit_probe(pid) as exited:
+            owned = (pid, session_ids["a"])
+            _inventory(suite, "a", session_ids["a"], [owned])
+            _inventory(suite, "b", session_ids["b"], [peer])
+            _inventory(suite, "a", session_ids["a"], [owned, peer], all_sessions=True)
+            _stop(suite, "a", session_ids["a"], pid)
+            suite.eventually(exited, f"restart cycle {cycle} fixture PID {pid} to exit")
+        _inventory(suite, "a", session_ids["a"], [])
+        _inventory(suite, "b", session_ids["b"], [peer], all_sessions=True)
+        report["completedRestartCycles"] = cycle
 
 
 def _exercise(suite, report):
@@ -211,11 +243,16 @@ def _exercise(suite, report):
         # Stage a final peer operation during a session stop. Check both
         # inventories only once the commands finish, then verify B's UI.
         final_marker = "load-b-after-a-stop"
-        _concurrent(pool, lambda: _stop(suite, "a"), lambda: _type(suite, "b", pid_b, final_marker))
-        _inventory(suite, "a", session_ids["a"], [])
-        _inventory(suite, "b", session_ids["b"], [owned["b"]], all_sessions=True)
-        _observe(suite, "b", pid_b, counters["b"], final_marker)
-        _stop(suite, "b")
+        with process_exit_probe(pid_a) as a_exited, process_exit_probe(pid_b) as b_exited:
+            _concurrent(pool, lambda: _stop(suite, "a", session_ids["a"], pid_a),
+                        lambda: _type(suite, "b", pid_b, final_marker))
+            suite.eventually(a_exited, f"stopped fixture PID {pid_a} to exit")
+            _inventory(suite, "a", session_ids["a"], [])
+            _restart_cycles(suite, session_ids, owned["b"], report)
+            require(not b_exited(), f"restarting A terminated peer fixture PID {pid_b}")
+            _observe(suite, "b", pid_b, counters["b"], final_marker)
+            _stop(suite, "b", session_ids["b"], pid_b)
+            suite.eventually(b_exited, f"stopped fixture PID {pid_b} to exit")
         _inventory(suite, "b", session_ids["b"], [], all_sessions=True)
 
 
@@ -227,6 +264,7 @@ def run(suite: Suite) -> None:
         "iterationLimit": suite.iterations,
         "requestedSoakSeconds": suite.soak_seconds,
         "completedRounds": 0,
+        "completedRestartCycles": 0,
         "outcome": "failed",
     }
     started = time.monotonic()
