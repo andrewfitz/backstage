@@ -107,6 +107,12 @@ class E3EvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing or unexpected authenticated recovery"):
             self.verify()
 
+    def test_recovery_cannot_precede_the_independent_callback(self):
+        # The native event occurred first, but its recorder callback did not.
+        self.guarded["events"][1]["qpc"] = self.guarded["stimulus"][2]["recovery_command_qpc"] + 1
+        with self.assertRaisesRegex(ValueError, "before independent acquisition"):
+            self.verify()
+
     def test_cross_run_spliced_event_is_rejected(self):
         self.guarded["events"][3]["run_nonce"] = "1" * 32
         with self.assertRaisesRegex(ValueError, "nonce mismatch"):

@@ -51,6 +51,8 @@ def verify_focus(slot, sample, attempt, recovery, observations, fixture, sink, f
         require(qpc_interval <= RESTORE_LIMIT_MS * frequency,
                 "settled sink measurement exceeded the restoration deadline")
         dispatch = number(slot, "recovery_command_qpc", end)
+        require(taken["qpc"] <= dispatch,
+                "cooperative recovery was dispatched before independent acquisition was observed")
         dispatch_tick = (tick32(slot, "recovery_command_tick32_ms") - command) % TICK_MODULUS
         require(native_taken <= dispatch_tick <= native_restored
                 and abs((dispatch - slot["qpc"]) * 1_000 - dispatch_tick * frequency)
