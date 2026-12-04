@@ -365,19 +365,23 @@ impl Stage {
             user_owned: false,
         };
         let windows = window_rows(&process.windows().map_err(launch_error)?);
+        let reply = Ok::<_, BackendError>(json!(LaunchOutcome {
+            app: target.clone(),
+            result: json!({"windows": windows, "capabilities": {"realInput": false, "audioMeasurement": false}})
+        }));
+        // A launch must be reportable before the stage retains the job.
+        backstage_ipc::write_frame(std::io::sink(), &reply)
+            .map_err(|failure| BackendError::new(failure.to_string()))?;
         self.verify(cancellation)?;
         self.apps.insert(
             identity.pid,
             App {
                 owner,
-                target: target.clone(),
+                target,
                 process,
             },
         );
-        Ok(json!(LaunchOutcome {
-            app: target,
-            result: json!({"windows": windows, "capabilities": {"realInput": false, "audioMeasurement": false}})
-        }))
+        reply
     }
 
     fn query(

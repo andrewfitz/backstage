@@ -1,6 +1,6 @@
 mod identity;
 mod stage;
-pub use stage::{StageActivation, StageListener, StagePipe};
+pub use stage::{StageActivation, StageListener, StageParent, StagePipe};
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};

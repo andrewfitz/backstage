@@ -130,7 +130,7 @@ impl StageListener {
     /// returned by the trusted startup dispatch for this run. The process
     /// handle needs query-limited-information and synchronize access. Never
     /// obtain it by opening the pipe client's reported PID.
-    pub fn accept(mut self, dispatched: OwnedHandle) -> io::Result<StagePipe> {
+    pub fn accept(mut self, dispatched: OwnedHandle) -> io::Result<StageParent> {
         self.child.require_parent_ownership()?;
         if !(self.still_owned)() {
             return Err(denied("the viewer lost child custody"));
@@ -176,7 +176,46 @@ impl StageListener {
         }
         identity::authenticate_client(&channel.0.pipe, &self.sid, channel.0.peer.pid)?;
         channel.require_current()?;
-        Ok(channel)
+        Ok(StageParent {
+            channel,
+            home: known_folder(&FOLDERID_LocalAppData)?.join("Backstage"),
+            owned_window_capture: self.grant.owned_window_capture,
+        })
+    }
+}
+
+/// The console end of a stage exchange, obtained only after the authenticated
+/// stage acknowledges its invitation.
+pub struct StageParent {
+    channel: StagePipe,
+    home: PathBuf,
+    owned_window_capture: bool,
+}
+
+impl StageParent {
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
+    pub fn peer_check(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+        self.channel.peer_check()
+    }
+
+    pub fn owned_window_capture_qualified(&self) -> bool {
+        self.owned_window_capture
+    }
+
+    pub fn send<T: Serialize>(&self, request: &T) -> io::Result<()> {
+        self.channel.send(request)
+    }
+
+    pub fn receive<T: DeserializeOwned>(&self, budget: Duration) -> io::Result<T> {
+        let deadline = Instant::now()
+            .checked_add(budget)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid stage timeout"))?;
+        self.channel.wait_for_frame(|| false, Some(deadline))?;
+        self.channel
+            .receive(FRAME_TIMEOUT.min(deadline.saturating_duration_since(Instant::now())))
     }
 }
 
@@ -269,12 +308,7 @@ impl StageActivation {
     }
 
     pub fn peer_check(&self) -> impl Fn() -> bool + Send + Sync + 'static {
-        let channel = Arc::downgrade(&self.channel.0);
-        move || {
-            channel
-                .upgrade()
-                .is_some_and(|channel| StagePipe(channel).is_current())
-        }
+        self.channel.peer_check()
     }
 
     /// Confirm that the verified child entry point completed its local gates.
@@ -324,6 +358,15 @@ impl StagePipe {
             peer,
             custody: Box::new(custody),
         }))
+    }
+
+    fn peer_check(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+        let channel = Arc::downgrade(&self.0);
+        move || {
+            channel
+                .upgrade()
+                .is_some_and(|channel| StagePipe(channel).is_current())
+        }
     }
 
     pub fn is_current(&self) -> bool {
@@ -383,11 +426,26 @@ impl StagePipe {
         &self,
         cancelled: impl Fn() -> bool,
     ) -> io::Result<T> {
+        self.wait_for_frame(cancelled, None)?;
+        self.receive(FRAME_TIMEOUT)
+    }
+
+    fn wait_for_frame(
+        &self,
+        cancelled: impl Fn() -> bool,
+        deadline: Option<Instant>,
+    ) -> io::Result<()> {
         loop {
             if cancelled() {
                 return Err(io::Error::new(
                     io::ErrorKind::Interrupted,
                     "stage cancelled",
+                ));
+            }
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "stage reply timed out",
                 ));
             }
             self.require_current()?;
@@ -403,7 +461,7 @@ impl StagePipe {
                 )
             })?;
             if available != 0 {
-                return self.receive(FRAME_TIMEOUT);
+                return Ok(());
             }
             std::thread::sleep(IDLE_POLL);
         }

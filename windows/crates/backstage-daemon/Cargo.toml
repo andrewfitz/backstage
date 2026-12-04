@@ -23,6 +23,7 @@ backstage-display = { path = "../backstage-display" }
 backstage-guard = { path = "../backstage-guard" }
 backstage-launch = { path = "../backstage-launch" }
 backstage-senses = { path = "../backstage-senses" }
+backstage-stage = { path = "../backstage-stage" }
 backstage-trayui = { path = "../backstage-trayui" }
 windows-sys = { version = "0.61", features = [
   "Wdk_System_SystemServices",

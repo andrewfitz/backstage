@@ -11,8 +11,8 @@ mod stage_grant;
 mod windows;
 #[cfg(windows)]
 pub use windows::{
-    Cancellation, Client, Responder, Server, Shutdown, StageActivation, StageListener, StagePipe,
-    current_user_sid, daemon_task_name, process_is_elevated,
+    Cancellation, Client, Responder, Server, Shutdown, StageActivation, StageListener, StageParent,
+    StagePipe, current_user_sid, daemon_task_name, process_is_elevated,
 };
 
 pub const PROTOCOL_VERSION: u32 = 1;

@@ -2,6 +2,7 @@
 
 pub mod console;
 pub mod display;
+mod isolated;
 mod platform;
 mod providers;
 mod scheduled_task;
@@ -26,7 +27,23 @@ use crate::{Daemon, Output};
 use platform::WindowsPlatform;
 
 pub fn run() -> io::Result<()> {
-    run_configured(providers::open, Some(backstage_trayui::run))
+    run_with_stage(|| Ok(None))
+}
+
+/// Run with a parent connection supplied by the installed viewer. The
+/// callback runs after the daemon lock, and only for the installed default
+/// home used by the authenticated stage.
+pub fn run_with_stage(
+    connect: impl FnOnce() -> io::Result<Option<backstage_ipc::StageParent>>,
+) -> io::Result<()> {
+    run_configured(
+        move |home, default_home| {
+            let stage = if default_home { connect()? } else { None }
+                .filter(|stage| same_home(home, stage.home()));
+            providers::open(home, default_home, stage)
+        },
+        Some(backstage_trayui::run),
+    )
 }
 
 /// The product binary supplies the installed display and isolated services
@@ -198,13 +215,17 @@ fn home() -> io::Result<(PathBuf, bool, bool)> {
         return Err(io::Error::other("usage: backstage-tray [--home PATH]"));
     }
     let home = env::current_dir()?.join(requested.map_or_else(|| default.clone(), PathBuf::from));
-    let default_home = home.as_os_str().eq_ignore_ascii_case(default.as_os_str())
-        || (home.canonicalize().is_ok_and(|home| {
-            default
-                .canonicalize()
-                .is_ok_and(|default| home.as_os_str().eq_ignore_ascii_case(default.as_os_str()))
-        }));
+    let default_home = same_home(&home, &default);
     Ok((home, default_home, scheduled))
+}
+
+fn same_home(home: &Path, expected: &Path) -> bool {
+    home.as_os_str().eq_ignore_ascii_case(expected.as_os_str())
+        || home.canonicalize().is_ok_and(|home| {
+            expected
+                .canonicalize()
+                .is_ok_and(|expected| home.as_os_str().eq_ignore_ascii_case(expected.as_os_str()))
+        })
 }
 
 fn finish(

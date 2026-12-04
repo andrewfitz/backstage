@@ -11,10 +11,11 @@ use std::{
 };
 
 use backstage_backend::{
-    BackendError, BackendResult, Cancellation, CommandRequest, OperationContext, ProcessIdentity,
-    WindowIdentity,
+    Backend, BackendError, BackendResult, Cancellation, CommandRequest, OperationContext,
+    ProcessIdentity, WindowIdentity,
 };
 use backstage_core::placement::DisplayHealth;
+use backstage_ipc::StageParent;
 use backstage_launch::{CooperativeHook, Monitor, Window};
 use backstage_senses::{Scene, Senses};
 use serde_json::{Value, json};
@@ -23,6 +24,7 @@ use super::{
     ConfiguredBackends,
     console::ConsoleObserver,
     display::{AudioScope, DisplayBackend, DisplayHost, DisplayScene, ManagedAudio},
+    isolated::IsolatedBackend,
 };
 use crate::{error, lock_error};
 
@@ -31,15 +33,23 @@ use driver::DriverAdapter;
 
 use guard::{ActiveGuard, Qualification, UNQUALIFIED, guard_error};
 
-pub(super) fn open(home: &Path, default_home: bool) -> io::Result<ConfiguredBackends> {
-    open_with_qualification(home, default_home, None)
+pub(super) fn open(
+    home: &Path,
+    default_home: bool,
+    stage: Option<StageParent>,
+) -> io::Result<ConfiguredBackends> {
+    let display = open_with_qualification(home, default_home, None)?;
+    let isolated = stage
+        .map(IsolatedBackend::new)
+        .map(|backend| Arc::new(backend) as Arc<dyn Backend>);
+    Ok((Some(Arc::new(display)), isolated))
 }
 
 fn open_with_qualification(
     home: &Path,
     default_home: bool,
     qualification: Option<Qualification>,
-) -> io::Result<ConfiguredBackends> {
+) -> io::Result<DisplayBackend> {
     let host = NativeDisplayHost {
         home: home.to_path_buf(),
         default_home,
@@ -51,9 +61,7 @@ fn open_with_qualification(
         senses: Senses::new(home.to_path_buf()),
     };
     let hook = Arc::new(CooperativeHook::pending(home));
-    let display = DisplayBackend::new(home.to_path_buf(), Arc::new(host), Some(hook))
-        .map_err(io::Error::other)?;
-    Ok((Some(Arc::new(display)), None))
+    DisplayBackend::new(home.to_path_buf(), Arc::new(host), Some(hook)).map_err(io::Error::other)
 }
 
 struct NativeDisplayHost {

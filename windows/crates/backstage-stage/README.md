@@ -40,9 +40,15 @@ the corresponding owner before forwarding a frame. The stage independently
 checks that an addressed app belongs to that owner before listing its windows,
 querying accessibility or sending quit.
 
-The installed viewer and daemon must connect the startup route to the verified
-Windows child session. The E5 paint protocol is separate from this interface.
-The packaged backend presently continues to report isolated mode unavailable.
+The daemon's `run_with_stage` startup accepts the authenticated parent
+connection while it holds the default home's daemon lock. It reports
+availability through status and doctor and routes launch, window enumeration,
+quit, read-only accessibility, and qualified owned-window capture requests.
+The daemon and stage each verify ownership for addressed operations.
+
+The packaged tray does not yet supply the verified viewer child dispatch
+and handoff, so its startup reports isolated mode unavailable. The E5 paint
+protocol is separate from this interface.
 
 ## Native startup validation
 
