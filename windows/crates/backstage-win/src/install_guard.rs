@@ -8,6 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::machine_path::{self, Action};
 use crate::{MachineLaunchGate, MachineLaunchGateError};
 pub use directory::known_folder;
 use directory::{provision, validate};
@@ -48,14 +49,52 @@ impl InstalledMachine {
 
 /// Transfer both setup leases to the exact process which invoked this helper.
 pub fn acquire_install_guard() -> Result<(), (u8, String)> {
-    acquire().map_err(|failure| match failure {
+    transfer_install_leases().map_err(report_failure)
+}
+
+/// Apply reversible PATH registration as a separate, elevated operation.
+pub fn update_machine_path(action: Action) -> Result<(), (u8, String)> {
+    with_setup_leases(|install, _, _| {
+        if matches!(action, Action::Register) && !install.join("backstage.exe").is_file() {
+            return Err(
+                io::Error::new(io::ErrorKind::NotFound, "Backstage app files are missing").into(),
+            );
+        }
+        if machine_path::update(action, install)? {
+            notify_environment_change();
+        }
+        Ok(())
+    })
+    .map_err(report_failure)
+}
+
+fn notify_environment_change() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
+    };
+    let topic: Vec<u16> = "Environment".encode_utf16().chain([0]).collect();
+    unsafe {
+        SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            0,
+            topic.as_ptr() as isize,
+            SMTO_ABORTIFHUNG,
+            500,
+            std::ptr::null_mut(),
+        );
+    }
+}
+
+fn report_failure(failure: Failure) -> (u8, String) {
+    match failure {
         Failure::Io(error) => (1, error.to_string()),
         Failure::InUse => (
             20,
             "Close Backstage in every signed-in session and retry setup.".into(),
         ),
         Failure::Owner => (23, "Another Backstage setup is running.".into()),
-    })
+    }
 }
 
 enum Failure {
@@ -70,9 +109,19 @@ impl From<io::Error> for Failure {
     }
 }
 
-fn acquire() -> Result<(), Failure> {
+fn transfer_install_leases() -> Result<(), Failure> {
     process::require_elevated()?;
     let parent = process::open_exact_parent()?;
+    with_setup_leases(|_, owner, gate| {
+        parent.transfer([owner, gate])?;
+        Ok(())
+    })
+}
+
+fn with_setup_leases(
+    run: impl FnOnce(&Path, &File, &File) -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    process::require_elevated()?;
     let state = known_folder(&FOLDERID_ProgramData)?.join(PRODUCT_DIRECTORY);
     provision(&state)?;
     let owner_path = state.join(OWNER_LOCK);
@@ -101,8 +150,7 @@ fn acquire() -> Result<(), Failure> {
     if process::daemon_present(&daemon, DAEMON_EXECUTABLE)? {
         return Err(Failure::InUse);
     }
-    parent.transfer([&owner, &gate.file])?;
-    Ok(())
+    run(&install, &owner, &gate.file)
 }
 
 fn provision_gate_file(path: &Path) -> io::Result<()> {

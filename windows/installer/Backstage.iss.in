@@ -138,6 +138,8 @@ begin
     Failure := 'Backstage needs the native Program Files install directory.'
   else
     Failure := AcquireGuard(FixedAppDir + '\' + GuardName, FixedAppDir);
+  if (Failure = '') and RegValueExists(HKLM64, AppFilesKey, 'PathOwner') then
+    Failure := 'Run backstage-install-guard.exe remove-path as administrator before uninstalling Backstage app files.';
   if Failure <> '' then
   begin
     Log(Failure);

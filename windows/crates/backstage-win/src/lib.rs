@@ -13,7 +13,13 @@ pub use wgc::try_get_next_frame;
 #[cfg(windows)]
 mod install_guard;
 #[cfg(windows)]
-pub use install_guard::{InstalledMachine, acquire_install_guard, known_folder};
+pub use install_guard::{InstalledMachine, acquire_install_guard, known_folder, update_machine_path};
+
+#[cfg(any(windows, test))]
+#[path = "../../../installer/machine_path.rs"]
+mod machine_path;
+#[cfg(windows)]
+pub use machine_path::Action as MachinePathAction;
 
 /// Windows 11 24H2 is the oldest supported release.
 pub const MINIMUM_WINDOWS_BUILD: u32 = 26_100;
