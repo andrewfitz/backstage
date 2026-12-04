@@ -129,9 +129,11 @@ fn repairs_only_positions_and_retries_when_the_observed_group_matches() {
     let file = temp.path().join("layout.json");
     {
         let mut guard = journal::Guard::open(&file).unwrap();
+        assert!(!guard.has_pending().unwrap());
         guard.prepare("driver", &[3], &after, &repairs).unwrap();
     }
     let mut guard = journal::Guard::open(&file).unwrap();
+    assert!(guard.has_pending().unwrap());
     assert!(guard.require_clear().is_err());
     assert_eq!(guard.applicable("driver", &after).unwrap().len(), 1);
     assert!(guard.applicable("driver", &before).unwrap().is_empty());
@@ -139,6 +141,7 @@ fn repairs_only_positions_and_retries_when_the_observed_group_matches() {
     assert!(guard.applicable("driver", &after).unwrap().is_empty());
     assert!(journal::plug_repairs(&before, &after, "driver", &BTreeSet::new()).is_err());
     guard.finish().unwrap();
+    assert!(!guard.has_pending().unwrap());
     assert!(guard.require_clear().is_ok());
 }
 

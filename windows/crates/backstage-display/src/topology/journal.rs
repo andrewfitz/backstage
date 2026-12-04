@@ -111,9 +111,13 @@ impl<'a> Guard<'a> {
         Ok(Self { path, _lock: lock })
     }
 
+    pub fn has_pending(&self) -> Result<bool> {
+        self.path.try_exists().context("Check layout journal")
+    }
+
     pub fn require_clear(&self) -> Result<()> {
         ensure!(
-            !self.path.try_exists()?,
+            !self.has_pending()?,
             "An interrupted layout transaction needs recovery"
         );
         Ok(())

@@ -568,6 +568,11 @@ impl Topology {
         let _ccd_lock = TopologyLock::acquire()?;
         require_console()?;
         let mut journal = journal::Guard::open(&self.journal_path)?;
+        // Unplug can invalidate a monitor handle while CCD publishes the new
+        // topology. A home with no pending repair has no CCD recovery work.
+        if !journal.has_pending()? {
+            return Ok(());
+        }
         let instance = driver.instance_id();
         let mut config = Config::active()?;
         let current = config.snapshot()?;
