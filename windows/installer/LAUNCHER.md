@@ -1,11 +1,11 @@
 # Backstage app-files launcher
 
-Build the launcher from the same trusted CLI, tray and guard build inputs used
+Build the launcher from the same trusted CLI, tray, stage, and guard build inputs used
 for the [inner package](README.md). Run this on a Windows build machine with
 Inno Setup, the MSVC linker, and the requested Rust target installed.
 
 ```text
-python windows/installer/compose.py --arch arm64 --version 0.1.0 --product <build-directory> --cli-sha256 <cli-digest> --tray-sha256 <tray-digest> --guard-sha256 <guard-digest> --stage <new-directory>
+python windows/installer/compose.py --arch arm64 --version 0.1.0 --product <build-directory> --cli-sha256 <cli-digest> --tray-sha256 <tray-digest> --stage-sha256 <stage-digest> --guard-sha256 <guard-digest> --stage <new-directory>
 ```
 
 Add `--updater-sha256 <updater-digest>` to compose a package that includes
@@ -60,14 +60,14 @@ preview depends on backend, driver, child-session and native lifecycle evidence.
 
 The corrected AMD64 outer completed a native Windows 11 26300.9974
 machine-phase install and same-package repair with `/APPFILES=1 /MACHINEPATH=1`,
-followed by generated uninstall. All three protected installed executable
+followed by generated uninstall. All four protected installed executable
 hashes matched the staged inputs, and repair preserved the single owned
 PATH entry and exact installation receipts.
 Uninstall waited for Inno's closed receipt and restored the original raw
 machine `PATH` and registry snapshot. Independent inspection confirmed no
 product files, state, registration, or temporary setup directory remained.
 In a separate AMD64 upgrade run, the native updater staged the 0.1.1 outer
-signed with the local test key. The installer upgraded all three executables
+signed with the local test key. The installer upgraded all four executables
 from that file. Running the 0.1.0 outer against 0.1.1 refused the downgrade
 and preserved the newer files and registration. Generated uninstall restored
 the baseline. The updater's production key also rejected the test manifest.
