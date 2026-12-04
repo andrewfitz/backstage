@@ -31,16 +31,22 @@ object with these fields.
 | Field | Value |
 | --- | --- |
 | `pid` | PID of the observed Win32 fixture. |
+| `fixture_birth_100ns` | Creation FILETIME of that process from `GetProcessTimes`. |
+| `run_nonce` | Fresh run identifier, encoded as 32 lowercase hexadecimal digits and passed to the event recorder. |
 | `user_outputs` | Complete list of user-output names from the pre-allocation desktop inventory. Use the names in `pixels --list`, such as `DISPLAY1`. |
 | `events`, `pixels`, `control` | Basenames of the original JSONL streams from `events.exe` for this PID, `pixels.exe` on every user output, and the pixel recorder for a separate visible positive-control flash on one of those outputs. |
 | `events_exit`, `pixels_exit`, `control_exit` | Recorded process exit codes. |
-| `operation_qpc` | Start and end Windows performance-counter ticks for the measured operation. Use `QueryPerformanceCounter` in the same guest and boot as the pixel recorder. |
+| `operation_qpc` | Start and end Windows performance-counter ticks for the measured operation. Use `QueryPerformanceCounter` in the same guest and boot as both recorders. |
 
 See the [recorders guide](../recorders/README.md) for recorder names,
 invocation, and the Win32 fixture flash. Record a display fixture move or an
 isolated fixture capture in an otherwise idle desktop. Install the event
-recorder before the operation, after the fixture PID is known, and keep it
-running past completion. Include a presented frame before, during, and after the
+recorder with `events.exe SECONDS FIXTURE_PID RUN_NONCE` after the fixture PID
+is known. Wait for its `ready` record before starting the operation and keep
+the recorder and fixture running past completion. Both recorder boundaries
+must match the manifest PID, creation FILETIME, and run nonce. Their QPC values
+must contain the full operation interval, and their foreground PIDs must
+exclude the fixture. Include a presented frame before, during, and after the
 operation on every user output. Confirm all presented frames are unmasked and
 unaccumulated. A missing frame or failed capture leaves that interval
 inconclusive. Cursor checks use the recorder's sampled position, shape, and

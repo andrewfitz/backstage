@@ -1,6 +1,7 @@
 """Safe desktop mechanism checks and offline disposable-guest evidence validation."""
 
 import json
+import re
 from pathlib import Path
 
 from support import Suite, require
@@ -202,11 +203,23 @@ def _read_records(root, name):
     records = [_object(json.loads(line), name) for line in path.read_text(encoding="utf-8-sig").splitlines()]
     require(len(records) >= 2 and records[0].get("event") == "ready"
             and records[-1].get("event") == "done", f"incomplete recorder stream: {name}")
-    return records[0], records[1:-1]
+    require(all(row.get("event") not in ("ready", "done") for row in records[1:-1]),
+            f"unexpected recorder boundary inside stream: {name}")
+    return records[0], records[1:-1], records[-1]
 
 
 def _validate_observation(root, observation):
-    _pid(observation.get("pid"))
+    pid = _pid(observation.get("pid"))
+    birth = observation.get("fixture_birth_100ns")
+    require(type(birth) is int and birth > 0,
+            "fixture_birth_100ns must contain a positive process creation FILETIME")
+    nonce = observation.get("run_nonce")
+    require(isinstance(nonce, str) and re.fullmatch(r"[0-9a-f]{32}", nonce),
+            "run_nonce must contain 32 lowercase hexadecimal digits")
+    bounds = observation.get("operation_qpc")
+    require(isinstance(bounds, list) and len(bounds) == 2
+            and all(type(value) is int for value in bounds) and 0 < bounds[0] < bounds[1],
+            "operation_qpc must contain two increasing positive QPC values")
     output_names = observation.get("user_outputs")
     require(isinstance(output_names, list) and output_names
             and all(isinstance(name, str) and name for name in output_names),
@@ -216,19 +229,35 @@ def _validate_observation(root, observation):
     for field in ("events_exit", "pixels_exit", "control_exit"):
         require(type(observation.get(field)) is int and observation[field] == 0,
                 f"{field} must report recorder success")
-    ready, control = _read_records(root, observation.get("control"))
+    ready, control, _ = _read_records(root, observation.get("control"))
     require(type(ready.get("outputs")) is int and ready["outputs"] == 1
             and any(frame.get("event") == "frame" and frame.get("output") in expected
                     and frame.get("masked") is False and frame.get("accumulated") == 1
                     and type(frame.get("pink")) is int and frame["pink"] >= 1000
                     for frame in control),
             "the pixel recorder did not detect the visible positive-control flash")
-    ready, events = _read_records(root, observation.get("events"))
+    ready, events, done = _read_records(root, observation.get("events"))
+    for boundary in (ready, done):
+        kind = boundary["event"]
+        require(type(boundary.get("fixture_pid")) is int and boundary["fixture_pid"] == pid
+                and type(boundary.get("fixture_birth_100ns")) is int
+                and boundary["fixture_birth_100ns"] == birth and boundary.get("run_nonce") == nonce,
+                f"event recorder {kind} does not identify this fixture and run")
+        foreground_pid = boundary.get("foreground_pid")
+        require(type(foreground_pid) is int and foreground_pid >= 0 and foreground_pid != pid,
+                f"event recorder {kind} lacks an independent foreground PID or shows fixture foreground")
+    start, end = ready.get("qpc"), done.get("qpc")
+    require(type(start) is int and type(end) is int and 0 < start < bounds[0] < bounds[1] < end,
+            "event recorder does not cover the entire operation")
     require(ready.get("fixture_foreground") is False, "fixture already had foreground at baseline")
     for event in events:
         kind = event.get("event")
         if kind == "foreground":
-            require(event.get("fixture") is False, f"fixture took foreground: {event}")
+            require(event.get("run_nonce") == nonce, f"foreground event belongs to another run: {event}")
+            foreground_pid = event.get("foreground_pid")
+            require(event.get("fixture") is False and type(foreground_pid) is int
+                    and foreground_pid >= 0 and foreground_pid != pid,
+                    f"invalid foreground observation or fixture took foreground: {event}")
         elif kind == "cursor":
             require(all(event.get(field) is False
                         for field in ("position_changed", "shape_changed", "visibility_changed")),
@@ -236,13 +265,9 @@ def _validate_observation(root, observation):
         else:
             require(kind in {"window_create", "window_destroy", "window_show", "window_hide", "window_move"},
                     f"unknown window recorder event: {event}")
-    ready, frames = _read_records(root, observation.get("pixels"))
+    ready, frames, _ = _read_records(root, observation.get("pixels"))
     require(type(ready.get("outputs")) is int and ready["outputs"] == len(expected),
             "pixel recorder did not cover all user outputs")
-    bounds = observation.get("operation_qpc")
-    require(isinstance(bounds, list) and len(bounds) == 2
-            and all(type(value) is int for value in bounds) and 0 < bounds[0] < bounds[1],
-            "operation_qpc must contain two increasing positive QPC values")
     coverage = {name: [] for name in expected}
     for frame in frames:
         name = frame.get("output")
