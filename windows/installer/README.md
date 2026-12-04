@@ -82,7 +82,16 @@ machine data, an active daemon, or a nonempty installation directory.
 
 The qualified scope is the app files and their registration. The product
 installer remains gated on Windows edition and backend qualification,
-driver and child-session setup, native qualification of machine PATH registration,
-invoking-user cleanup, and native lifecycle evidence. This package uses no
-per-user setup step. Invoke the installed CLI by its full path during the
-test.
+driver and child-session setup, invoking-user cleanup, and the complete
+native lifecycle. This package uses no per-user setup step. Invoke the
+installed CLI by its full path during the test.
+
+On native ARM64 Windows 11 build 26100.9974, the app-files package passed clean
+install, repair, upgrade from 0.1.0 to 0.1.1, and generated uninstall. The 0.1.0
+package refused to replace 0.1.1 and preserved all three newer install hashes.
+A separate `/MACHINEPATH=1` install and repair added one owned entry, retained
+the native `REG_EXPAND_SZ` type and left the invoking user's `PATH` value
+untouched. Generated uninstall restored the exact original raw machine value.
+The pinned guard removed the two empty lock files and the empty owned
+directories after Inno exited. The later package with stricter uninstall
+receipts also compiled for both architectures. See the [native test log](../docs/vm-log.md).
