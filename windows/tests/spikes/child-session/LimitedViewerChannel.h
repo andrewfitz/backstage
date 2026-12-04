@@ -5,6 +5,9 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#ifdef BACKSTAGE_E5_FRAME_HOLD
+#include <cstdint>
+#endif
 
 namespace limited_viewer {
 
@@ -89,6 +92,19 @@ public:
         DWORD written = 0;
         return active() && WriteFile(pipe(), &status, 1, &written, nullptr) && written == 1;
     }
+#ifdef BACKSTAGE_E5_FRAME_HOLD
+    bool report_frame_target(HWND window, DWORD width, DWORD height) const {
+        // Type byte, then the HWND, width and height in Windows little-endian order.
+        static_assert(sizeof(std::uint64_t) == 8 && sizeof(DWORD) == 4);
+        const std::uint64_t hwnd = reinterpret_cast<std::uintptr_t>(window);
+        BYTE packet[17]{'W'};
+        std::memcpy(packet + 1, &hwnd, sizeof(hwnd));
+        std::memcpy(packet + 9, &width, sizeof(width));
+        std::memcpy(packet + 13, &height, sizeof(height));
+        DWORD written = 0;
+        return active() && WriteFile(pipe(), packet, sizeof(packet), &written, nullptr) && written == sizeof(packet);
+    }
+#endif
 
 private:
     bool matching_executable() const {

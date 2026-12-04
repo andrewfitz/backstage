@@ -225,11 +225,27 @@ capture and leaves focus and display settings alone. A hit test alone cannot
 exclude transient overlap during capture. The 16-color nonce match is still
 required, and the adapter emits no image or raw sample colors.
 
-The existing supervisor still releases the child immediately after ownership
-and logon. An integration must insert a bounded hold only in the separate frame
-trial, revalidate child ownership before release, and retain the current
-watchdogs and exact cleanup. The fixture and coordinator do not set WTS,
-install a Run entry, or change the normal viewer.
+The ordinary supervisor releases the child immediately after ownership and
+logon. For the separate frame trial, compile the managed probe with
+`BACKSTAGE_E5_FRESH_SIGN_IN` and `BACKSTAGE_E5_FRAME_HOLD`, including
+`E5FrameHold.cs`. Compile the corresponding visible viewer with
+`BACKSTAGE_E5_FRAME_HOLD`. An explicit STA entry point must call
+`ChildSessionProbe.RunFrameTrial` with a compiled-in `IE5FrameProof` provider
+for the protected scheduled `Connect` route. The standard `Main` never
+requests a frame hold.
+
+The `H` request follows durable WTS ownership and native logon. The viewer
+returns its contained control's HWND and client dimensions in a `W` packet.
+The supervisor pins those to the held viewer process, creation time and
+window thread. A proof provider gets the borrowed process handle and exact
+owned child record. Its nonblocking poll must return `Captured` only after both
+independent pattern samples have matched and the fixture has exited. The
+supervisor rechecks the window identity and WTS child before sending `F`
+to finish the frame trial. The hold budgets are 24 seconds in the supervisor
+and 25 seconds in the viewer, subject to the existing outer watchdog. A failed
+provider is stopped before the supervisor joins its viewer and applies the
+existing child cleanup. No provider that launches the child fixture is wired
+yet. The paint fixture and coordinator do not set WTS or install a Run entry.
 
 Install `Invoke-LinkedChildSessionProbe.ps1` and the same-architecture prebuilt `ChildSessionProbe.exe` and `RdpNativeHost.exe` under `%ProgramFiles%\BackstageTests\E0ChildSession` in the dedicated guest. Use administrators or system ownership and write access for the kit, with read and execute access for the console account. Run the protected launcher from an existing elevated console for the signed-in user. Supply separate SHA-256 digests from the external trusted build. The launcher checks ownership, checks both digests, and holds both binaries open without write or delete sharing before invoking the supervisor. The supervisor independently repeats the checks before launching the viewer.
 

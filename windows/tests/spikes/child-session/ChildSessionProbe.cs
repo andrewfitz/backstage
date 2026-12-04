@@ -32,6 +32,23 @@ internal static class ChildSessionProbe
     private static string viewerStage = "viewer_bootstrap";
     private static TextWriter log = Console.Out;
 
+#if BACKSTAGE_E5_FRAME_HOLD
+#if !BACKSTAGE_E5_FRESH_SIGN_IN
+#error The E5 frame hold requires the fresh-sign-in supervisor build.
+#endif
+    private static IE5FrameProof activeFrameProof;
+
+    // Only a dedicated compiled entry point can opt in. Ordinary Main callers
+    // keep the qualified connection-only path.
+    internal static int RunFrameTrial(string[] args, IE5FrameProof proof)
+    {
+        if (proof == null || Interlocked.CompareExchange(ref activeFrameProof, proof, null) != null)
+            return Fail("frame_proof_provider_required", null);
+        try { return Main(args); }
+        finally { Interlocked.Exchange(ref activeFrameProof, null); }
+    }
+#endif
+
     [STAThread]
     public static int Main(string[] args)
     {
@@ -109,6 +126,10 @@ internal static class ChildSessionProbe
 #endif
             if (useScheduledWorker && (args[0] != scheduledMode || !explicitDesktopSize))
                 return Fail("invalid_scheduled_worker_mode", null);
+#if BACKSTAGE_E5_FRAME_HOLD
+            if (activeFrameProof != null && (!useScheduledWorker || args[0] != "Connect"))
+                return Fail("frame_hold_protected_fresh_route_required", null);
+#endif
             if (limitedDigests != null && (!mutating || limitedDigests.Length != 2 ||
                 !IsSha256Digest(limitedDigests[0]) || !IsSha256Digest(limitedDigests[1])))
                 return Fail("invalid_limited_kit_digests_or_mode", null);
@@ -272,6 +293,9 @@ internal static class ChildSessionProbe
         string journal = null;
         Mutex viewerPermit = null;
         LimitedNativeViewer limited = null;
+#if BACKSTAGE_E5_FRAME_HOLD
+        E5FrameHold frameHold = activeFrameProof == null ? null : new E5FrameHold(activeFrameProof);
+#endif
         try
         {
             if (!useLimitedViewer) Directory.CreateDirectory(scratch);
@@ -335,8 +359,15 @@ internal static class ChildSessionProbe
                     limited.VerifyBeforeConnect();
                     return prepare();
                 };
-                result = ObserveNativeConnection(poll => WatchLimitedViewer(limited, poll), () => limited.HasExited,
-                    limited.Send, Path.Combine(journal, ChildIdFile), parent, baseline, protectedPrepare);
+                result = ObserveNativeConnection(poll => WatchLimitedViewer(limited, poll
+#if BACKSTAGE_E5_FRAME_HOLD
+                    , frameHold != null
+#endif
+                    ), () => limited.HasExited, limited.Send, Path.Combine(journal, ChildIdFile), parent, baseline, protectedPrepare
+#if BACKSTAGE_E5_FRAME_HOLD
+                    , frameHold, limited
+#endif
+                    );
             }
             else
                 result = LaunchLocalViewer(nativeHost, diagnose, desktopSizeOption, scratch, runId, journal, pins,
@@ -348,6 +379,13 @@ internal static class ChildSessionProbe
         }
         finally
         {
+#if BACKSTAGE_E5_FRAME_HOLD
+            if (frameHold != null)
+            {
+                try { frameHold.Stop(); }
+                catch (Exception error) { result = Fail("native_frame_proof_cleanup", error); }
+            }
+#endif
             if (limited != null)
             {
                 try
@@ -546,7 +584,11 @@ internal static class ChildSessionProbe
     }
 
     private static int ObserveNativeConnection(Func<Func<string, int?>, int> watch, Func<bool> hasExited,
-        Action<byte> send, string ownershipPath, uint parent, Dictionary<uint, int> baseline, Func<int> prepare)
+        Action<byte> send, string ownershipPath, uint parent, Dictionary<uint, int> baseline, Func<int> prepare
+#if BACKSTAGE_E5_FRAME_HOLD
+        , E5FrameHold frameHold = null, LimitedNativeViewer frameViewer = null
+#endif
+        )
     {
         bool authorized = false;
         bool confirmed = false;
@@ -564,6 +606,27 @@ internal static class ChildSessionProbe
                 authorized = true;
                 Trace("native_connect_authorized", null);
             }
+#if BACKSTAGE_E5_FRAME_HOLD
+            if (!confirmed && frameHold != null && frameHold.Requested)
+            {
+                if (frameHold.Expired || hasExited()) return Fail("native_frame_hold_expired", null);
+                if (AssessCleanup(parent, baseline, frameHold.Child) != ChildCleanup.LogoffOwned)
+                    return Fail("native_frame_child_ownership_unverified", null);
+                if (stage != "native_frame_target_live") return null;
+                if (frameHold.Target == null) frameHold.Begin(frameViewer.GetFrameTarget());
+                E5FrameResult proof = frameHold.Poll();
+                if (proof == E5FrameResult.Pending) return null;
+                if (proof != E5FrameResult.Captured) return Fail("native_frame_proof_unverified", null);
+                frameViewer.VerifyFrameTarget(frameHold.Target);
+                if (AssessCleanup(parent, baseline, frameHold.Child) != ChildCleanup.LogoffOwned || frameHold.Expired)
+                    return Fail("native_frame_release_unverified", null);
+                send((byte)'F');
+                confirmed = true;
+                Trace("native_frame_proof_confirmed", "\"child_session_id\":" + frameHold.Child.SessionId);
+                Trace("connected", "\"child_session_id\":" + frameHold.Child.SessionId);
+                return null;
+            }
+#endif
             if (!authorized || confirmed ||
                 (stage != "native_transport_live" && stage != "native_login_live"))
                 return null;
@@ -578,6 +641,15 @@ internal static class ChildSessionProbe
                 ChildOwnership owner = ChildOwnership.Read(ownershipPath);
                 if (owner == null || AssessCleanup(parent, baseline, owner) != ChildCleanup.LogoffOwned)
                     return Fail("native_connection_ownership_unverified", null);
+#if BACKSTAGE_E5_FRAME_HOLD
+                if (frameHold != null)
+                {
+                    frameHold.Request(owner);
+                    send((byte)'H');
+                    Trace("native_frame_hold_requested", "\"child_session_id\":" + child);
+                    return null;
+                }
+#endif
                 send((byte)'D');
                 confirmed = true;
                 Trace("connected", "\"child_session_id\":" + child);
@@ -587,7 +659,11 @@ internal static class ChildSessionProbe
         return result == 0 && !confirmed ? Fail("native_connection_unverified", null) : result;
     }
 
-    private static int WatchLimitedViewer(LimitedNativeViewer viewer, Func<string, int?> poll)
+    private static int WatchLimitedViewer(LimitedNativeViewer viewer, Func<string, int?> poll
+#if BACKSTAGE_E5_FRAME_HOLD
+        , bool frameHoldEnabled
+#endif
+        )
     {
         var timer = Stopwatch.StartNew();
         string stage = null;
@@ -607,6 +683,10 @@ internal static class ChildSessionProbe
                 stage = "native_transport_live";
             else if (status == 'L' && (stage == "native_waiting_for_authorization" || stage == "native_transport_live"))
                 stage = "native_login_live";
+#if BACKSTAGE_E5_FRAME_HOLD
+            else if (frameHoldEnabled && status == 'W' && stage == "native_login_live")
+                stage = "native_frame_target_live";
+#endif
             else if (status != 0)
                 return Fail("limited_viewer_protocol", null);
             int? stop = poll(stage);

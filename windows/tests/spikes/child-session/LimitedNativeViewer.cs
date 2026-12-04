@@ -59,6 +59,10 @@ internal sealed partial class LimitedNativeViewer : IDisposable
     private readonly uint session;
     private readonly bool useShellToken, useScheduledWorker;
     private readonly byte[] input = new byte[1];
+#if BACKSTAGE_E5_FRAME_HOLD
+    private readonly byte[] frameTargetBytes = new byte[16];
+    private int frameTargetOffset = -1;
+#endif
     private FileStream executableLock, supervisorLock;
     private NamedPipeServerStream pipe;
     private IAsyncResult pendingInput;
@@ -424,8 +428,58 @@ internal sealed partial class LimitedNativeViewer : IDisposable
         if (pipe.EndRead(pendingInput) == 0) return -1;
         int status = input[0];
         pendingInput = pipe.BeginRead(input, 0, input.Length, null, null);
+#if BACKSTAGE_E5_FRAME_HOLD
+        if (frameTargetOffset >= 0)
+        {
+            frameTargetBytes[frameTargetOffset++] = (byte)status;
+            if (frameTargetOffset < frameTargetBytes.Length) return 0;
+            frameTargetOffset = -1;
+            return 'W';
+        }
+        if (status == 'W')
+        {
+            frameTargetOffset = 0;
+            return 0;
+        }
+#endif
         return status;
     }
+
+#if BACKSTAGE_E5_FRAME_HOLD
+    internal E5FrameTarget GetFrameTarget()
+    {
+        IntPtr window;
+        int width, height;
+        if (!E5FrameTarget.Decode(frameTargetBytes, out window, out width, out height))
+            throw new InvalidOperationException("Invalid viewer frame target descriptor.");
+        uint windowPid;
+        uint windowThread = GetWindowThreadProcessId(window, out windowPid);
+        if (windowThread == 0 || windowPid != GetProcessId(viewer))
+            throw new InvalidOperationException("The reported window is not owned by the pinned viewer.");
+        var target = new E5FrameTarget(viewer, windowPid, CreationTime(viewer), window, windowThread, width, height);
+        VerifyFrameTarget(target);
+        return target;
+    }
+
+    internal void VerifyFrameTarget(E5FrameTarget target)
+    {
+        VerifyBeforeConnect();
+        uint pid;
+        FrameClientRect area;
+        if (target.Process != viewer || target.Pid == 0 || target.Pid != GetProcessId(viewer) ||
+            target.Created <= 0 || target.Created != CreationTime(viewer) || HasExited ||
+            GetWindowThreadProcessId(target.Window, out pid) != target.WindowThread || pid != target.Pid ||
+            !GetClientRect(target.Window, out area) || area.Left != 0 || area.Top != 0 ||
+            area.Right != target.Width || area.Bottom != target.Height)
+            throw new InvalidOperationException("The pinned viewer frame target changed.");
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FrameClientRect { internal int Left, Top, Right, Bottom; }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool GetClientRect(IntPtr window, out FrameClientRect area);
+#endif
 
     public void Send(byte command)
     {

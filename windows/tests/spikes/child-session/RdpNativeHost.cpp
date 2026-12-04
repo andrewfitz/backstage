@@ -19,6 +19,10 @@
 #include "RdpDispatchDiagnostics.h"
 #include "RdpLogonEvent.h"
 
+#if defined(BACKSTAGE_E5_FRAME_HOLD) && defined(BACKSTAGE_E5_DIAGNOSTIC_CLOAKED)
+#error The E5 frame hold currently has a visible viewer capture adapter only.
+#endif
+
 #ifdef __MINGW32__
 // MinGW exports these documented Wtsapi32 imports, but its header omits them.
 extern "C" DECLSPEC_IMPORT BOOL WINAPI WTSIsChildSessionsEnabled(PBOOL enabled);
@@ -600,9 +604,29 @@ bool wait_for_grant(HWND window) {
     return false;
 }
 
-bool wait_for_connection(HWND window, IDispatch* client, const RdpEvents& events) {
+#ifdef BACKSTAGE_E5_FRAME_HOLD
+bool send_frame_target(HWND window, HWND child) {
+    RECT size{};
+    DWORD owner = 0;
+    return limitedViewer && supervisor_present() && IsChild(window, child) &&
+           GetWindowThreadProcessId(child, &owner) && owner == GetCurrentProcessId() &&
+           GetClientRect(child, &size) && size.right > 0 && size.bottom > 0 &&
+           limitedChannel.report_frame_target(child, static_cast<DWORD>(size.right), static_cast<DWORD>(size.bottom));
+}
+#endif
+
+bool wait_for_connection(HWND window, IDispatch* client, const RdpEvents& events
+#ifdef BACKSTAGE_E5_FRAME_HOLD
+                          , HWND child
+#endif
+) {
     if (!checkpoint("native_wait_for_child", 35000)) return false;
+#ifdef BACKSTAGE_E5_FRAME_HOLD
+    auto deadline = GetTickCount64() + 30000;
+    bool holding = false;
+#else
     const auto deadline = GetTickCount64() + 30000;
+#endif
     bool wasConnected = false;
     bool reportedLogin = false;
     while (GetTickCount64() < deadline && pump(window) && !events.failed) {
@@ -630,6 +654,18 @@ bool wait_for_connection(HWND window, IDispatch* client, const RdpEvents& events
         if (wasConnected && !connected) return false;
         wasConnected = connected;
         const int command = read_command();
+#ifdef BACKSTAGE_E5_FRAME_HOLD
+        if (GetTickCount64() >= deadline) return false;
+        if (command == 'H' && !holding && connected && reportedLogin) {
+            if (!checkpoint("native_frame_hold", 26000) || !send_frame_target(window, child)) return false;
+            deadline = GetTickCount64() + 25000;
+            holding = true;
+            continue;
+        }
+        if (holding && !supervisor_present()) return false;
+        if (holding && command != 0)
+            return command == 'F' && connected && events.loggedOn && !events.failed;
+#endif
 #ifdef BACKSTAGE_E5_DIAGNOSTIC_CLOAKED
         if (command == 'D' &&
             FAILED(step("native_cloak_at_owned_child_release", [&] { return verify_cloak(window, true, true); })))
@@ -693,7 +729,11 @@ bool read_or_connect(HWND window, HWND child, IOleObject* control) {
         });
         if (SUCCEEDED(connected)) {
             std::puts("{\"event\":\"connect_returned\"}");
-            passed = wait_for_connection(window, client.get(), *events);
+            passed = wait_for_connection(window, client.get(), *events
+#ifdef BACKSTAGE_E5_FRAME_HOLD
+                                         , child
+#endif
+            );
             if (passed) std::puts("{\"event\":\"native_connection_confirmed\"}");
             else std::puts("{\"event\":\"error\",\"stage\":\"native_connection_unverified\"}");
         }

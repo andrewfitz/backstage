@@ -1,0 +1,84 @@
+#if BACKSTAGE_E5_FRAME_HOLD
+using System;
+
+internal static class E5FrameHoldTests
+{
+    private sealed class Proof : IE5FrameProof
+    {
+        internal int Stopped;
+        internal ChildOwnership Child;
+        internal E5FrameTarget Target;
+        internal Func<E5FrameResult> Result = () => E5FrameResult.Pending;
+        internal bool ThrowOnBegin;
+
+        public void Begin(E5FrameTarget target, ChildOwnership child)
+        {
+            Target = target;
+            Child = child;
+            if (ThrowOnBegin) throw new InvalidOperationException();
+        }
+
+        public E5FrameResult Poll() { return Result(); }
+        public void Stop() { ++Stopped; }
+    }
+
+    private static void Require(bool predicate)
+    {
+        if (!predicate) throw new InvalidOperationException("E5 frame hold test failed.");
+    }
+
+    public static void Main()
+    {
+        var descriptor = new byte[] { 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10, 0, 0, 4, 0, 0, 0, 3, 0, 0 };
+        IntPtr hwnd;
+        int width, height;
+        Require(E5FrameTarget.Decode(descriptor, out hwnd, out width, out height) &&
+                hwnd.ToInt64() == 0x001032547698badcL && width == 1024 && height == 768);
+        Require(!E5FrameTarget.Decode(new byte[15], out hwnd, out width, out height));
+        descriptor[11] = 0x80;
+        Require(!E5FrameTarget.Decode(descriptor, out hwnd, out width, out height));
+        Require(!E5FrameTarget.Decode(new byte[16], out hwnd, out width, out height));
+
+        long tick = 100;
+        var provider = new Proof();
+        var owner = new ChildOwnership(3, 12345);
+        var target = new E5FrameTarget(null, 321, 456, new IntPtr(789), 42, 1024, 768);
+        var hold = new E5FrameHold(provider, () => tick);
+        Require(hold.Expired && hold.Poll() == E5FrameResult.Failed);
+        hold.Request(owner);
+        Require(!hold.Expired && hold.Poll() == E5FrameResult.Pending);
+        hold.Begin(target);
+        Require(provider.Child == owner && provider.Target == target && hold.Poll() == E5FrameResult.Pending);
+        provider.Result = () => E5FrameResult.Captured;
+        Require(hold.Poll() == E5FrameResult.Captured);
+        provider.Result = () => E5FrameResult.Failed;
+        Require(hold.Poll() == E5FrameResult.Failed);
+        provider.Result = () =>
+        {
+            tick += E5FrameHold.BudgetMs;
+            return E5FrameResult.Captured;
+        };
+        Require(hold.Poll() == E5FrameResult.Failed && hold.Expired);
+        hold.Stop();
+        Require(provider.Stopped == 1);
+
+        var failed = new Proof { ThrowOnBegin = true };
+        var failedHold = new E5FrameHold(failed, () => tick);
+        failedHold.Request(owner);
+        bool failedToStart = false;
+        try { failedHold.Begin(target); }
+        catch (InvalidOperationException) { failedToStart = true; }
+        finally { failedHold.Stop(); }
+        Require(failedToStart && failed.Stopped == 1);
+
+        var noTarget = new Proof();
+        var expiredBeforeTarget = new E5FrameHold(noTarget, () => tick);
+        expiredBeforeTarget.Request(owner);
+        tick += E5FrameHold.BudgetMs;
+        Require(expiredBeforeTarget.Poll() == E5FrameResult.Failed);
+        expiredBeforeTarget.Stop();
+        Require(noTarget.Target == null && noTarget.Stopped == 0);
+        Console.WriteLine("E5 frame hold tests passed.");
+    }
+}
+#endif
