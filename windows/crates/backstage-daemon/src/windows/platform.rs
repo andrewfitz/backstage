@@ -21,7 +21,7 @@ use windows_sys::{
         },
         System::{
             Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
-            RemoteDesktop::ProcessIdToSessionId,
+            RemoteDesktop::{ProcessIdToSessionId, WTSIsChildSessionsEnabled},
             StationsAndDesktops::{
                 GetProcessWindowStation, GetUserObjectInformationW, UOI_FLAGS, USEROBJECTFLAGS,
             },
@@ -61,6 +61,23 @@ impl WindowsPlatform {
 impl Platform for WindowsPlatform {
     fn build(&self) -> Option<u32> {
         build()
+    }
+
+    fn missing_isolated_reason(&self, default_home: bool) -> Option<&'static str> {
+        if !default_home {
+            return Some("the isolated backend requires the installed default Backstage home");
+        }
+        let mut enabled = 0;
+        // This query only reports the Windows setting. A live backend still needs an authenticated stage.
+        if unsafe { WTSIsChildSessionsEnabled(&mut enabled) } == 0 {
+            Some(
+                "no verified isolated stage is connected, and the Windows child-session setting could not be read",
+            )
+        } else if enabled == 0 {
+            Some("Windows child sessions are disabled")
+        } else {
+            Some("no verified isolated stage is connected through an owned viewer")
+        }
     }
 
     fn launch_lease(&self) -> BackendResult<Option<Box<dyn Send>>> {

@@ -24,6 +24,7 @@ use crate::{Daemon, Output, Platform};
 struct TestPlatform {
     lease: Option<Arc<AtomicUsize>>,
     blocked: bool,
+    missing_isolated_reason: Option<&'static str>,
     set_login: Option<Box<dyn Fn(bool) -> BackendResult<bool> + Send + Sync>>,
 }
 
@@ -38,6 +39,9 @@ impl Drop for TestLease {
 impl Platform for TestPlatform {
     fn build(&self) -> Option<u32> {
         Some(26_100)
+    }
+    fn missing_isolated_reason(&self, _: bool) -> Option<&'static str> {
+        self.missing_isolated_reason
     }
     fn launch_lease(&self) -> BackendResult<Option<Box<dyn Send>>> {
         if self.blocked {
@@ -211,6 +215,34 @@ impl Backend for Fixture {
     fn is_live(&self, _: &AppTarget) -> bool {
         true
     }
+}
+
+#[test]
+fn status_and_doctor_explain_a_missing_isolated_backend() {
+    let home = tempfile::tempdir().unwrap();
+    let reason = "Windows child sessions are disabled";
+    let daemon = Daemon::new(
+        home.path().into(),
+        true,
+        None,
+        None,
+        Arc::new(TestPlatform {
+            missing_isolated_reason: Some(reason),
+            ..Default::default()
+        }),
+        || {},
+    )
+    .unwrap();
+
+    let status = dispatch(&daemon, home.path(), &["status"]).unwrap();
+    let doctor = dispatch(&daemon, home.path(), &["doctor"]).unwrap();
+    let isolated = json!({"available": false, "suspended": false, "reason": reason});
+    assert_eq!(status["isolated"], isolated);
+    assert_eq!(doctor["isolated"], isolated);
+    assert_eq!(
+        doctor["problems"],
+        json!(["display backend is unavailable", reason])
+    );
 }
 
 #[test]

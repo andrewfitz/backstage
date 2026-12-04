@@ -35,6 +35,9 @@ use serde_json::{Value, json};
 
 pub trait Platform: Send + Sync {
     fn build(&self) -> Option<u32>;
+    fn missing_isolated_reason(&self, _default_home: bool) -> Option<&'static str> {
+        None
+    }
     fn launch_lease(&self) -> BackendResult<Option<Box<dyn Send>>>;
     fn open_visible(&self, target: &str, cwd: &Path) -> BackendResult<()>;
     fn set_start_at_login(&self, enabled: bool) -> BackendResult<bool>;
@@ -244,7 +247,14 @@ impl Daemon {
 
     fn support(&self, mode: BackendMode) -> Availability {
         self.backend(mode).map_or_else(
-            || Availability::unavailable(format!("{mode} backend is unavailable")),
+            || {
+                if mode == BackendMode::Isolated {
+                    if let Some(reason) = self.platform.missing_isolated_reason(self.default_home) {
+                        return Availability::unavailable(reason);
+                    }
+                }
+                Availability::unavailable(format!("{mode} backend is unavailable"))
+            },
             Backend::health,
         )
     }
