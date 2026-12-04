@@ -586,6 +586,29 @@ function Invoke-Cleanup([string]$Operation, [scriptblock]$Action) {
     catch { $report.cleanupErrors += "$Operation failed. $($_.ToString())" }
 }
 
+function Test-E1BaselineDisplay([object[]]$Paths, [bool]$AllowQ35Vga) {
+    if ($Paths.Count -ne 1) { return $false }
+    $path = $Paths[0]
+    if (($path.mode.pathFlags -band 1) -eq 0 -or $path.mode.targetAvailable -ne $true) { return $false }
+
+    # CCD reports the internal connector as the signed form of 0x80000000.
+    $directTechnologies = @(0..6) + @(8..14) + @(18, [int]::MinValue)
+    if ($path.mode.outputTechnology -in $directTechnologies) { return $true }
+    if (-not $AllowQ35Vga -or $path.mode.outputTechnology -ne -1 -or
+        $path.adapter_instance -notmatch '^PCI\\VEN_1234&DEV_1111&SUBSYS_11001AF4&REV_02\\[0-9a-f&]+$' -or
+        $path.monitor_path -notmatch '^\\\\\?\\DISPLAY#Default_Monitor#[a-z0-9&]+#\{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7\}$' -or
+        $path.source[0] -ne $path.target[0]) { return $false }
+
+    # QEMU's original emulated VGA can report OTHER via the inbox BasicDisplay
+    # miniport. Verify the exact live PCI binding independently of CCD.
+    $device = @(Get-PnpDevice -InstanceId $path.adapter_instance -PresentOnly)
+    if ($device.Count -ne 1 -or $device[0].InstanceId -ine $path.adapter_instance -or
+        $device[0].Class -ine 'Display' -or $device[0].Status -ine 'OK') { return $false }
+    $inf = Get-PnpDeviceProperty -InstanceId $path.adapter_instance -KeyName 'DEVPKEY_Device_DriverInfPath'
+    $service = Get-PnpDeviceProperty -InstanceId $path.adapter_instance -KeyName 'DEVPKEY_Device_Service'
+    return ($inf.Data -ieq 'display.inf' -and $service.Data -ieq 'BasicDisplay')
+}
+
 function Invoke-X64FrameInstall([string]$Mode) {
     $arguments = @{
         Mode = $Mode; MachineDirectory = $report.x64Installer.machineDirectory
@@ -844,12 +867,9 @@ try {
     Save-ConsoleConfig
     $baseline = Invoke-ConsolePhase 'Baseline'
     if ($FirstPartyE1) {
-        $paths = @($baseline.topology.active.paths)
-        # CCD reports the internal connector as the signed form of 0x80000000.
-        # Only recognized direct connector technologies qualify for capture.
-        $directTechnologies = @(0..6) + @(8..14) + @(18, [int]::MinValue)
-        if ($paths.Count -ne 1 -or $paths[0].mode.outputTechnology -notin $directTechnologies -or
-            ($paths[0].mode.pathFlags -band 1) -eq 0 -or $paths[0].mode.targetAvailable -ne $true) {
+        $allowQ35Vga = $X64FirstPartyE1 -and $computer.Manufacturer -ceq 'QEMU' -and
+            $computer.Model -ceq 'Standard PC (Q35 + ICH9, 2009)'
+        if (-not (Test-E1BaselineDisplay @($baseline.topology.active.paths) $allowQ35Vga)) {
             throw 'First-party E1 requires one active direct guest display before the test device starts.'
         }
     }

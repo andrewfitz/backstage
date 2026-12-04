@@ -140,6 +140,11 @@ already have Secure Boot enabled and TESTSIGN inactive. Use the console
 profile for the installer signing operation. The cue worker runs on the
 medium-integrity console.
 
+The stock QEMU Q35 guest's original VGA output may report CCD connector
+technology `OTHER`. The trial accepts that single active output only when
+its default monitor and live PCI adapter identify the emulated VGA path with
+the inbox `display.inf` and `BasicDisplay` service.
+
 When using a sealed staged EWDK instead of mounted media, provide
 `-X64ToolManifestSha256` and point `-KitRoot` at the protected tool directory
 containing `x64/SignTool.exe` and `x86/Inf2Cat.exe`. The directory must include

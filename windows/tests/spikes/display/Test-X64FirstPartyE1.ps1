@@ -57,3 +57,61 @@ $signerRemains = $false
 $packageRemains = $true
 Test-Cleanup 'installed' 'Remove' 'A Backstage devnode or package remains'
 Write-Output 'x64 first-party E1 parser and cleanup checks passed.'
+
+$baselineDefinition = $ast.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -eq 'Test-E1BaselineDisplay'
+}, $false)
+if (-not $baselineDefinition) { throw 'Missing E1 baseline display predicate.' }
+. ([scriptblock]::Create($baselineDefinition.Extent.Text))
+
+function Get-PnpDevice {
+    param([string]$InstanceId, [switch]$PresentOnly)
+    if (-not $PresentOnly -or $InstanceId -ine $originalAdapter) { throw 'Unexpected PnP lookup.' }
+    [pscustomobject]@{ InstanceId = $InstanceId; Class = 'Display'; Status = 'OK' }
+}
+
+function Get-PnpDeviceProperty {
+    param([string]$InstanceId, [string]$KeyName)
+    if ($InstanceId -ine $originalAdapter) { throw 'Unexpected PnP property lookup.' }
+    $value = switch ($KeyName) {
+        'DEVPKEY_Device_DriverInfPath' { $script:inboxInf }
+        'DEVPKEY_Device_Service' { 'BasicDisplay' }
+        default { throw 'Unexpected device property.' }
+    }
+    [pscustomobject]@{ Data = $value }
+}
+
+$originalAdapter = 'PCI\VEN_1234&DEV_1111&SUBSYS_11001AF4&REV_02\3&11583659&0&10'
+$originalMonitor = '\\?\DISPLAY#Default_Monitor#4&8a8e2aa&0&UID0#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}'
+$script:inboxInf = 'display.inf'
+$path = @{
+    adapter_instance = $originalAdapter; monitor_path = $originalMonitor
+    source = @(25965, 0); target = @(25965, 0)
+    mode = @{ outputTechnology = -1; pathFlags = 9; targetAvailable = $true }
+}
+if (-not (Test-E1BaselineDisplay @($path) $true)) { throw 'Expected the verified Q35 BasicDisplay baseline.' }
+if (Test-E1BaselineDisplay @($path) $false) { throw 'The default baseline accepted OTHER.' }
+if (Test-E1BaselineDisplay @($path, $path) $true) { throw 'An ambiguous baseline was accepted.' }
+$wrongAdapter = $path.Clone()
+$wrongAdapter.adapter_instance = 'ROOT\BACKSTAGEDISPLAY\0000'
+if (Test-E1BaselineDisplay @($wrongAdapter) $true) { throw 'The virtual trial adapter was accepted as the original display.' }
+$wrongMonitor = $path.Clone()
+$wrongMonitor.monitor_path = '\\?\DISPLAY#Backstage#4&8a8e2aa&0&UID0#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}'
+if (Test-E1BaselineDisplay @($wrongMonitor) $true) { throw 'An unrelated monitor was accepted.' }
+$otherTarget = $path.Clone()
+$otherTarget.target = @(3261, 0)
+if (Test-E1BaselineDisplay @($otherTarget) $true) { throw 'A target on a different adapter was accepted.' }
+$script:inboxInf = 'oem51.inf'
+if (Test-E1BaselineDisplay @($path) $true) { throw 'A non-inbox driver binding was accepted.' }
+$path.mode.outputTechnology = 17
+if (Test-E1BaselineDisplay @($path) $true) { throw 'An indirect virtual connector was accepted.' }
+$path.mode.outputTechnology = 5
+if (-not (Test-E1BaselineDisplay @($path) $false)) { throw 'The existing direct connector policy changed.' }
+$path.mode.targetAvailable = $false
+if (Test-E1BaselineDisplay @($path) $true) { throw 'An unavailable display was accepted.' }
+$path.mode.targetAvailable = $true
+$path.mode.pathFlags = 8
+if (Test-E1BaselineDisplay @($path) $true) { throw 'An inactive display was accepted.' }
+Write-Output 'Native x64 Q35 baseline display checks passed.'
