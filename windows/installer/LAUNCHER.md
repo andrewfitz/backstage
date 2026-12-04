@@ -52,8 +52,10 @@ The outer qualifies app-file install, repair and upgrade. The developer
 preview depends on backend, driver, child-session and native lifecycle evidence.
 
 The corrected AMD64 outer completed a native Windows 11 26300.9974
-machine-phase install with `/APPFILES=1 /MACHINEPATH=1` and generated uninstall.
-All three protected installed executable hashes matched the staged inputs.
+machine-phase install and same-package repair with `/APPFILES=1 /MACHINEPATH=1`,
+followed by generated uninstall. All three protected installed executable
+hashes matched the staged inputs, and repair preserved the single owned
+PATH entry and exact installation receipts.
 Uninstall waited for Inno's closed receipt and restored the original raw
 machine `PATH` and registry snapshot. Independent inspection confirmed no
 product files, state, registration, or temporary setup directory remained.
