@@ -267,6 +267,8 @@ pub struct DriverDevice {
     worker: Worker<Result<OwnedHandle, windows::core::Error>>,
     identity: DriverIdentity,
     version: DriverVersion,
+    #[cfg(feature = "e1-linger-trace")]
+    pub(crate) e1_linger_trace: Option<crate::E1LingerTrace>,
 }
 
 impl DriverDevice {
@@ -299,6 +301,8 @@ impl DriverDevice {
             worker,
             identity,
             version: DriverVersion::default(),
+            #[cfg(feature = "e1-linger-trace")]
+            e1_linger_trace: None,
         };
         device.version = device
             .transfer(wire::GET_VERSION, VERSION)
@@ -360,7 +364,14 @@ impl DriverDevice {
                 .as_ref()
                 .map_err(Clone::clone)
                 .context("Open verified Backstage interface")?;
-            transfer_overlapped(handle, code, input, deadline)
+            transfer_overlapped(
+                handle,
+                code,
+                input,
+                deadline,
+                #[cfg(feature = "e1-linger-trace")]
+                None,
+            )
         })
     }
 }
@@ -383,7 +394,16 @@ fn transfer_overlapped<I, O: Default>(
     code: u32,
     input: I,
     deadline: Instant,
+    #[cfg(feature = "e1-linger-trace")] trace: Option<&crate::E1LingerTrace>,
 ) -> Result<O> {
+    macro_rules! marker {
+        ($stage:expr, $value:expr) => {
+            #[cfg(feature = "e1-linger-trace")]
+            if let Some(trace) = trace {
+                trace.record($stage, $value);
+            }
+        };
+    }
     let handle = HANDLE(handle.as_raw_handle());
     let event = unsafe { CreateEventW(None, true, false, PCWSTR::null())? };
     let _event = unsafe { OwnedHandle::from_raw_handle(event.0) };
@@ -395,6 +415,7 @@ fn transfer_overlapped<I, O: Default>(
     let mut returned = 0;
     let input_size = size_of::<I>() as u32;
     let output_size = size_of::<O>() as u32;
+    marker!("device-io-control-enter", None);
     let submitted = unsafe {
         DeviceIoControl(
             handle,
@@ -407,14 +428,33 @@ fn transfer_overlapped<I, O: Default>(
             Some(&raw mut overlapped),
         )
     };
+    marker!(
+        "device-io-control-return",
+        Some(submitted.as_ref().err().map_or(0, |error| error.code().0))
+    );
     let raw = &raw const overlapped;
+    let cancel = || {
+        marker!("cancel-enter", None);
+        let result = unsafe { CancelIoEx(handle, Some(raw)) };
+        marker!(
+            "cancel-return",
+            Some(result.as_ref().err().map_or(0, |error| error.code().0))
+        );
+        let _ = result;
+    };
     let mut complete = |mut wait| loop {
-        match unsafe { GetOverlappedResult(handle, raw, &mut returned, wait) } {
+        marker!("get-overlapped-result-enter", Some(i32::from(wait)));
+        let result = unsafe { GetOverlappedResult(handle, raw, &mut returned, wait) };
+        marker!(
+            "get-overlapped-result-return",
+            Some(result.as_ref().err().map_or(0, |error| error.code().0))
+        );
+        match result {
             Err(error) if error.code() == ERROR_IO_INCOMPLETE.to_hresult() => {
                 // Keep the request storage until completion even if the
                 // initial notification was premature.
                 if !wait {
-                    let _ = unsafe { CancelIoEx(handle, Some(raw)) };
+                    cancel();
                     wait = true;
                 }
             }
@@ -429,14 +469,10 @@ fn transfer_overlapped<I, O: Default>(
                 .as_nanos()
                 .div_ceil(1_000_000)
                 .min(u128::from(u32::MAX - 1)) as u32;
+            marker!("overlapped-wait-enter", Some(millis as i32));
             let wait = unsafe { WaitForSingleObject(event, millis) };
-            settle_pending(
-                wait == WAIT_OBJECT_0,
-                || {
-                    let _ = unsafe { CancelIoEx(handle, Some(raw)) };
-                },
-                complete,
-            )?;
+            marker!("overlapped-wait-return", Some(wait.0 as i32));
+            settle_pending(wait == WAIT_OBJECT_0, cancel, complete)?;
         }
         Err(error) => return Err(error.into()),
     }
@@ -480,6 +516,33 @@ impl Transport for DriverDevice {
     }
 
     fn set_linger(&self, slot: u32, seconds: u32) -> Result<()> {
+        #[cfg(feature = "e1-linger-trace")]
+        if slot == 1
+            && seconds == 15
+            && let Some(trace) = &self.e1_linger_trace
+        {
+            let transfer_trace = trace.clone();
+            return self
+                .worker
+                .call_traced(
+                    IO_TIMEOUT,
+                    move |handle, deadline| {
+                        let handle = handle
+                            .as_ref()
+                            .map_err(Clone::clone)
+                            .context("Open verified Backstage interface")?;
+                        transfer_overlapped(
+                            handle,
+                            wire::SET_LINGER,
+                            wire::Linger { slot, seconds },
+                            deadline,
+                            Some(&transfer_trace),
+                        )
+                    },
+                    trace.clone(),
+                )
+                .with_context(|| format!("Backstage SET_LINGER display {slot}"));
+        }
         self.transfer(wire::SET_LINGER, wire::Linger { slot, seconds })
             .with_context(|| format!("Backstage SET_LINGER display {slot}"))
     }

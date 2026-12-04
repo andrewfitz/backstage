@@ -10,6 +10,65 @@ use anyhow::{Context, Result, bail};
 const MAX_WORKERS: usize = 32;
 static WORKERS: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(feature = "e1-linger-trace")]
+#[derive(Clone)]
+pub struct E1LingerTrace(Arc<LingerMarkers>);
+
+#[cfg(feature = "e1-linger-trace")]
+struct LingerMarkers {
+    start: Instant,
+    next: AtomicUsize,
+    markers: [std::sync::OnceLock<LingerMarker>; 32],
+}
+
+#[cfg(feature = "e1-linger-trace")]
+#[derive(Clone, serde::Serialize)]
+pub struct LingerMarker {
+    pub stage: &'static str,
+    #[serde(rename = "elapsedUs")]
+    pub elapsed_us: u64,
+    pub value: Option<i32>,
+}
+
+#[cfg(feature = "e1-linger-trace")]
+impl Default for E1LingerTrace {
+    fn default() -> Self {
+        Self(Arc::new(LingerMarkers {
+            start: Instant::now(),
+            next: AtomicUsize::new(0),
+            markers: std::array::from_fn(|_| std::sync::OnceLock::new()),
+        }))
+    }
+}
+
+#[cfg(feature = "e1-linger-trace")]
+impl E1LingerTrace {
+    pub(crate) fn record(&self, stage: &'static str, value: Option<i32>) {
+        self.record_at(Instant::now(), stage, value);
+    }
+
+    fn record_at(&self, timestamp: Instant, stage: &'static str, value: Option<i32>) {
+        let elapsed_us = timestamp.duration_since(self.0.start).as_micros() as u64;
+        let index = self.0.next.fetch_add(1, Ordering::Relaxed);
+        if let Some(cell) = self.0.markers.get(index) {
+            let _ = cell.set(LingerMarker {
+                stage,
+                elapsed_us,
+                value,
+            });
+        }
+    }
+
+    /// Snapshot without waiting for an I/O request that is still draining.
+    pub fn snapshot(&self) -> Vec<LingerMarker> {
+        self.0
+            .markers
+            .iter()
+            .filter_map(|cell| cell.get().cloned())
+            .collect()
+    }
+}
+
 /// An issued request either exceeded its deadline or is still being drained.
 /// Its output must not be used to replay the operation.
 #[derive(Debug)]
@@ -60,10 +119,33 @@ impl Drop for WorkerPermit {
 
 type Job<R> = Box<dyn FnOnce(&R, &AtomicBool) + Send>;
 
-fn receive_completion<T>(response: Receiver<(Instant, Result<T>)>, deadline: Instant) -> Result<T> {
+fn receive_completion<T>(
+    response: Receiver<(Instant, Result<T>)>,
+    deadline: Instant,
+    #[cfg(feature = "e1-linger-trace")] trace: Option<&E1LingerTrace>,
+) -> Result<T> {
     match response.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        Ok((completed, result)) if completed < deadline => result,
-        Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => Err(RequestPending.into()),
+        Ok((completed, result)) => {
+            #[cfg(feature = "e1-linger-trace")]
+            if let Some(trace) = trace {
+                trace.record("caller-received", None);
+                if completed >= deadline {
+                    trace.record("caller-deadline-late-reply", None);
+                }
+            }
+            if completed < deadline {
+                result
+            } else {
+                Err(RequestPending.into())
+            }
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            #[cfg(feature = "e1-linger-trace")]
+            if let Some(trace) = trace {
+                trace.record("caller-deadline-no-reply", None);
+            }
+            Err(RequestPending.into())
+        }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
             bail!("Backstage driver request worker disconnected")
         }
@@ -102,26 +184,90 @@ impl<R: 'static> Worker<R> {
         timeout: Duration,
         request: impl FnOnce(&R, Instant) -> Result<T> + Send + 'static,
     ) -> Result<T> {
+        self.call_inner(
+            timeout,
+            request,
+            #[cfg(feature = "e1-linger-trace")]
+            None,
+        )
+    }
+
+    #[cfg(feature = "e1-linger-trace")]
+    pub(crate) fn call_traced<T: Send + 'static>(
+        &self,
+        timeout: Duration,
+        request: impl FnOnce(&R, Instant) -> Result<T> + Send + 'static,
+        trace: E1LingerTrace,
+    ) -> Result<T> {
+        self.call_inner(timeout, request, Some(trace))
+    }
+
+    fn call_inner<T: Send + 'static>(
+        &self,
+        timeout: Duration,
+        request: impl FnOnce(&R, Instant) -> Result<T> + Send + 'static,
+        #[cfg(feature = "e1-linger-trace")] trace: Option<E1LingerTrace>,
+    ) -> Result<T> {
         let deadline = Instant::now() + timeout;
         if self.busy.swap(true, Ordering::AcqRel) {
+            #[cfg(feature = "e1-linger-trace")]
+            if let Some(trace) = &trace {
+                trace.record("caller-busy", None);
+            }
             return Err(RequestPending.into());
         }
         let (reply, response) = mpsc::sync_channel(1);
+        #[cfg(feature = "e1-linger-trace")]
+        let worker_trace = trace.clone();
         let job: Job<R> = Box::new(move |resource, busy| {
+            #[cfg(feature = "e1-linger-trace")]
+            if let Some(trace) = &worker_trace {
+                trace.record("worker-entered", None);
+            }
             let result = if Instant::now() >= deadline {
+                #[cfg(feature = "e1-linger-trace")]
+                if let Some(trace) = &worker_trace {
+                    trace.record("worker-deadline-before-submit", None);
+                }
                 Err(RequestPending.into())
             } else {
                 request(resource, deadline)
             };
             let completed = Instant::now();
+            #[cfg(feature = "e1-linger-trace")]
+            if let Some(trace) = &worker_trace {
+                trace.record_at(
+                    completed,
+                    "worker-completed",
+                    Some(i32::from(result.is_ok())),
+                );
+            }
             busy.store(false, Ordering::Release);
-            let _ = reply.send((completed, result));
+            #[cfg(feature = "e1-linger-trace")]
+            if let Some(trace) = &worker_trace {
+                trace.record("worker-reply-publishing", None);
+            }
+            let publication = reply.send((completed, result));
+            #[cfg(feature = "e1-linger-trace")]
+            if let Some(trace) = &worker_trace {
+                trace.record("worker-reply-sent", Some(i32::from(publication.is_ok())));
+            }
+            let _ = publication;
         });
+        #[cfg(feature = "e1-linger-trace")]
+        if let Some(trace) = &trace {
+            trace.record("enqueue", Some(timeout.as_millis() as i32));
+        }
         if self.queue.send(job).is_err() {
             self.busy.store(false, Ordering::Release);
             bail!("Backstage driver request worker is unavailable");
         }
-        receive_completion(response, deadline)
+        receive_completion(
+            response,
+            deadline,
+            #[cfg(feature = "e1-linger-trace")]
+            trace.as_ref(),
+        )
     }
 }
 
@@ -139,16 +285,30 @@ mod tests {
 
         let (reply, response) = mpsc::sync_channel(1);
         reply.send((completed, Ok(42))).unwrap();
-        assert_eq!(receive_completion(response, deadline).unwrap(), 42);
+        assert_eq!(
+            receive_completion(
+                response,
+                deadline,
+                #[cfg(feature = "e1-linger-trace")]
+                None
+            )
+            .unwrap(),
+            42
+        );
 
         let (reply, response) = mpsc::sync_channel(1);
         reply
             .send((completed, Err::<(), _>(anyhow::anyhow!("definitive error"))))
             .unwrap();
         assert_eq!(
-            receive_completion(response, deadline)
-                .unwrap_err()
-                .to_string(),
+            receive_completion(
+                response,
+                deadline,
+                #[cfg(feature = "e1-linger-trace")]
+                None
+            )
+            .unwrap_err()
+            .to_string(),
             "definitive error"
         );
     }
@@ -160,11 +320,43 @@ mod tests {
             let (reply, response) = mpsc::sync_channel(1);
             reply.send((completed, Ok(()))).unwrap();
             assert!(
-                receive_completion(response, deadline)
-                    .unwrap_err()
-                    .is::<RequestPending>()
+                receive_completion(
+                    response,
+                    deadline,
+                    #[cfg(feature = "e1-linger-trace")]
+                    None
+                )
+                .unwrap_err()
+                .is::<RequestPending>()
             );
         }
+    }
+
+    #[cfg(feature = "e1-linger-trace")]
+    #[test]
+    fn trace_distinguishes_worker_entry_from_caller_deadline_without_waiting_for_drain() {
+        let trace = super::E1LingerTrace::default();
+        let worker = Worker::start(|| ()).unwrap();
+        let (release, hold) = mpsc::sync_channel(1);
+        let result = worker.call_traced(
+            Duration::from_millis(100),
+            move |_, _| {
+                hold.recv().unwrap();
+                Ok(())
+            },
+            trace.clone(),
+        );
+        assert!(result.unwrap_err().is::<RequestPending>());
+        let stages: Vec<_> = trace
+            .snapshot()
+            .into_iter()
+            .map(|marker| marker.stage)
+            .collect();
+        assert_eq!(
+            stages,
+            ["enqueue", "worker-entered", "caller-deadline-no-reply"]
+        );
+        release.send(()).unwrap();
     }
 
     #[test]

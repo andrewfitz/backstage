@@ -21,5 +21,8 @@ pub use leases::Session;
 pub use leases::{Diagnostics, DisplayLeases, SlotDiagnostic};
 pub use protocol::{DisplayMode, DriverState, DriverVersion, MAX_SLOTS, SlotState};
 
+#[cfg(all(windows, feature = "e1-linger-trace"))]
+pub use request::E1LingerTrace;
+
 #[cfg(windows)]
 pub use device::{DevicePin, DriverDevice, DriverIdentity, adapter_instance};

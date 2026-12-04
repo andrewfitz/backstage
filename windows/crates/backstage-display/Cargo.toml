@@ -5,6 +5,7 @@ edition.workspace = true
 
 [features]
 e1-frame-probe = []
+e1-linger-trace = []
 
 [dependencies]
 anyhow = "1"

@@ -651,7 +651,9 @@ mod native {
             height: 1080,
             scale_percent: 100,
         };
-        execute_trial(guest, pin, private_home_root, plug, |trial| {
+        #[cfg(feature = "e1-linger-trace")]
+        let trace = backstage_display::E1LingerTrace::default();
+        let result = execute_trial(guest, pin, private_home_root, plug, |trial| {
             trial.check_restored()?;
             let original = Config::active()?;
             original.verify_e1_q35_console(
@@ -665,6 +667,8 @@ mod native {
                 .primary
                 .as_mut()
                 .context("Missing default-home lease handle")?;
+            #[cfg(feature = "e1-linger-trace")]
+            owner.trace_e1_linger(trace.clone());
             let acquire = Instant::now();
             emit("q35-default-lease-acquiring", json!({"slot":1}))?;
             let result = owner.ensure(1, trial.mode);
@@ -740,7 +744,16 @@ mod native {
                     "slot":1, "afterCloseMs":expired_ms, "naturalExpiry":true,
                 }),
             )
-        })?;
+        });
+        #[cfg(feature = "e1-linger-trace")]
+        eprintln!(
+            "{}",
+            json!({
+                "event":"e1-set-linger-timing", "slot":1, "seconds":15,
+                "markers":trace.snapshot(),
+            })
+        );
+        result?;
         emit("complete", json!({"ok":true}))
     }
 

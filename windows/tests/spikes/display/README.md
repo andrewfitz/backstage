@@ -191,6 +191,17 @@ closes the handle, observes the positive 15-second linger window, and checks
 natural expiry, all slots free, and exact active and saved topology restoration.
 It performs no paint, input, or IddCx capture and does not attempt a reclaim.
 
+For one diagnostic lease-only run, build the probe with `e1-linger-trace`.
+The ordinary three-second transport deadline and cancellation path still
+apply. After teardown, the probe's stderr contains a single
+`e1-set-linger-timing` JSON record for slot 1 and the 15-second request.
+Markers use one monotonic microsecond clock. Their values record the
+enqueue or wait budget in milliseconds, the wait result, HRESULT values
+with zero for success, the completion wait flag, or whether the worker
+completed or published successfully. Compare enqueue, worker entry, I/O
+submission and return, overlapped wait and result, and caller receipt or
+timeout. A trace may end before a blocked worker finishes draining.
+
 ### First-party E1 with Windows doctor
 
 Pass both `-FirstPartyE1` and `-FirstPartyE1Doctor`. Add the ARM64 `backstage.exe`

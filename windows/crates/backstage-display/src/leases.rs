@@ -442,6 +442,11 @@ mod native {
     pub struct DisplayLeases(Engine<DriverDevice, Journal>);
 
     impl DisplayLeases {
+        #[cfg(feature = "e1-linger-trace")]
+        pub fn trace_e1_linger(&mut self, trace: crate::E1LingerTrace) {
+            self.0.device.e1_linger_trace = Some(trace);
+        }
+
         pub fn open(home: &Path, default_home: bool, pin: Option<&DevicePin>) -> Result<Self> {
             let device = DriverDevice::open(pin, true)?;
             let (journal, records) = Journal::open(home, device.identity().instance_id())?;
