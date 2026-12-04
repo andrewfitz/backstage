@@ -251,7 +251,7 @@ e5_invitation::ReadResult read_invitation(const std::array<std::wstring, 5>& dir
 }
 
 // Task Scheduler preserves this fixed exit code for the protected controller.
-enum class InvitationExit {
+enum class InvitationExit : int {
     granted = 0, outside_child = 20, invalid_arguments, image, protected_directory,
     pending_record, expired, child_desktop, pipe_open, parent_open,
     parent_identity, grant_missing, grant_recheck
@@ -306,7 +306,12 @@ InvitationExit accept_invitation(const char* runId, const char* nonce, limited_v
     if (pipe.value == INVALID_HANDLE_VALUE) return InvitationExit::pipe_open;
     limited_viewer::Handle parent;
     parent.value = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, record.parentPid);
-    if (!parent.value) return InvitationExit::parent_open;
+    if (!parent.value) {
+        const DWORD error = GetLastError();
+        if (error > 0 && error <= 0xffff)
+            return static_cast<InvitationExit>(0x20010000u | error);
+        return InvitationExit::parent_open;
+    }
     if (!authenticated_parent(pipe.value, parent.value, kit, record)) return InvitationExit::parent_identity;
     if (!receive(pipe.value, deadline, 'G')) return InvitationExit::grant_missing;
     if (!at_child_desktop(session, logon) || !authenticated_parent(pipe.value, parent.value, kit, record) ||

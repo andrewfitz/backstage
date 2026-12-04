@@ -202,11 +202,14 @@ internal sealed partial class LimitedNativeViewer
                 throw RendezvousRefused("e5_child_rendezvous_wts_changed");
             if (!GetNamedPipeClientProcessId(channel.SafePipeHandle, out currentPeer))
                 throw LastCallFailure("e5_child_rendezvous_peer_recheck");
-            if (currentPeer != peerPid ||
-                GetProcessId(process) != peerPid || WaitForSingleObject(process, 0) != WaitTimeout ||
-                peerCreated != CreationTime(process) ||
-                !string.Equals(QueryImage(process), fixturePath, StringComparison.OrdinalIgnoreCase))
-                throw RendezvousRefused("e5_child_peer_identity_changed");
+            if (currentPeer != peerPid || GetProcessId(process) != peerPid)
+                throw RendezvousRefused("e5_child_peer_pid_changed");
+            if (WaitForSingleObject(process, 0) != WaitTimeout)
+                throw RendezvousRefused("e5_child_peer_process_ended");
+            if (peerCreated != CreationTime(process))
+                throw RendezvousRefused("e5_child_peer_birth_changed");
+            if (!string.Equals(QueryImage(process), fixturePath, StringComparison.OrdinalIgnoreCase))
+                throw RendezvousRefused("e5_child_peer_image_changed");
             using (SafeAccessTokenHandle token = OpenQueryToken(process))
             {
                 if (TokenNumber(token, TokenType) != PrimaryToken || TokenNumber(token, TokenSessionId) != child.SessionId ||
