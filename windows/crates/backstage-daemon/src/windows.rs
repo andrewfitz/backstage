@@ -17,6 +17,7 @@ use std::{
 
 use backstage_backend::{Backend, tray::TrayController};
 use backstage_ipc::{Cancellation, Reply, Responder, Server, process_is_elevated};
+use backstage_win::{InstalledMachine, MachineLaunchGateError};
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
@@ -47,6 +48,18 @@ pub fn run_configured(
     tray: Option<impl FnOnce(Arc<dyn TrayController>) -> io::Result<()>>,
 ) -> io::Result<()> {
     let (home, default_home, scheduled) = home()?;
+    let executable = env::current_exe()?;
+    let installed = InstalledMachine::for_executable(&executable)?;
+    let startup_lease = installed
+        .as_ref()
+        .map(InstalledMachine::acquire_launch)
+        .transpose()
+        .map_err(|failure| match failure {
+            MachineLaunchGateError::Busy => {
+                io::Error::new(io::ErrorKind::WouldBlock, "Backstage setup is running")
+            }
+            MachineLaunchGateError::Io(error) => error,
+        })?;
     let unprivileged = !process_is_elevated()? && platform::medium_integrity()?;
     let interactive = platform::interactive()?;
     if scheduled && !(unprivileged && interactive) {
@@ -89,7 +102,7 @@ pub fn run_configured(
     let (display, isolated) = create_backends(&home, default_home)?;
     let shutdown = server.shutdown_handle();
     let daemon_shutdown = shutdown.clone();
-    let platform = Arc::new(WindowsPlatform::new(env::current_exe()?));
+    let platform = Arc::new(WindowsPlatform::new(executable, installed));
     let daemon = Arc::new(Daemon::new(
         home.clone(),
         default_home,
@@ -99,6 +112,7 @@ pub fn run_configured(
         move || daemon_shutdown.trigger(),
     )?);
 
+    drop(startup_lease);
     let request_daemon = daemon.clone();
     let serve = move || {
         server.serve(move |request, responder, cancellation| {

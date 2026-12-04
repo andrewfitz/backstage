@@ -20,13 +20,37 @@ use serde_json::{Value, json};
 
 use crate::{Daemon, Output, Platform};
 
-struct TestPlatform;
+#[derive(Default)]
+struct TestPlatform {
+    lease: Option<Arc<AtomicUsize>>,
+    blocked: bool,
+}
+
+struct TestLease(Arc<AtomicUsize>);
+
+impl Drop for TestLease {
+    fn drop(&mut self) {
+        assert_eq!(self.0.fetch_sub(1, Ordering::SeqCst), 1);
+    }
+}
 
 impl Platform for TestPlatform {
     fn build(&self) -> Option<u32> {
         Some(26_100)
     }
+    fn launch_lease(&self) -> BackendResult<Option<Box<dyn Send>>> {
+        if self.blocked {
+            return Err(BackendError::new("setup has the launch gate"));
+        }
+        Ok(self.lease.as_ref().map(|count| {
+            assert_eq!(count.fetch_add(1, Ordering::SeqCst), 0);
+            Box::new(TestLease(count.clone())) as Box<dyn Send>
+        }))
+    }
     fn open_visible(&self, _: &str, _: &Path) -> BackendResult<()> {
+        if let Some(count) = &self.lease {
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+        }
         Ok(())
     }
     fn set_start_at_login(&self, _: bool) -> BackendResult<()> {
@@ -174,7 +198,7 @@ fn doctor_dispatches_optional_frame_diagnostics_alongside_driver_status() {
         false,
         Some(Fixture::new(BackendMode::Display, None)),
         None,
-        Arc::new(TestPlatform),
+        Arc::new(TestPlatform::default()),
         || {},
     )
     .unwrap();
@@ -198,18 +222,28 @@ fn launch_publishes_only_a_persisted_uncancelled_registration() {
         let home = tempfile::tempdir().unwrap();
         let registry_path = home.path().join("apps.json");
         let backend = Fixture::new(BackendMode::Display, None);
+        let lease = Arc::new(AtomicUsize::new(0));
         let daemon = Daemon::new(
             home.path().into(),
             false,
             Some(backend.clone()),
             None,
-            Arc::new(TestPlatform),
+            Arc::new(TestPlatform {
+                lease: Some(lease.clone()),
+                blocked: false,
+            }),
             || {},
         )
         .unwrap();
         let result = daemon.dispatch(&request(home.path(), &["launch", "editor.exe"]), &|| {
-            cancel_after_save && registry_path.is_file()
+            if registry_path.is_file() {
+                assert_eq!(lease.load(Ordering::SeqCst), 1);
+                cancel_after_save
+            } else {
+                false
+            }
         });
+        assert_eq!(lease.load(Ordering::SeqCst), 0);
         let published = backend
             .commit
             .lock()
@@ -232,6 +266,56 @@ fn launch_publishes_only_a_persisted_uncancelled_registration() {
 }
 
 #[test]
+fn setup_gate_blocks_managed_and_visible_launches_without_blocking_status() {
+    let home = tempfile::tempdir().unwrap();
+    let backend = Fixture::new(BackendMode::Display, None);
+    let daemon = Daemon::new(
+        home.path().into(),
+        false,
+        Some(backend.clone()),
+        None,
+        Arc::new(TestPlatform {
+            lease: None,
+            blocked: true,
+        }),
+        || {},
+    )
+    .unwrap();
+    for command in ["launch", "show"] {
+        let error = dispatch(&daemon, home.path(), &[command, "editor.exe"]).unwrap_err();
+        assert_eq!(error.error, "setup has the launch gate");
+    }
+    assert_eq!(backend.launches.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        dispatch(&daemon, home.path(), &["status"]).unwrap()["ok"],
+        true
+    );
+}
+
+#[test]
+fn visible_launch_holds_the_shared_lease() {
+    let home = tempfile::tempdir().unwrap();
+    let lease = Arc::new(AtomicUsize::new(0));
+    let daemon = Daemon::new(
+        home.path().into(),
+        false,
+        None,
+        None,
+        Arc::new(TestPlatform {
+            lease: Some(lease.clone()),
+            blocked: false,
+        }),
+        || {},
+    )
+    .unwrap();
+    assert_eq!(
+        dispatch(&daemon, home.path(), &["show", "editor.exe"]).unwrap()["shown"],
+        "editor.exe"
+    );
+    assert_eq!(lease.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn close_display_error_persists_completed_rehomes() {
     let home = tempfile::tempdir().unwrap();
     let daemon = Daemon::new(
@@ -239,7 +323,7 @@ fn close_display_error_persists_completed_rehomes() {
         false,
         Some(Fixture::new(BackendMode::Display, None)),
         None,
-        Arc::new(TestPlatform),
+        Arc::new(TestPlatform::default()),
         || {},
     )
     .unwrap();
@@ -300,7 +384,7 @@ fn auto_send_settings_describe_the_in_place_windows_behavior() {
         false,
         None,
         None,
-        Arc::new(TestPlatform),
+        Arc::new(TestPlatform::default()),
         || {},
     )
     .unwrap();
@@ -333,7 +417,7 @@ fn accessibility_tree_preserves_plain_text_and_json_output() {
         false,
         Some(Fixture::new(BackendMode::Display, None)),
         None,
-        Arc::new(TestPlatform),
+        Arc::new(TestPlatform::default()),
         || {},
     )
     .unwrap();
@@ -356,7 +440,7 @@ fn a_known_forwarder_starts_once_in_isolated_and_display_mode_never_starts_it() 
         false,
         Some(display.clone()),
         Some(isolated.clone()),
-        Arc::new(TestPlatform),
+        Arc::new(TestPlatform::default()),
         || {},
     )
     .unwrap();
@@ -390,7 +474,7 @@ fn stop_all_cancels_an_active_wait_and_drains_before_releasing_apps() {
             false,
             Some(display),
             None,
-            Arc::new(TestPlatform),
+            Arc::new(TestPlatform::default()),
             || {},
         )
         .unwrap(),
@@ -413,7 +497,7 @@ fn an_idle_private_daemon_can_shut_down() {
         false,
         None,
         None,
-        Arc::new(TestPlatform),
+        Arc::new(TestPlatform::default()),
         || {},
     )
     .unwrap();

@@ -87,6 +87,9 @@ dependencies = [
 [[package]]
 name = "backstage-win"
 version = "0.1.0"
+dependencies = [
+ "windows-sys",
+]
 
 [[package]]
 name = "bitflags"

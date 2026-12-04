@@ -56,7 +56,7 @@ impl std::error::Error for MachineLaunchGateError {
 #[cfg(windows)]
 #[must_use = "the gate only excludes competing operations while the lease is held"]
 pub struct MachineLaunchGate {
-    _file: File,
+    pub(crate) file: File,
 }
 
 #[cfg(windows)]
@@ -71,7 +71,7 @@ impl MachineLaunchGate {
             .read(true)
             .share_mode(FILE_SHARE_READ)
             .open(machine_directory.join(Self::FILE_NAME))
-            .map(|file| Self { _file: file })
+            .map(|file| Self { file })
             .map_err(MachineLaunchGateError::from_open)
     }
 
@@ -84,7 +84,7 @@ impl MachineLaunchGate {
             .write(true)
             .share_mode(0)
             .open(machine_directory.join(Self::FILE_NAME))
-            .map(|file| Self { _file: file })
+            .map(|file| Self { file })
             .map_err(MachineLaunchGateError::from_open)
     }
 }

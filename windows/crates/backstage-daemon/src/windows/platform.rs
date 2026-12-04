@@ -10,6 +10,7 @@ use std::{
 use backstage_backend::{BackendError, BackendResult};
 use backstage_core::settings::AutoSendTarget;
 use backstage_launch::{Target, resolve};
+use backstage_win::{InstalledMachine, MachineLaunchGateError};
 use windows_sys::{
     Wdk::System::SystemServices::RtlGetVersion,
     Win32::{
@@ -45,11 +46,15 @@ use crate::{
 
 pub(super) struct WindowsPlatform {
     executable: PathBuf,
+    installed: Option<InstalledMachine>,
 }
 
 impl WindowsPlatform {
-    pub(super) fn new(executable: PathBuf) -> Self {
-        Self { executable }
+    pub(super) fn new(executable: PathBuf, installed: Option<InstalledMachine>) -> Self {
+        Self {
+            executable,
+            installed,
+        }
     }
 
     fn setup(&self) -> PathBuf {
@@ -60,6 +65,25 @@ impl WindowsPlatform {
 impl Platform for WindowsPlatform {
     fn build(&self) -> Option<u32> {
         build()
+    }
+
+    fn launch_lease(&self) -> BackendResult<Option<Box<dyn Send>>> {
+        let Some(installed) = &self.installed else {
+            return Ok(None);
+        };
+        let lease = installed
+            .acquire_launch()
+            .map_err(|failure| match failure {
+                MachineLaunchGateError::Busy => {
+                    let mut error = BackendError::new("Backstage setup is running");
+                    error
+                        .details
+                        .insert("code".into(), serde_json::json!("setup-busy"));
+                    error
+                }
+                MachineLaunchGateError::Io(failure) => error(failure),
+            })?;
+        Ok(Some(Box::new(lease)))
     }
 
     fn open_visible(&self, target: &str, cwd: &Path) -> BackendResult<()> {

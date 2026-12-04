@@ -42,6 +42,7 @@ impl Daemon {
             "list" => self.list(args, context, cancellation)?,
             "launch" => self.launch(args, request, context, cancellation)?,
             "show" if args.pos(0).is_some() => {
+                let _lease = self.platform.launch_lease()?;
                 let shown = args.pos(0).expect("show target was checked");
                 if let Some(backend) = self.backend(BackendMode::Display) {
                     backend.exempt_visible_launch(shown, &request.cwd)?;
@@ -304,6 +305,7 @@ impl Daemon {
                 .double("timeout")
                 .map(|seconds| (seconds * 1000.0) as u64),
         };
+        let _lease = self.platform.launch_lease()?;
         let selected = select_backend(
             &request,
             self.backend(BackendMode::Display),

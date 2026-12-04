@@ -35,6 +35,7 @@ use serde_json::{Value, json};
 
 pub trait Platform: Send + Sync {
     fn build(&self) -> Option<u32>;
+    fn launch_lease(&self) -> BackendResult<Option<Box<dyn Send>>>;
     fn open_visible(&self, target: &str, cwd: &Path) -> BackendResult<()>;
     fn set_start_at_login(&self, enabled: bool) -> BackendResult<()>;
     fn install_driver(&self) -> BackendResult<()>;
