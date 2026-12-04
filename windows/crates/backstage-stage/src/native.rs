@@ -51,18 +51,37 @@ impl Child {
         let mut session = 0;
         let pid = unsafe { GetCurrentProcessId() };
         let console = unsafe { WTSGetActiveConsoleSessionId() };
-        if self.session == 0
-            || console == u32::MAX
-            || console == self.session
-            || unsafe { ProcessIdToSessionId(pid, &mut session) } == 0
-            || session != self.session
-            || process_is_elevated(pid).unwrap_or(true)
-            || !desktop_object_name(unsafe { GetProcessWindowStation() }, "WinSta0")
-            || !desktop_object_name(unsafe { GetThreadDesktop(GetCurrentThreadId()) }, "Default")
-            || !child_logon_matches(session, self.logon)
-            || !(self.peer_is_current)()
+        // Keep each gate explicit so a startup refusal identifies the exact
+        // rendezvous phase that failed. The checks remain fail-closed and in
+        // the same order as the original compound predicate.
+        let reason = if self.session == 0 {
+            Some("child session is zero")
+        } else if console == u32::MAX {
+            Some("active console session is unavailable")
+        } else if console == self.session {
+            Some("child session is the active console session")
+        } else if unsafe { ProcessIdToSessionId(pid, &mut session) } == 0 {
+            Some("could not resolve child process session")
+        } else if session != self.session {
+            Some("child process session changed")
+        } else if process_is_elevated(pid).unwrap_or(true) {
+            Some("child process is elevated or token state is unavailable")
+        } else if !desktop_object_name(unsafe { GetProcessWindowStation() }, "WinSta0") {
+            Some("child window station is not WinSta0")
+        } else if !desktop_object_name(unsafe { GetThreadDesktop(GetCurrentThreadId()) }, "Default")
         {
-            return Err(BackendError::new("verified isolated child is unavailable"));
+            Some("child thread desktop is not Default")
+        } else if !child_logon_matches(session, self.logon) {
+            Some("child session logon does not match the activation grant")
+        } else if !(self.peer_is_current)() {
+            Some("authenticated parent peer is no longer current")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            return Err(BackendError::new(format!(
+                "verified isolated child is unavailable: {reason}"
+            )));
         }
         Ok(())
     }
