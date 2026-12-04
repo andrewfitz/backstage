@@ -4,7 +4,8 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::cell::Cell;
 use std::ffi::OsString;
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
@@ -28,6 +29,8 @@ const RESULTS: &str = r"C:\BackstageE0\senses-native-nic-proof-results";
 const WARM_KIT: &str = r"C:\Program Files\BackstageSensesFrameworksWarm";
 const WARM_RESULTS: &str = r"C:\BackstageE0\senses-framework-warm-results";
 const FRAMEWORK_FIXTURES: &str = r"C:\Program Files\BackstageSensesFrameworks\fixtures";
+const YIELD_KIT: &str = r"C:\Program Files\BackstageSensesFrameworksYield";
+const YIELD_RESULTS: &str = r"C:\BackstageE0\senses-framework-yield-results";
 
 pub(crate) struct Permit(());
 type ControlProof = (RECT, POINT, u32);
@@ -140,7 +143,9 @@ impl Permit {
     }
 }
 
-pub(crate) struct WarmPermit(());
+pub(crate) struct WarmPermit {
+    yield_request: Option<PathBuf>,
+}
 
 impl WarmPermit {
     pub fn prove(
@@ -150,14 +155,30 @@ impl WarmPermit {
         go: &Path,
         done: &Path,
         arguments: &[OsString],
+        fixture_yield: bool,
     ) -> Result<Self> {
         let entry =
             warm_fixture_entry(profile, operation).context("unknown owned warm input case")?;
         let running = std::env::current_exe()?;
-        let expected_fixture = Path::new(FRAMEWORK_FIXTURES).join(profile).join(entry);
+        ensure!(
+            !fixture_yield || (profile == "electron" && operation == "uia-invoke"),
+            "fixture yield requires the protected Electron Invoke case"
+        );
+        let kit = if fixture_yield { YIELD_KIT } else { WARM_KIT };
+        let results = if fixture_yield {
+            YIELD_RESULTS
+        } else {
+            WARM_RESULTS
+        };
+        let fixtures = if fixture_yield {
+            Path::new(kit).join("fixtures")
+        } else {
+            PathBuf::from(FRAMEWORK_FIXTURES)
+        };
+        let expected_fixture = fixtures.join(profile).join(entry);
         let case_name = format!("{profile}-{operation}");
         ensure!(
-            same_path(&running, &Path::new(WARM_KIT).join("senses-probe.exe"))
+            same_path(&running, &Path::new(kit).join("senses-probe.exe"))
                 && same_path(fixture, &expected_fixture),
             "warm input requires the fixed protected probe and fixture paths"
         );
@@ -171,7 +192,7 @@ impl WarmPermit {
             .unwrap_or_default();
         ensure!(
             run.parent()
-                .is_some_and(|parent| same_path(parent, Path::new(WARM_RESULTS)))
+                .is_some_and(|parent| same_path(parent, Path::new(results)))
                 && scoped_case(run_name, operation, operation)
                 && case
                     .file_name()
@@ -208,14 +229,30 @@ impl WarmPermit {
             .create_new(true)
             .open(case.join("warm-activation.claim"))
             .context("this case already has a warm activation claim")?;
-        Ok(Self(()))
+        let yield_request = fixture_yield.then(|| case.join("fixture-yield.json"));
+        if let Some(path) = &yield_request {
+            ensure!(
+                !path.exists() && !path.with_extension("json.ack").exists(),
+                "fixture yield needs a fresh request and acknowledgement"
+            );
+        }
+        Ok(Self { yield_request })
+    }
+
+    pub fn fixture_argument(&self) -> Option<OsString> {
+        self.yield_request.as_ref().map(|path| {
+            let mut argument = OsString::from("--backstage-yield-request=");
+            argument.push(path);
+            argument
+        })
     }
 
     pub fn restore_control(
         self,
         fixture: HWND,
         control: HWND,
-        verify_fixture: impl FnOnce() -> Result<bool>,
+        nonce: &str,
+        verify_fixture: impl Fn() -> Result<bool>,
     ) -> Result<()> {
         desktop::require_console()?;
         ensure!(
@@ -225,6 +262,53 @@ impl WarmPermit {
                 && unsafe { GetForegroundWindow() } == fixture,
             "warm setup lost the verified fixture or its owned foreground control"
         );
+        if let Some(path) = self.yield_request {
+            let mut initial = POINT::default();
+            unsafe { GetPhysicalCursorPos(&mut initial)? };
+            let request = json!({
+                "pid": desktop::window_pid(fixture),
+                "hwnd": fixture.0.addr().to_string(),
+                "nonce": nonce
+            });
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)?
+                .write_all(request.to_string().as_bytes())?;
+            let ack = path.with_extension("json.ack");
+            let observed = wait(Duration::from_secs(2), || {
+                let mut cursor = POINT::default();
+                unsafe { GetPhysicalCursorPos(&mut cursor)? };
+                ensure!(cursor == initial, "pointer moved during fixture yield");
+                let foreground = unsafe { GetForegroundWindow() };
+                ensure!(
+                    foreground == fixture || foreground == control,
+                    "fixture yield moved foreground outside the owned pair"
+                );
+                let receipt = std::fs::read(&ack)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+                if let Some(receipt) = receipt {
+                    ensure!(
+                        receipt == request,
+                        "fixture yield acknowledgement did not bind to its request"
+                    );
+                    return Ok((foreground == control && verify_fixture()?).then_some(()));
+                }
+                Ok(None)
+            })?
+            .is_some();
+            emit(json!({
+                "event":"warm-control-restore", "method":"fixture-self-yield",
+                "fixtureHwnd":fixture.0.addr(), "controlHwnd":control.0.addr(),
+                "runNonce": nonce, "restored":observed
+            }))?;
+            ensure!(
+                observed,
+                "Windows did not return foreground to the owned control after fixture yield"
+            );
+            return Ok(());
+        }
         // Request only the probe's own window. A foreground-lock refusal ends the case.
         let requested = unsafe { SetForegroundWindow(control) }.as_bool();
         let restored = wait(Duration::from_millis(400), || {

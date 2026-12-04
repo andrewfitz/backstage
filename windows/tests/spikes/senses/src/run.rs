@@ -13,6 +13,7 @@ senses-probe capture <wgc|printwindow> <uncovered|covered|locked|uac> <fixture> 
 senses-probe input <operation> <plain|pretend> <cold|warm> <fixture> <absolute.exe> [fixture args...]
 senses-probe input-guided <uia-invoke|posted-click> plain cold win32 <absolute.exe> [--activate-owned-control]
 senses-probe input-warm-owned <uia-invoke|posted-click> plain warm <flutter|electron> <absolute.exe> [fixture args...]
+senses-probe input-warm-yield uia-invoke plain warm electron <absolute.exe> [fixture args...]
 senses-probe list";
 
 pub fn run(arguments: Vec<OsString>) -> Result<u8> {
@@ -143,9 +144,10 @@ pub fn run(arguments: Vec<OsString>) -> Result<u8> {
                 covered,
             )
         }
-        "input" | "input-guided" | "input-warm-owned" => {
+        "input" | "input-guided" | "input-warm-owned" | "input-warm-yield" => {
             let guided = command == "input-guided";
-            let warm_owned = command == "input-warm-owned";
+            let fixture_yield = command == "input-warm-yield";
+            let warm_owned = command == "input-warm-owned" || fixture_yield;
             let requested_native =
                 guided && arguments.len() == 7 && arg(6)? == "--activate-owned-control";
             let done = evidence_gate("BACKSTAGE_SENSES_DONE")?;
@@ -200,6 +202,7 @@ pub fn run(arguments: Vec<OsString>) -> Result<u8> {
                     done.as_deref()
                         .context("owned warm input needs the completion gate")?,
                     &arguments[6..],
+                    fixture_yield,
                 )?)
             } else {
                 None
@@ -213,7 +216,7 @@ pub fn run(arguments: Vec<OsString>) -> Result<u8> {
                 },
                 false,
             )?;
-            if !warm_owned {
+            if !warm_owned || fixture_yield {
                 control
                     .acquire_control(Duration::from_secs(if guided { 90 } else { 15 }), native)?;
             }
@@ -225,9 +228,19 @@ pub fn run(arguments: Vec<OsString>) -> Result<u8> {
             if let Some(watch) = &cold_watch {
                 watch.unchanged()?;
             }
-            let fixture_args = if guided { &[][..] } else { &arguments[6..] };
+            let mut fixture_args = if guided {
+                Vec::new()
+            } else {
+                arguments[6..].to_vec()
+            };
+            if let Some(argument) = warm_permit
+                .as_ref()
+                .and_then(activation::WarmPermit::fixture_argument)
+            {
+                fixture_args.push(argument);
+            }
             let fixture = input::trace("fixture-launch", control.0, || {
-                desktop::Fixture::launch(profile, executable, fixture_args, history == "warm")
+                desktop::Fixture::launch(profile, executable, &fixture_args, history == "warm")
             })?;
             let trial = input::Trial::new(&fixture, operation, activation)?;
             trial.launched(control.0, history)?;
@@ -249,7 +262,7 @@ pub fn run(arguments: Vec<OsString>) -> Result<u8> {
                     })?
                     .context("fixture startup did not foreground the exact owned window")
                 })?;
-                permit.restore_control(window, control.0, || {
+                permit.restore_control(window, control.0, trial.nonce(), || {
                     Ok(fixture.find_window(true)? == Some(window))
                 })?;
                 control.acquire_control(Duration::from_secs(2), None)?;

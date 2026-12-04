@@ -44,6 +44,10 @@ impl<'a> Trial<'a> {
         ))
     }
 
+    pub fn nonce(&self) -> &str {
+        &self.run_nonce
+    }
+
     pub fn ready(&self, title: &str, history: &str, window: HWND, control: HWND) -> Result<()> {
         emit(self.annotate(
             "ready",
