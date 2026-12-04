@@ -4,6 +4,7 @@ from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import io
 import json
 from pathlib import Path
+import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -97,9 +98,9 @@ class LiveCleanup(unittest.TestCase):
             self.fail(f"unexpected CLI call: {argv}")
         return subprocess.CompletedProcess(argv, 0, json.dumps(body).encode(), b"")
 
-    def run_windows(self):
+    def run_windows(self, mode="display"):
         argv = ["run.py", str(self.cli), "--platform", "windows", "--suite", "live",
-                "--fixture", str(self.fixture)]
+                "--mode", mode, "--fixture", str(self.fixture)]
         with patch.object(sys, "argv", argv):
             return run.main()
 
@@ -157,6 +158,125 @@ class LiveCleanup(unittest.TestCase):
         self.assertEqual(self.calls, [("status",), ("Preflight",)])
         self.assertTrue(self.task_exists)
         self.assertTrue(self.state.parent.is_dir())
+
+    def test_failed_work_removal_reports_failure_after_task_cleanup(self):
+        with patch.object(run, "check_live", side_effect=self.successful_walk), patch.object(
+            run.shutil, "rmtree", side_effect=OSError("directory is busy")
+        ):
+            self.assertEqual(self.run_windows(), 1)
+        self.assertIn("FAIL removal of live Windows test work directory:", self.errors.getvalue())
+        self.assertIn(str(self.work), self.errors.getvalue())
+        self.assertFalse(self.task_exists)
+        self.assertTrue(self.work.exists())
+
+    def live_fixture(self, mode):
+        counter = 0
+        value = ""
+        selected = False
+        menu_open = False
+        dialog_open = False
+        running = False
+        button = {"role": "button", "title": "Increment", "ref": "button",
+                  "frame": {"x": 0, "y": 0, "w": 10, "h": 10}}
+        edit = {"role": "edit", "title": "Text", "ref": "edit"}
+        app = {"pid": 81, "name": "fixture", "session": "conformance-a",
+               "path": str(self.fixture), "windows": [], "audio": "off"}
+
+        def invoke(suite, argv, **kwargs):
+            nonlocal counter, value, selected, menu_open, dialog_open, running
+            verb, *tail = argv
+            if verb in {"status", "stop", "launch"}:
+                result = self.invoke(suite, argv, **kwargs)
+                if verb == "launch":
+                    self.assertEqual(tail, [str(self.fixture), "--mode", mode])
+                    running = True
+                    body = {**app, "log": "",
+                            "mode": mode, "modeReason": "", "launchTier": "", "capabilities": {},
+                            "dpiAwareness": "", "containment": "full" if mode == "isolated" else "windows"}
+                    if mode == "display":
+                        body["display"] = 1
+                    result.stdout = json.dumps(body).encode()
+                return result
+
+            status = 0
+            body = {"ok": True, "via": "uia", "delivery": "confirmed"}
+            if verb == "list":
+                session = (kwargs.get("env") or suite.env)["BACKSTAGE_SESSION"]
+                body = {"session": session, "apps": [app] if running and session == app["session"] else []}
+            else:
+                self.assertEqual(tail[:2], ["--pid", "81"])
+                tail = tail[2:]
+                if verb == "logs":
+                    self.assertEqual(kwargs["env"], {"BACKSTAGE_SESSION": "conformance-b"})
+                    status, body = 1, {"ok": False, "error": "another session"}
+                elif verb == "wait":
+                    title = tail[1]
+                    if title.startswith("Counter:"):
+                        self.assertEqual(title, f"Counter: {counter}")
+                    elif title == "Second Window":
+                        self.assertTrue(menu_open)
+                    elif title == "Fixture Dialog":
+                        self.assertTrue(dialog_open)
+                    elif title in {"initial value", "conformance text"}:
+                        self.assertEqual(tail[-2:], ["--role", "edit"])
+                        self.assertEqual(value, title)
+                    else:
+                        self.assertEqual(title, "Increment")
+                    element = {**edit, "value": value} if tail[-2:] == ["--role", "edit"] else {
+                        **button, "title": title,
+                    }
+                    body = {"ok": True, "element": element, "seconds": 0}
+                elif verb == "find":
+                    element = {
+                        "Increment": button, "Text": edit,
+                        "Alpha": {"role": "listitem", "ref": "alpha"},
+                        "Open Dialog": {"role": "button", "ref": "dialog"},
+                    }[tail[-1]]
+                    body = {"pid": 81, "count": 1, "elements": [element]}
+                elif verb == "tree":
+                    body = {"pid": 81, "elements": [button, edit, {"role": "edit", "ref": "redacted"}]}
+                elif verb == "windows":
+                    body = {"pid": 81, "windows": [{"title": "Fixture", "ref": "window", "index": 0, "role": "window"}]}
+                elif verb == "screenshot":
+                    path = Path(tail[1])
+                    path.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\0" * 4 + b"IHDR" + struct.pack(">II", 10, 10))
+                    body = {"path": str(path), "width": 10, "height": 10,
+                            "origin": {"x": 0, "y": 0}, "scale": 1}
+                elif verb == "press" and tail == ["dialog"]:
+                    dialog_open = True
+                elif verb in {"press", "action", "click"}:
+                    counter += 1
+                elif verb == "set":
+                    if tail[1] == "":
+                        self.assertEqual(mode, "display")
+                    value = tail[1]
+                elif verb == "key":
+                    self.assertEqual(mode, "isolated")
+                    self.assertEqual(tail, ["ctrl+a"])
+                    selected = True
+                elif verb == "type":
+                    value = tail[0] if selected else value + tail[0]
+                    body["chars"] = len(tail[0])
+                elif verb == "menu":
+                    menu_open = True
+                elif verb == "quit":
+                    running = False
+                    body = {"ok": True, "pid": 81}
+                else:
+                    self.assertEqual(verb, "focus")
+            return subprocess.CompletedProcess(argv, status, json.dumps(body).encode(), b"")
+
+        with patch.object(run.Suite, "invoke", new=invoke):
+            self.assertEqual(self.run_windows(mode), 0, self.errors.getvalue())
+        self.assertFalse(running)
+        self.assertFalse(self.task_exists)
+        self.assertFalse(self.work.exists())
+
+    def test_live_windows_display_clears_the_field_without_a_modifier(self):
+        self.live_fixture("display")
+
+    def test_live_windows_isolated_uses_the_keyboard_to_select_text(self):
+        self.live_fixture("isolated")
 
     def test_mac_launch_timeout_stops_only_the_test_session(self):
         def invoke(suite, argv, **kwargs):

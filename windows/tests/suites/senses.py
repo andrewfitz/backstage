@@ -218,7 +218,12 @@ def run(suite: Suite) -> None:
     tree = command("tree", "--json")
     require(tree["pid"] == pid and any(node.get("ref") == selected["ref"] for node in tree["elements"]),
             "Fixture increment ref is absent from the UIA tree")
-    element("edit", "Password")
+    edits = command("find", "--role", "edit")["elements"]
+    require(any(edit["role"] == "edit" and not edit.get("title") and "value" not in edit
+                for edit in edits),
+            f"The fixture's password edit was missing or exposed its fields: {edits!r}")
+    require(not command("find", "--role", "edit", "--text", "Password")["elements"],
+            "The password edit matched a text search")
     for item in ("Alpha", "Beta", "Gamma"):
         element("listitem", item)
     windows = command("windows")

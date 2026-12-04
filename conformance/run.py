@@ -434,10 +434,14 @@ def check_live(suite, args, daemon=None):
         counter = args.counter or ("Counter" if windows else "count")
 
         def wait_for_text(text, *selector):
-            command("wait", "--text", text, "--timeout", "5", *selector, schema="wait-element")
+            return command("wait", "--text", text, "--timeout", "5", *selector,
+                           schema="wait-element")["element"]
 
         def observe_counter(value):
-            wait_for_text(f"{counter}: {value}")
+            text = f"{counter}: {value}"
+            element = wait_for_text(text)
+            check(text in (element.get("title"), element.get("value")),
+                  f"expected counter {text!r}, got {element!r}")
 
         observe_counter(0)
         command("press", button["ref"])
@@ -464,14 +468,25 @@ def check_live(suite, args, daemon=None):
         if args.field or windows:
             selector += ["--text", args.field or "Text"]
         field = find(*selector)["ref"]
+
+        def observe_field(value):
+            element = wait_for_text(value, "--role", selector[1])
+            check(element.get("value") == value,
+                  f"expected field value {value!r}, got {element!r}")
+
         command("set", field, "initial value")
+        observe_field("initial value")
+        if windows and args.mode == "display":
+            # Posted key messages cannot apply the Ctrl modifier state.
+            command("set", field, "")
         command("focus", field)
-        command("key", "ctrl+a" if windows else "cmd+a")
-        command("type", "conformance text")
-        wait_for_text("conformance text")
+        if not windows or args.mode == "isolated":
+            command("key", "ctrl+a" if windows else "cmd+a")
+        text = "conformance text"
+        check(command("type", text)["chars"] == len(text), "type returned the wrong character count")
+        observe_field(text)
 
         if windows:
-            find("--role", "edit", "--text", "Password")
             find("--text", "Alpha")
 
         menu = args.menu or ("Fixture > Open Second Window" if windows else "Actions > Increment")
@@ -585,12 +600,13 @@ def main():
         try:
             suite = Suite(args.binary.absolute(), args.platform, work, live=True,
                           command_timeout=args.command_timeout, progress=args.progress)
-            cleaned = check_windows_live(suite, args)
+            if check_windows_live(suite, args):
+                with suite.test("removal of live Windows test work directory"):
+                    shutil.rmtree(work)
+                    cleaned = True
             return summary(suite, args)
         finally:
-            if cleaned:
-                shutil.rmtree(work)
-            else:
+            if not cleaned:
                 print(f"Retained Windows live test work directory at {work}", file=sys.stderr)
 
     with TemporaryDirectory(prefix="backstage-conformance-") as work:
