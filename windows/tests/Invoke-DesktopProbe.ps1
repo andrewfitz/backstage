@@ -9,11 +9,13 @@ param(
     [ValidateRange(1, 300)]
     [int]$FixtureStartupTimeoutSeconds = 30,
     [string]$PreparedManifestPath,
-    [ValidatePattern('^[a-fA-F0-9]{64}$')][string]$PreparedManifestSha256
+    [ValidatePattern('^[a-fA-F0-9]{64}$')][string]$PreparedManifestSha256,
+    [switch]$KeepDisplayAwake
 )
 
 $ErrorActionPreference = 'Stop'
 if ($env:OS -ne 'Windows_NT') { throw 'This probe requires Windows.' }
+if ($KeepDisplayAwake -and $Probe -ne 'FixtureWalk') { throw '-KeepDisplayAwake requires FixtureWalk.' }
 if ([bool]$PreparedManifestPath -ne [bool]$PreparedManifestSha256) {
     throw 'Supply both the prepared manifest path and its SHA-256.'
 }
@@ -63,6 +65,7 @@ try {
     if ($PreparedManifestPath) {
         $actionArgs += " -PreparedManifestPath `"$PreparedManifestPath`" -PreparedManifestSha256 $PreparedManifestSha256"
     }
+    if ($KeepDisplayAwake) { $actionArgs += ' -KeepDisplayAwake' }
     $action = New-ScheduledTaskAction -Execute $powershell -Argument $actionArgs
     $principal = New-ScheduledTaskPrincipal -UserId $identity.User.Value -LogonType Interactive -RunLevel Limited
     $limit = New-TimeSpan -Seconds ($TimeoutSeconds + 10)

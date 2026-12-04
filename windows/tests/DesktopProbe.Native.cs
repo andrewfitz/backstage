@@ -6,6 +6,9 @@ using System.Text;
 
 public static class BackstageDesktopProbe
 {
+    private const uint DisplayRequired = 0x00000002;
+    private const uint Continuous = 0x80000000;
+
     [StructLayout(LayoutKind.Sequential)]
     private struct Point
     {
@@ -15,6 +18,25 @@ public static class BackstageDesktopProbe
 
     [DllImport("kernel32.dll")]
     public static extern uint WTSGetActiveConsoleSessionId();
+
+    [DllImport("kernel32.dll")]
+    private static extern uint SetThreadExecutionState(uint flags);
+
+    public static uint HoldDisplayAwake()
+    {
+        uint previous = SetThreadExecutionState(Continuous | DisplayRequired);
+        if (previous == 0)
+            throw new InvalidOperationException("Could not request the fixture display to stay awake.");
+        return previous;
+    }
+
+    public static uint RestoreExecutionState(uint previous)
+    {
+        uint released = SetThreadExecutionState(Continuous | previous);
+        if (released == 0)
+            throw new InvalidOperationException("Could not restore the fixture worker's execution state.");
+        return released;
+    }
 
     [DllImport("wtsapi32.dll", SetLastError = true)]
     private static extern bool WTSIsChildSessionsEnabled(out bool enabled);

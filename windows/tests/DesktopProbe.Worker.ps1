@@ -11,7 +11,8 @@ param(
     [Parameter(Mandatory)]
     [int]$FixtureStartupTimeoutSeconds,
     [string]$PreparedManifestPath,
-    [ValidatePattern('^[a-fA-F0-9]{64}$')][string]$PreparedManifestSha256
+    [ValidatePattern('^[a-fA-F0-9]{64}$')][string]$PreparedManifestSha256,
+    [switch]$KeepDisplayAwake
 )
 
 $ErrorActionPreference = 'Stop'
@@ -250,6 +251,7 @@ $steps = [Collections.Generic.List[object]]::new()
 $result = [ordered]@{ schema = 1; probe = $Probe; ok = $false; steps = $steps }
 $preparedFixture = $null
 try {
+    if ($KeepDisplayAwake -and $Probe -ne 'FixtureWalk') { throw '-KeepDisplayAwake requires FixtureWalk.' }
     $nativeSource = Join-Path $PSScriptRoot 'DesktopProbe.Native.cs'
     if ([bool]$PreparedManifestPath -ne [bool]$PreparedManifestSha256) {
         throw 'Supply both the prepared manifest path and its SHA-256.'
@@ -325,7 +327,19 @@ try {
         if ($result.guest.sessionId -ne $result.guest.activeConsoleSessionId) {
             throw 'The interactive task did not start in the active console session.'
         }
-        Invoke-FixtureWalk
+        if ($KeepDisplayAwake) {
+            $result.displayHold = [ordered]@{
+                previousFlags = [BackstageDesktopProbe]::HoldDisplayAwake()
+                releasedFlags = $null
+            }
+        }
+        try {
+            Invoke-FixtureWalk
+        } finally {
+            if ($result.displayHold) {
+                $result.displayHold.releasedFlags = [BackstageDesktopProbe]::RestoreExecutionState($result.displayHold.previousFlags)
+            }
+        }
     }
     $result.ok = $true
 } catch {
