@@ -122,8 +122,8 @@ internal sealed class E5VisibleProofProvider : IE5FrameProof
     public void Stop()
     {
         var owned = run;
-        run = null;
         if (owned != null) owned.Stop();
+        run = null;
     }
 
     private static bool IsDigest(string value)

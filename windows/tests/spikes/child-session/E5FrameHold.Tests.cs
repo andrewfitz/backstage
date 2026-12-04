@@ -33,6 +33,7 @@ internal static class E5FrameHoldTests
         internal bool Exited;
         internal int ExitCode;
         internal int Stops;
+        internal bool FailFirstStop;
         internal string Line;
         public bool TryGetExit(out int exitCode, out string resultLine)
         {
@@ -40,7 +41,11 @@ internal static class E5FrameHoldTests
             resultLine = Line;
             return Exited;
         }
-        public void Stop() { ++Stops; }
+        public void Stop()
+        {
+            ++Stops;
+            if (FailFirstStop && Stops == 1) throw new InvalidOperationException("transient cleanup failure");
+        }
     }
 
     private sealed class Launcher : IE5VisibleProofLauncher
@@ -93,10 +98,29 @@ internal static class E5FrameHoldTests
             Require(proof.Poll() == E5FrameResult.Captured);
             launcher.Run.Line += "\nextra";
             Require(proof.Poll() == E5FrameResult.Failed);
+            launcher.Run.FailFirstStop = true;
+            E5FrameHold.StopWithRetry(proof.Stop);
             proof.Stop();
-            proof.Stop();
-            Require(launcher.Run.Stops == 1 && !held.IsClosed && proof.Poll() == E5FrameResult.Failed);
+            Require(launcher.Run.Stops == 2 && !held.IsClosed && proof.Poll() == E5FrameResult.Failed);
         }
+    }
+
+    private static void TestPaintTaskCustody()
+    {
+        var custody = new E5PaintTaskCustody();
+        Require(!custody.NeedsInspection && custody.Plan(true) == E5TaskCleanup.Complete);
+        custody.BeginCreate();
+        Require(!custody.NeedsInspection && custody.Plan(true) == E5TaskCleanup.Unresolved &&
+                custody.Plan(false) == E5TaskCleanup.Unresolved && Refused(custody.BeginDelete));
+
+        var created = new E5PaintTaskCustody();
+        created.BeginCreate();
+        created.ConfirmCreate();
+        Require(created.NeedsInspection && created.Plan(true) == E5TaskCleanup.OwnedTask &&
+                created.Plan(false) == E5TaskCleanup.Unresolved && created.Plan(true) == E5TaskCleanup.OwnedTask);
+        created.BeginDelete();
+        Require(created.Plan(true) == E5TaskCleanup.Unresolved && Refused(created.BeginDelete));
+        Require(created.Plan(false) == E5TaskCleanup.Complete && !created.NeedsInspection);
     }
 
 
@@ -199,6 +223,7 @@ internal static class E5FrameHoldTests
         Require(noTarget.Target == null && noTarget.Stopped == 0);
         TestVisibleProvider(owner);
         TestPendingChild();
+        TestPaintTaskCustody();
         Console.WriteLine("E5 frame hold and visible provider tests passed.");
     }
 }

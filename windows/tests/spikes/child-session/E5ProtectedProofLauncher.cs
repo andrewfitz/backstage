@@ -39,7 +39,8 @@ internal sealed partial class LimitedNativeViewer
         private AnonymousPipeServerStream output;
         private object folder;
         private Guid instance;
-        private bool registrationAttempted, stopped;
+        private readonly E5PaintTaskCustody taskCustody = new E5PaintTaskCustody();
+        private bool stopped;
 
         internal ProtectedProofRun(LimitedNativeViewer owner, E5VisibleProofRequest request)
         {
@@ -59,7 +60,7 @@ internal sealed partial class LimitedNativeViewer
             }
             catch
             {
-                try { Stop(); }
+                try { E5FrameHold.StopWithRetry(Stop); }
                 catch (Exception cleanup) { throw new E5ProtectedCleanupException(cleanup); }
                 throw;
             }
@@ -88,9 +89,11 @@ internal sealed partial class LimitedNativeViewer
             action.Arguments = fixtureArgs;
 
             owner.Record("paint-task.txt", taskName);
-            registrationAttempted = true;
+            taskCustody.BeginCreate();
             dynamic task = root.RegisterTaskDefinition(taskName, definition, 0x12, owner.consoleSid, null, 3, AdminSecurity);
             VerifyTask(task);
+            taskCustody.ConfirmCreate();
+            owner.Record("paint-registered.txt", taskName);
             if (!ChildSessionProbe.E5ChildStillOwned(request.Child, owner.journal))
                 throw new InvalidOperationException("The child changed before paint dispatch.");
             dynamic running = task.RunEx(null, 4, checked((int)request.Child.SessionId), null);
@@ -286,10 +289,16 @@ internal sealed partial class LimitedNativeViewer
 
         private void RemoveTask()
         {
-            if (!registrationAttempted) return;
-            dynamic task = FindTask();
-            if (task == null)
-                throw new InvalidOperationException("The registered paint task disappeared.");
+            bool inspecting = taskCustody.NeedsInspection;
+            dynamic task = inspecting ? FindTask() : null;
+            E5TaskCleanup plan = taskCustody.Plan(task != null);
+            if (plan == E5TaskCleanup.Complete)
+            {
+                if (inspecting) ChildSessionProbe.Trace("e5_paint_task_joined_and_removed", null);
+                return;
+            }
+            if (plan != E5TaskCleanup.OwnedTask)
+                throw new InvalidOperationException("The paint task creation or removal outcome is unresolved.");
             VerifyTask(task);
             var deadline = Stopwatch.StartNew();
             bool stopSent = false;
@@ -310,37 +319,40 @@ internal sealed partial class LimitedNativeViewer
             }
             VerifyTask(task);
             dynamic root = folder;
+            taskCustody.BeginDelete();
             root.DeleteTask(taskName, 0);
-            if (FindTask() != null) throw new InvalidOperationException("The paint task was not removed.");
+            if (taskCustody.Plan(FindTask() != null) != E5TaskCleanup.Complete)
+                throw new InvalidOperationException("The paint task removal is unresolved.");
             ChildSessionProbe.Trace("e5_paint_task_joined_and_removed", null);
         }
 
         public void Stop()
         {
             if (stopped) return;
-            stopped = true;
+            if (job != null)
+            {
+                job.Dispose();
+                job = null;
+            }
+            bool runnerJoined = runner == null || WaitForSingleObject(runner, 1000) == WaitSignaled;
+            RemoveTask();
+            bool fixtureJoined = fixture == null || WaitForSingleObject(fixture, 1000) == WaitSignaled;
+            if (!runnerJoined || !fixtureJoined)
+                throw new InvalidOperationException("The protected proof processes could not be joined.");
             try
             {
-                if (job != null) job.Dispose();
-                bool runnerJoined = runner == null || WaitForSingleObject(runner, 1000) == WaitSignaled;
-                RemoveTask();
-                bool fixtureJoined = fixture == null || WaitForSingleObject(fixture, 1000) == WaitSignaled;
-                if (!runnerJoined || !fixtureJoined)
-                    throw new InvalidOperationException("The protected proof processes could not be joined.");
+                if (output != null) output.Dispose();
             }
             finally
             {
-                try { if (output != null) output.Dispose(); }
+                try { if (runner != null) runner.Dispose(); }
                 finally
                 {
-                    try { if (runner != null) runner.Dispose(); }
-                    finally
-                    {
-                        try { if (child != null) child.Dispose(); }
-                        finally { if (runnerLock != null) runnerLock.Dispose(); }
-                    }
+                    try { if (child != null) child.Dispose(); }
+                    finally { if (runnerLock != null) runnerLock.Dispose(); }
                 }
             }
+            stopped = true;
         }
 
         [DllImport("kernel32.dll", EntryPoint = "PeekNamedPipe", SetLastError = true)]

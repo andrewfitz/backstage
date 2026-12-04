@@ -232,7 +232,8 @@ The ordinary supervisor releases the child immediately after ownership and
 logon. For the separate frame trial, compile the managed probe with
 `BACKSTAGE_E5_FRESH_SIGN_IN` and `BACKSTAGE_E5_FRAME_HOLD`, including
 `E5FrameHold.cs`, `E5VisibleProofProvider.cs`, `E5PendingChild.cs`,
-`E5ChildRendezvous.cs`, `E5ProtectedProofLauncher.cs` and `E5VisibleProofEntry.cs`.
+`E5ChildRendezvous.cs`, `E5ProtectedProofLauncher.cs`, `E5PaintTaskCustody.cs`
+and `E5VisibleProofEntry.cs`.
 Select `E5VisibleProofEntry` as the managed entry point. Compile the visible
 viewer with `BACKSTAGE_E5_FRAME_HOLD`. Use the protected launcher with the
 scheduled fresh-sign-in `Connect`, both frame binary SHA-256 pins and
@@ -303,8 +304,11 @@ The protected launcher starts that fixed consumer through a temporary
 InteractiveToken task in the owned child's exact session. It retains the
 task definition and running instance identity, launches the proof runner in a
 one-process kill-on-close job on the parent console, and passes only its
-four listed handles. It closes or joins owned endpoints and processes on
-failure. The provider
+four listed handles. It retries unverified process joins. Creation must return
+success and the effective task definition must verify before any stop or delete.
+An ambiguous create keeps its protected recovery record and grants no task
+cleanup authority. After a delete request, cleanup retry only verifies absence.
+The provider
 supplies the single-use nonce and requires the held runner's zero exit and exact
 captured result. The native runner also checks that the fixture image is the
 fixed sibling of the runner in the kit and that its held PID, creation time,

@@ -386,7 +386,7 @@ internal static class ChildSessionProbe
 #if BACKSTAGE_E5_FRAME_HOLD
             if (frameHold != null)
             {
-                try { frameHold.Stop(); }
+                try { E5FrameHold.StopWithRetry(frameHold.Stop); }
                 catch (Exception error)
                 {
                     frameCleanupVerified = false;

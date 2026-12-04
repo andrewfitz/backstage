@@ -133,5 +133,11 @@ internal sealed class E5FrameHold
     {
         if (Target != null) proof.Stop();
     }
+
+    internal static void StopWithRetry(Action stop)
+    {
+        try { stop(); }
+        catch { stop(); }
+    }
 }
 #endif
