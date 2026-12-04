@@ -1,5 +1,6 @@
+use crate::e1_cue_reply::{FRAME_WAIT, Reply, wait_for_reply};
 use crate::topology::Path as DisplayPath;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::fs::{self, OpenOptions};
@@ -9,7 +10,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 use windows::Win32::Storage::FileSystem::{FILE_APPEND_DATA, SYNCHRONIZE};
@@ -19,7 +20,6 @@ use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows::core::{PCWSTR, w};
 
-const WAIT: Duration = Duration::from_secs(20);
 const POLL: Duration = Duration::from_millis(100);
 
 pub(crate) struct Capture<'a> {
@@ -27,6 +27,7 @@ pub(crate) struct Capture<'a> {
     pub directory: &'a Path,
     pub mailbox: &'a Path,
     pub triggers: [u32; 2],
+    pub q35: bool,
     #[cfg(feature = "e1-doctor")]
     pub doctor: Option<crate::e1_doctor::Binaries<'a>>,
 }
@@ -129,19 +130,23 @@ impl Capture<'_> {
             )?;
             fs::write(&config, worker_config)?;
             let mut worker = CueWorker::start(self.script, &config)?;
-            ensure!(
-                worker.read(&verify)? == "ready",
-                "The cue worker did not start"
-            );
+            let ready = Reply::Ready { q35: self.q35 };
+            crate::run::emit(
+                "e1-cue-started",
+                json!({
+                    "pid": worker.child.id(), "readyBudgetMs": ready.budget().as_millis(),
+                }),
+            )?;
+            worker.read(ready, &verify)?;
+            crate::run::emit("e1-cue-ready", json!({"pid":worker.child.id()}))?;
             let mut frames: Vec<Frame> = Vec::with_capacity(2);
             let mut previous_trigger = 0;
             for (phase, trigger) in self.triggers.into_iter().enumerate() {
                 verify()?;
-                worker.send(&format!("paint {phase}"))?;
-                ensure!(
-                    worker.read(&verify)? == "painted",
-                    "Cue paint was not acknowledged"
-                );
+                worker
+                    .send(&format!("paint {phase}"))
+                    .with_context(|| format!("Request E1 cue worker phase {phase} paint"))?;
+                worker.read(Reply::Painted(phase), &verify)?;
                 ensure!(
                     registry_trigger()? == previous_trigger,
                     "The IddCx trigger changed before its request"
@@ -156,7 +161,7 @@ impl Capture<'_> {
                     .access_mode((FILE_APPEND_DATA | SYNCHRONIZE).0)
                     .open(self.mailbox)?;
                 mailbox.write_all(format!("{trigger}\n").as_bytes())?;
-                let deadline = Instant::now() + WAIT;
+                let deadline = Instant::now() + FRAME_WAIT;
                 loop {
                     verify()?;
                     let observed = registry_trigger()?;
@@ -169,9 +174,12 @@ impl Capture<'_> {
                     );
                     thread::sleep(POLL);
                 }
-                worker.send(&format!("match {phase} {trigger}"))?;
-                let frame: Frame = serde_json::from_str(&worker.read(&verify)?)
-                    .context("Decode the cue worker's IddCx frame evidence")?;
+                worker
+                    .send(&format!("match {phase} {trigger}"))
+                    .with_context(|| format!("Request E1 cue worker phase {phase} frame match"))?;
+                let frame: Frame =
+                    serde_json::from_str(&worker.read(Reply::Matched(phase), &verify)?)
+                        .context("Decode the cue worker's IddCx frame evidence")?;
                 ensure!(
                     frame.phase == phase
                         && frame.trigger == trigger
@@ -193,10 +201,7 @@ impl Capture<'_> {
                 );
                 #[cfg(feature = "e1-doctor")]
                 if let Some(observer) = doctor.as_mut() {
-                    ensure!(
-                        worker.read(&verify)? == "holding",
-                        "The matched cue is not repainting"
-                    );
+                    worker.read(Reply::Holding(phase), &verify)?;
                     let verify_phase = || {
                         verify()?;
                         ensure!(
@@ -212,7 +217,7 @@ impl Capture<'_> {
                         .write(true)
                         .create_new(true)
                         .open(release)?;
-                    let held = worker.read(&verify)?;
+                    let held = worker.read(Reply::Held(phase), &verify)?;
                     let ticks: u32 = held
                         .strip_prefix("held ")
                         .context("Missing cue repaint count")?
@@ -276,6 +281,8 @@ impl CueWorker {
             .creation_flags(CREATE_NO_WINDOW.0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            // Keep startup progress and PowerShell errors in the probe's stderr log.
+            .stderr(Stdio::inherit())
             .spawn()
             .context("Start the unelevated E1 pattern worker")?;
         let input = child.stdin.take().expect("piped cue input");
@@ -299,27 +306,18 @@ impl CueWorker {
         writeln!(self.input, "{command}").context("Send cue worker command")
     }
 
-    fn read(&self, verify: impl Fn() -> Result<()>) -> Result<String> {
-        let deadline = Instant::now() + WAIT;
-        loop {
-            verify()?;
-            ensure!(
-                Instant::now() < deadline,
-                "Timed out waiting for the cue worker"
-            );
-            match self.output.recv_timeout(POLL) {
-                Ok(line) => return Ok(line?),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => {
-                    bail!("The cue worker exited before its reply")
-                }
-            }
-        }
+    fn read(&mut self, reply: Reply, verify: impl Fn() -> Result<()>) -> Result<String> {
+        wait_for_reply(
+            reply,
+            &self.output,
+            || Ok(self.child.try_wait()?.map(|status| status.to_string())),
+            verify,
+        )
     }
 
     fn close(&mut self, verify: impl Fn() -> Result<()>) -> Result<()> {
         self.send("close")?;
-        let deadline = Instant::now() + WAIT;
+        let deadline = Instant::now() + FRAME_WAIT;
         loop {
             verify()?;
             if let Some(status) = self.child.try_wait()? {

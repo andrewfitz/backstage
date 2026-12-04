@@ -1,5 +1,7 @@
 #[cfg(windows)]
 mod device;
+#[cfg(all(any(windows, test), feature = "e1-frames"))]
+mod e1_cue_reply;
 #[cfg(all(any(windows, test), feature = "e1-doctor"))]
 mod e1_direct_frames;
 #[cfg(all(windows, feature = "e1-doctor"))]

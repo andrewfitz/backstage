@@ -7,6 +7,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+if ($Phase -eq 'Cue') { [Console]::Error.WriteLine('E1 cue worker loading configuration') }
 $config = Get-Content -LiteralPath $ConfigPath -Raw | ConvertFrom-Json
 function Assert-WorkerPlatform {
     $native = switch -CaseSensitive ($config.platform) {
@@ -24,11 +25,14 @@ if ($Phase -eq 'Cue') {
         $session -eq 0 -or [Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
         throw 'The frame cue requires the unelevated interactive STA worker.'
     }
+    [Console]::Error.WriteLine('E1 cue worker loading Windows assemblies')
     Add-Type -AssemblyName WindowsBase, PresentationCore, System.Xaml
     $nativeReferences = @('System.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll',
         [System.Windows.Int32Rect].Assembly.Location, [System.Windows.Media.Imaging.WmpBitmapDecoder].Assembly.Location,
         [System.Xaml.XamlReader].Assembly.Location)
+    [Console]::Error.WriteLine('E1 cue worker compiling the native pattern fixture')
     Add-Type -Path (Join-Path $PSScriptRoot 'IddSample.Native.cs') -ReferencedAssemblies $nativeReferences
+    [Console]::Error.WriteLine('E1 cue worker verifying the active console')
     Assert-WorkerPlatform
     if ($session -ne [BackstageE0.Native]::WTSGetActiveConsoleSessionId()) {
         throw 'The frame cue worker is outside the active console.'
@@ -56,6 +60,7 @@ if ($Phase -eq 'Cue') {
         [Console]::WriteLine('ready')
         foreach ($framePhase in 0, 1) {
             if ([Console]::ReadLine() -cne "paint $framePhase") { throw 'Unexpected cue paint command.' }
+            [Console]::Error.WriteLine("E1 cue worker painting phase $framePhase")
             Assert-CueDisplay
             if (-not $window) {
                 $window = [BackstageE0.PatternWindow]::new($display, $config.cue, $true)

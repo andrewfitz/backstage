@@ -177,6 +177,12 @@ It uses the driver's zero-linger default because there is no ownership
 handoff. Its result covers frame delivery on that owned display. The normal
 daemon lease acquisition and restart handoff use the production linger path.
 
+The pinned Q35 route gives the unelevated PowerShell worker 120 seconds to
+finish cold startup and report readiness. Paint and frame replies retain the
+20-second wait. The probe revalidates the lease during both waits. Its JSON
+log records worker start and readiness separately, and its stderr records
+the worker's startup steps and any early process exit.
+
 ### First-party E1 with Windows doctor
 
 Pass both `-FirstPartyE1` and `-FirstPartyE1Doctor`. Add the ARM64 `backstage.exe`

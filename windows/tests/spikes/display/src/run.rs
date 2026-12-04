@@ -659,6 +659,7 @@ pub fn execute() -> Result<()> {
                 directory: capture.as_ref(),
                 mailbox: mailbox.as_ref(),
                 triggers: [first.parse()?, second.parse()?],
+                q35: q35.is_some(),
                 #[cfg(feature = "e1-doctor")]
                 doctor: match extra {
                     [] => None,
