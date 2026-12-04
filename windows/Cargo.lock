@@ -242,6 +242,7 @@ dependencies = [
  "base64",
  "ed25519-dalek",
  "getrandom 0.4.3",
+ "quick-xml",
  "serde",
  "serde_json",
  "sha2",

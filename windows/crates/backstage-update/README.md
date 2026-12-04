@@ -6,18 +6,23 @@ architecture, SHA-256, and absolute staging path. Failures print a diagnostic
 and return a nonzero exit code.
 
 ```text
-backstage-update.exe <trusted-public-key> <bundle-dir> <staging-dir>
+backstage-update.exe stage <bundle-dir> <staging-dir>
+backstage-update.exe stage-fixture <test-public-key> <bundle-dir> <staging-dir>
 ```
 
-Provide a separately trusted Ed25519 public key as a file containing the
-standard padded Base64 encoding of its 32 raw bytes. Use a staging directory
-you control. The command creates the staged file without replacing any
-existing path. On macOS or Linux, append `x64` or `arm64` to select the
-target explicitly for fixture or package checks. On Windows the command
-selects the native architecture, including when it runs under emulation.
+The `stage` command uses the public Ed25519 key compiled from the Mac app's
+tracked `SUPublicEDKey` in `Tools/make-app.sh`. Cargo rebuilds the verifier if
+that script changes. `stage-fixture` accepts a local fixture key file with
+the standard padded Base64 encoding of its 32 raw bytes.
+
+Use a staging directory you control. The command creates the staged file
+without replacing any existing path. On macOS or Linux, append `x64` or
+`arm64` to either command. On Windows the command selects the native
+architecture, including when it runs under emulation.
 
 The bundle directory contains these files:
 
+- `appcast-windows.xml`, the local copy of the Windows RSS appcast.
 - `manifest.json`, the exact UTF-8 bytes that were signed.
 - `manifest.json.sig`, the standard padded Base64 encoding of the raw
   64-byte Ed25519 signature over `manifest.json`.
@@ -42,6 +47,12 @@ architecture. This example uses placeholders for the digest and signature.
 }
 ```
 
+The Windows appcast uses item-level `sparkle:version` and enclosure fields
+`sparkle:os`, `sparkle:edSignature`, and `length`. The verifier requires
+one enclosure matching the signed version, native architecture, installer
+signature and length. The appcast URL and installer arguments are ignored.
+See the [WinSparkle publishing guide](https://winsparkle.org/guides/publishing-updates/).
+
 The same key signs both files. The manifest is limited to 64 KiB and the
 installer to 128 MiB. The version must use three canonical decimal components
 from 0 through 65535 and must exceed the updater's compiled workspace version.
@@ -55,7 +66,6 @@ runs the executable against short-lived, locally generated signing keys and
 fixture bundles. Windows tests select the host's native architecture. On macOS
 and Linux the successful staging test covers both choices.
 
-The current command is an offline packaging and verification tool. Product
-updates still require a release-pinned public key, WinSparkle feed integration,
-and a verified installer handoff coordinated with daemon shutdown and driver
-replacement.
+The current commands consume downloaded files and stop at staging. Product
+updates still require WinSparkle runtime integration and a qualified installer
+handoff coordinated with daemon shutdown and driver replacement.

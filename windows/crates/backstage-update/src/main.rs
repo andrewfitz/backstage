@@ -11,15 +11,18 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+mod appcast;
+
+const RELEASE_PUBLIC_KEY: &str = env!("BACKSTAGE_SPARKLE_PUBLIC_KEY");
 const MAX_INSTALLER_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const MAX_KEY_OR_SIGNATURE_BYTES: u64 = 256;
 
+const COMMANDS: &str = "Usage:\n  backstage-update stage <bundle-dir> <staging-dir>\n  backstage-update stage-fixture <test-public-key> <bundle-dir> <staging-dir>";
 #[cfg(windows)]
-const USAGE: &str = "Usage: backstage-update <trusted-public-key> <bundle-dir> <staging-dir>";
+const PLATFORM_USAGE: &str = "";
 #[cfg(not(windows))]
-const USAGE: &str =
-    "Usage: backstage-update <trusted-public-key> <bundle-dir> <staging-dir> <x64|arm64>";
+const PLATFORM_USAGE: &str = "\nAppend x64 or arm64 to either command on this platform.";
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -76,30 +79,36 @@ fn main() -> ExitCode {
 
 fn run(args: Vec<OsString>) -> Result<()> {
     if args == ["--help"] {
-        println!("{USAGE}");
+        println!("{COMMANDS}{PLATFORM_USAGE}");
         return Ok(());
     }
-    let (key, bundle, stage, architecture) = match args.as_slice() {
-        #[cfg(windows)]
-        [key, bundle, stage] => (key, bundle, stage, native_architecture()?),
-        #[cfg(not(windows))]
-        [key, bundle, stage, architecture] => {
-            let architecture = match architecture.to_str() {
-                Some("x64") => Architecture::X64,
-                Some("arm64") => Architecture::Arm64,
-                _ => return Err(USAGE.into()),
-            };
-            (key, bundle, stage, architecture)
-        }
-        _ => return Err(USAGE.into()),
+    let usage = || format!("{COMMANDS}{PLATFORM_USAGE}");
+    let args = args.as_slice();
+    #[cfg(windows)]
+    let architecture = native_architecture()?;
+    #[cfg(not(windows))]
+    let (architecture, args) = match args.split_last() {
+        Some((architecture, args)) if architecture == "x64" => (Architecture::X64, args),
+        Some((architecture, args)) if architecture == "arm64" => (Architecture::Arm64, args),
+        _ => return Err(usage().into()),
     };
 
-    let staged = stage_update(
-        Path::new(key),
-        Path::new(bundle),
-        Path::new(stage),
-        architecture,
-    )?;
+    let (public_key, bundle, stage) = match args {
+        [command, bundle, stage] if command == "stage" => {
+            (RELEASE_PUBLIC_KEY.to_owned(), bundle, stage)
+        }
+        [command, key, bundle, stage] if command == "stage-fixture" => {
+            let bytes = read_bounded(Path::new(key), MAX_KEY_OR_SIGNATURE_BYTES)?;
+            (
+                std::str::from_utf8(&bytes)?.trim().to_owned(),
+                bundle,
+                stage,
+            )
+        }
+        _ => return Err(usage().into()),
+    };
+    let key = VerifyingKey::from_bytes(&decode_base64(&public_key)?)?;
+    let staged = stage_update(&key, Path::new(bundle), Path::new(stage), architecture)?;
     println!("{}", serde_json::to_string(&staged)?);
     Ok(())
 }
@@ -131,13 +140,11 @@ fn native_architecture() -> Result<Architecture> {
 }
 
 fn stage_update(
-    key_path: &Path,
+    key: &VerifyingKey,
     bundle: &Path,
     staging_dir: &Path,
     architecture: Architecture,
 ) -> Result<Staged> {
-    let key_bytes = read_bounded(key_path, MAX_KEY_OR_SIGNATURE_BYTES)?;
-    let key = VerifyingKey::from_bytes(&decode_base64(std::str::from_utf8(&key_bytes)?.trim())?)?;
     let manifest_bytes = read_bounded(&bundle.join("manifest.json"), MAX_MANIFEST_BYTES)?;
     let manifest_sig = read_bounded(
         &bundle.join("manifest.json.sig"),
@@ -180,6 +187,14 @@ fn stage_update(
     {
         return Err("manifest installer SHA-256 is invalid".into());
     }
+    let appcast_bytes = read_bounded(&bundle.join("appcast-windows.xml"), appcast::MAX_BYTES)?;
+    appcast::check(
+        &appcast_bytes,
+        &manifest.version,
+        architecture,
+        installer.size,
+        &installer.ed_signature,
+    )?;
     let name = format!("Backstage-{}-{architecture}.exe", manifest.version);
     let installer_bytes = read_bounded(&bundle.join(&name), installer.size)?;
     if installer_bytes.len() as u64 != installer.size {

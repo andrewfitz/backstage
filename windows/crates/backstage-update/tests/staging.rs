@@ -76,18 +76,41 @@ impl Bundle {
             STANDARD.encode(self.key.sign(&bytes).to_bytes()),
         )
         .unwrap();
+        fs::write(self.path("appcast-windows.xml"), self.appcast()).unwrap();
+    }
+
+    fn appcast(&self) -> String {
+        let mut feed = String::from(
+            r#"<rss version="2.0" xmlns:s="http://www.andymatuschak.org/xml-namespaces/sparkle"><channel>"#,
+        );
+        let version = self.manifest["version"].as_str().unwrap();
+        for entry in self.manifest["installers"].as_array().unwrap() {
+            let architecture = entry["architecture"].as_str().unwrap();
+            let length = entry["size"].as_u64().unwrap();
+            let signature = entry["ed_signature"].as_str().unwrap();
+            feed.push_str(&format!(
+                r#"<item><s:version>{version}</s:version><enclosure s:os="windows-{architecture}" s:edSignature="{signature}" length="{length}" url="https://example.invalid/ignored.exe" type="application/octet-stream" s:installerArguments="/APPFILES=1" /></item>"#,
+            ));
+        }
+        feed.push_str("</channel></rss>");
+        feed
     }
 
     fn run(&self) -> Output {
         self.run_for(architecture())
     }
 
-    fn run_for(&self, _architecture: &str) -> Output {
+    fn run_for(&self, architecture: &str) -> Output {
+        self.run_command("stage-fixture", architecture)
+    }
+
+    fn run_command(&self, mode: &str, _architecture: &str) -> Output {
         let mut command = Command::new(env!("CARGO_BIN_EXE_backstage-update"));
-        command
-            .arg(self.path("trusted-key.pub"))
-            .arg(self.root.path())
-            .arg(self.path("stage"));
+        command.arg(mode);
+        if mode == "stage-fixture" {
+            command.arg(self.path("trusted-key.pub"));
+        }
+        command.arg(self.root.path()).arg(self.path("stage"));
         #[cfg(not(windows))]
         command.arg(_architecture);
         command.output().unwrap()
@@ -294,4 +317,54 @@ fn refuses_installer_length_hash_and_signature_mismatch() {
     bundle.entry()["size"] = json!(129 * 1024 * 1024);
     bundle.sign_manifest();
     bundle.refused("size is out of range");
+}
+
+#[test]
+fn release_route_uses_the_tracked_sparkle_public_key() {
+    let script = include_str!("../../../../Tools/make-app.sh");
+    let key = env!("BACKSTAGE_SPARKLE_PUBLIC_KEY");
+    assert!(script.contains(&format!("<key>SUPublicEDKey</key><string>{key}</string>")));
+
+    let bundle = Bundle::new();
+    let result = bundle.run_command("stage", architecture());
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("manifest signature is invalid"));
+    assert_eq!(fs::read_dir(bundle.path("stage")).unwrap().count(), 0);
+}
+
+#[test]
+fn rejects_appcast_fields_that_disagree_with_the_signed_manifest() {
+    let mut bundle = Bundle::new();
+    let feed = bundle.appcast();
+    let appcast_path = bundle.path("appcast-windows.xml");
+
+    fs::write(&appcast_path, feed.replace(VERSION, "3.2.1")).unwrap();
+    bundle.refused("no enclosure for the signed version and architecture");
+    let native_platform = format!("windows-{}", architecture());
+    fs::write(&appcast_path, feed.replace(&native_platform, "macos")).unwrap();
+    bundle.refused("no enclosure for the signed version and architecture");
+
+    fs::write(
+        &appcast_path,
+        feed.replace("length=\"200\"", "length=\"201\""),
+    )
+    .unwrap();
+    bundle.refused("size or signature differs");
+    let signature = bundle.entry()["ed_signature"].as_str().unwrap();
+    fs::write(&appcast_path, feed.replace(signature, &"A".repeat(88))).unwrap();
+    bundle.refused("size or signature differs");
+
+    let item_start = feed.find("<item>").unwrap();
+    let item_end = feed.rfind("</item>").unwrap() + "</item>".len();
+    fs::write(
+        &appcast_path,
+        feed.replace(
+            "</channel>",
+            &format!("{}</channel>", &feed[item_start..item_end]),
+        ),
+    )
+    .unwrap();
+    bundle.refused("duplicate enclosures");
+    fs::write(&appcast_path, format!("<!DOCTYPE rss>{feed}")).unwrap();
+    bundle.refused("document types are unsupported");
 }
