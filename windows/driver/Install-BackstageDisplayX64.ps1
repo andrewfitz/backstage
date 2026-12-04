@@ -51,6 +51,37 @@ function Get-PlainItem([string]$Path) {
     return $item
 }
 
+function Assert-ProtectedMachineDirectory([IO.DirectoryInfo]$Directory) {
+    $parents = @([Environment]::GetFolderPath('ProgramFiles'), [Environment]::GetFolderPath('CommonApplicationData'))
+    if (-not $Directory.Parent -or $Directory.Parent.FullName -notin $parents) {
+        throw 'The machine state must be a direct child of native Program Files or ProgramData.'
+    }
+    $acl = Get-Acl -LiteralPath $Directory.FullName
+    $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
+    if (-not $descriptor.Owner -or $descriptor.Owner.Value -ne 'S-1-5-32-544' -or
+        -not ($descriptor.ControlFlags -band [Security.AccessControl.ControlFlags]::DiscretionaryAclProtected) -or
+        -not $descriptor.DiscretionaryAcl) {
+        throw 'Machine state requires Administrators ownership and a protected DACL.'
+    }
+    $expected = @{ 'S-1-5-18' = 0x1F01FF; 'S-1-5-32-544' = 0x1F01FF; 'S-1-5-32-545' = 0x1200A9 }
+    $seen = @{}
+    $inheritance = [Security.AccessControl.AceFlags]::ContainerInherit -bor [Security.AccessControl.AceFlags]::ObjectInherit
+    foreach ($ace in $descriptor.DiscretionaryAcl) {
+        if ($ace -isnot [Security.AccessControl.CommonAce] -or $ace.IsCallback -or
+            $ace.AceQualifier -ne [Security.AccessControl.AceQualifier]::AccessAllowed -or $ace.AceFlags -ne $inheritance) {
+            throw 'Unexpected machine-state access rule.'
+        }
+        $sid = $ace.SecurityIdentifier.Value
+        if (-not $expected.ContainsKey($sid) -or $seen.ContainsKey($sid) -or $ace.AccessMask -ne $expected[$sid]) {
+            throw 'Unexpected machine-state access rule.'
+        }
+        $seen[$sid] = $true
+    }
+    if (-not $seen.ContainsKey('S-1-5-18') -or -not $seen.ContainsKey('S-1-5-32-544')) {
+        throw 'Machine state requires inheritable full control for System and Administrators.'
+    }
+}
+
 function Assert-Pin([string]$Path, [string]$Hash) {
     if ($Hash -notmatch '^[a-fA-F0-9]{64}$' -or (Get-FileHash -LiteralPath $Path).Hash -ine $Hash) {
         throw "SHA-256 mismatch or missing pin for $Path."
@@ -156,6 +187,7 @@ function Undo-LocalInstall {
 
 $machineItem = Get-PlainItem $MachineDirectory
 if ($machineItem -isnot [IO.DirectoryInfo]) { throw 'Expected an installer-owned protected machine directory.' }
+Assert-ProtectedMachineDirectory $machineItem
 $machine = $machineItem.FullName
 $bridgePath = (Get-PlainItem $Bridge).FullName
 Assert-Pin $bridgePath $BridgeSha256
@@ -251,7 +283,7 @@ try {
         try {
             $keyOptions = @{
                 Type = 'CodeSigningCert'; Subject = $state.subject; CertStoreLocation = 'Cert:\CurrentUser\My'
-                KeyExportPolicy = 'NonExportable'; KeyAlgorithm = 'RSA'; HashAlgorithm = 'SHA256'; NotAfter = (Get-Date).AddYears(1)
+                KeyExportPolicy = 'NonExportable'; KeyAlgorithm = 'RSA'; HashAlgorithm = 'SHA256'; NotAfter = [DateTime]::UtcNow.AddDays(1)
             }
             $key = New-SelfSignedCertificate @keyOptions
             $state.thumbprint = $key.Thumbprint
