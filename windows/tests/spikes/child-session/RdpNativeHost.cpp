@@ -3,6 +3,9 @@
 #include <ocidl.h>
 #include <olectl.h>
 #include <wtsapi32.h>
+#ifdef BACKSTAGE_E5_DIAGNOSTIC_CLOAKED
+#include <dwmapi.h>
+#endif
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -75,6 +78,30 @@ HRESULT step(const char* name, Action action, bool cleanup = false) {
 }
 
 using rdp_diagnostics::ComPtr;
+
+#ifdef BACKSTAGE_E5_DIAGNOSTIC_CLOAKED
+constexpr bool cloak_verified(DWORD reasons, bool minimized, bool visibleStyle, bool shown) {
+    return (reasons & DWM_CLOAKED_APP) != 0 && !minimized && visibleStyle == shown;
+}
+
+static_assert(cloak_verified(DWM_CLOAKED_APP, false, true, true));
+static_assert(cloak_verified(DWM_CLOAKED_APP, false, false, false));
+static_assert(!cloak_verified(DWM_CLOAKED_SHELL, false, true, true));
+static_assert(!cloak_verified(DWM_CLOAKED_APP, true, true, true));
+static_assert(!cloak_verified(DWM_CLOAKED_APP, false, false, true));
+
+HRESULT verify_cloak(HWND window, bool shown, bool report) {
+    DWORD reasons = 0;
+    const HRESULT hr = DwmGetWindowAttribute(window, DWMWA_CLOAKED, &reasons, sizeof(reasons));
+    if (FAILED(hr)) return hr;
+    const bool minimized = IsIconic(window) != FALSE;
+    const bool visibleStyle = IsWindowVisible(window) != FALSE;
+    if (report)
+        std::printf("{\"event\":\"native_cloak_state\",\"reasons\":%lu,\"minimized\":%s,\"visible_style\":%s}\n",
+                    static_cast<unsigned long>(reasons), minimized ? "true" : "false", visibleStyle ? "true" : "false");
+    return cloak_verified(reasons, minimized, visibleStyle, shown) ? S_OK : E_UNEXPECTED;
+}
+#endif
 
 // The diagnostic supplies a fixed, windowed OLE site and the user-mode ambient property.
 class Site final : public IOleClientSite, public IOleInPlaceSite, public IOleInPlaceFrame, public IDispatch {
@@ -579,11 +606,22 @@ bool wait_for_connection(HWND window, IDispatch* client, const RdpEvents& events
     bool wasConnected = false;
     bool reportedLogin = false;
     while (GetTickCount64() < deadline && pump(window) && !events.failed) {
+#ifdef BACKSTAGE_E5_DIAGNOSTIC_CLOAKED
+        const HRESULT cloaked = verify_cloak(window, true, false);
+        if (FAILED(cloaked)) {
+            std::printf("{\"event\":\"error\",\"stage\":\"native_cloak_lost\",\"hresult\":\"0x%08lX\"}\n",
+                        static_cast<unsigned long>(cloaked));
+            return false;
+        }
+#endif
         Value connection;
         HRESULT hr = invoke(client, L"Connected", DISPATCH_PROPERTYGET, &connection.data);
         if (FAILED(hr) || connection.data.vt != VT_I2) return false;
         const bool connected = connection.data.iVal == 1;
         if (connected && events.loggedOn && !reportedLogin) {
+#ifdef BACKSTAGE_E5_DIAGNOSTIC_CLOAKED
+            if (FAILED(step("native_cloak_at_login", [&] { return verify_cloak(window, true, true); }))) return false;
+#endif
             if (!checkpoint("native_login_live", 35000) || (limitedViewer && !limitedChannel.report('L'))) return false;
             reportedLogin = true;
         } else if (connected && !wasConnected) {
@@ -592,6 +630,11 @@ bool wait_for_connection(HWND window, IDispatch* client, const RdpEvents& events
         if (wasConnected && !connected) return false;
         wasConnected = connected;
         const int command = read_command();
+#ifdef BACKSTAGE_E5_DIAGNOSTIC_CLOAKED
+        if (command == 'D' &&
+            FAILED(step("native_cloak_at_owned_child_release", [&] { return verify_cloak(window, true, true); })))
+            return false;
+#endif
         if (command != 0)
             return command == 'D' && connected && events.loggedOn && !events.failed;
     }
@@ -637,6 +680,10 @@ bool read_or_connect(HWND window, HWND child, IOleObject* control) {
     bool passed = false;
     if (!wait_for_grant(window)) {
         std::puts("{\"event\":\"error\",\"stage\":\"native_connect_authorization_missing\"}");
+#ifdef BACKSTAGE_E5_DIAGNOSTIC_CLOAKED
+    } else if (FAILED(step("native_cloak_before_connect", [&] { return verify_cloak(window, true, true); }))) {
+        std::puts("{\"event\":\"error\",\"stage\":\"native_cloak_unverified\"}");
+#endif
     } else if (!verify_preconnect(window, child, client.get()) || !supervisor_present()) {
         std::puts("{\"event\":\"error\",\"stage\":\"native_connect_readback_unverified\"}");
     } else {
@@ -801,9 +848,25 @@ int main(int argc, char** argv) {
                                  WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
                                  CW_USEDEFAULT, CW_USEDEFAULT, 660, 520, nullptr, nullptr, module, nullptr);
     }
+#ifdef BACKSTAGE_E5_DIAGNOSTIC_CLOAKED
+    if (window) {
+        if (FAILED(step("native_apply_cloak", [&] {
+                const BOOL requested = TRUE;
+                const HRESULT hr = DwmSetWindowAttribute(window, DWMWA_CLOAK, &requested, sizeof(requested));
+                return FAILED(hr) ? hr : verify_cloak(window, false, true);
+            }))) {
+            DestroyWindow(window);
+            window = nullptr;
+        }
+    }
+#endif
     if (window) {
         ShowWindow(window, SW_SHOWNOACTIVATE);
-        if (checkpoint("message_loop") && PostMessageW(window, runProbe, 0, 0)) {
+        if (
+#ifdef BACKSTAGE_E5_DIAGNOSTIC_CLOAKED
+            SUCCEEDED(step("native_verify_shown_cloak", [&] { return verify_cloak(window, true, true); })) &&
+#endif
+            checkpoint("message_loop") && PostMessageW(window, runProbe, 0, 0)) {
             MSG message{};
             while (GetMessageW(&message, nullptr, 0, 0) > 0) {
                 TranslateMessage(&message);

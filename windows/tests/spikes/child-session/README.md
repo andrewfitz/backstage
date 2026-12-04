@@ -170,6 +170,15 @@ The ordinary build keeps the temporary-enable scheduled-worker route.
 
 ### Limited Interactive connection experiment
 
+For the separate DWM-cloaked class 11 trial, build `RdpNativeHost.cpp` with
+`/DBACKSTAGE_E5_DIAGNOSTIC_CLOAKED` and add `dwmapi.lib` to the link command.
+Use this viewer's own digest in the existing protected fresh-sign-in route.
+`native_cloak_state` reports app cloak flags, the window's visible style, and
+minimized status. Require successful cloak checks at the first show, immediately
+before connection, at login and at owned-child release. A successful trial
+provides a cloaked child connection. E5's frame test also needs a child-side
+paint fixture and matched capture from the viewer while it is cloaked.
+
 Install `Invoke-LinkedChildSessionProbe.ps1` and the same-architecture prebuilt `ChildSessionProbe.exe` and `RdpNativeHost.exe` under `%ProgramFiles%\BackstageTests\E0ChildSession` in the dedicated guest. Use administrators or system ownership and write access for the kit, with read and execute access for the console account. Run the protected launcher from an existing elevated console for the signed-in user. Supply separate SHA-256 digests from the external trusted build. The launcher checks ownership, checks both digests, and holds both binaries open without write or delete sharing before invoking the supervisor. The supervisor independently repeats the checks before launching the viewer.
 
 ```powershell
