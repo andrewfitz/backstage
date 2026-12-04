@@ -28,12 +28,19 @@ use windows::{
     core::{BSTR, HRESULT, Interface},
 };
 use windows_sys::Win32::{
-    Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS},
-    Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT},
+    Foundation::{
+        CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_KEY_DELETED, ERROR_MORE_DATA,
+        ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, ERROR_TRANSACTION_ALREADY_ABORTED,
+        ERROR_TRANSACTION_NOT_ACTIVE, ERROR_TRANSACTIONAL_CONFLICT, HANDLE, INVALID_HANDLE_VALUE,
+    },
+    Storage::FileSystem::{
+        CommitTransaction, CreateTransaction, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_OPEN_REPARSE_POINT,
+    },
     System::{
         Registry::{
             HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RegCloseKey,
-            RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+            RegDeleteValueW, RegOpenKeyExW, RegOpenKeyTransactedW, RegQueryValueExW,
         },
         RemoteDesktop::ProcessIdToSessionId,
     },
@@ -197,34 +204,137 @@ impl Drop for RunKey {
     }
 }
 
-fn remove_owned_run_entry(tray: &Path) -> CliResult<bool> {
+struct RunTransaction(HANDLE);
+
+impl Drop for RunTransaction {
+    fn drop(&mut self) {
+        // Closing an uncommitted transaction rolls back the staged deletion.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+fn remove_owned_run_entry(tray: &Path) -> io::Result<bool> {
     let path: Vec<_> = r"Software\Microsoft\Windows\CurrentVersion\Run"
         .encode_utf16()
         .chain([0])
         .collect();
     let name: Vec<_> = "Backstage".encode_utf16().chain([0]).collect();
+    let expected: Vec<_> = [u16::from(b'"')]
+        .into_iter()
+        .chain(tray.as_os_str().encode_wide())
+        .chain([u16::from(b'"'), 0])
+        .collect();
+    compare_delete_run_entry(&path, &name, &expected)
+}
+
+fn compare_delete_run_entry(path: &[u16], name: &[u16], expected: &[u16]) -> io::Result<bool> {
     let mut key = null_mut();
     let status = unsafe {
         RegOpenKeyExW(
             HKEY_CURRENT_USER,
             path.as_ptr(),
             0,
-            KEY_QUERY_VALUE | KEY_SET_VALUE,
+            KEY_QUERY_VALUE,
             &mut key,
         )
     };
-    if status == ERROR_FILE_NOT_FOUND {
+    if matches!(status, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) {
         return Ok(false);
     }
-    if status != ERROR_SUCCESS {
-        return Err(io::Error::from_raw_os_error(status as i32).into());
-    }
+    run_registry_status(status)?;
     let key = RunKey(key);
-    let expected: Vec<_> = [u16::from(b'"')]
-        .into_iter()
-        .chain(tray.as_os_str().encode_wide())
-        .chain([u16::from(b'"'), 0])
-        .collect();
+    let Some(original) = read_owned_run_entry(&key, name, expected)? else {
+        return Ok(false);
+    };
+    delete_run_entry_if_unchanged(&key, path, name, &original)?;
+    Ok(true)
+}
+
+fn delete_run_entry_if_unchanged(
+    key: &RunKey,
+    path: &[u16],
+    name: &[u16],
+    original: &[u16],
+) -> io::Result<()> {
+    let handle = unsafe { CreateTransaction(null_mut(), null_mut(), 0, 0, 0, 5_000, null()) };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(run_transaction_error(io::Error::last_os_error()));
+    }
+    let transaction = RunTransaction(handle);
+    let mut write_key = null_mut();
+    let status = unsafe {
+        RegOpenKeyTransactedW(
+            HKEY_CURRENT_USER,
+            path.as_ptr(),
+            0,
+            KEY_SET_VALUE,
+            &mut write_key,
+            transaction.0,
+            null(),
+        )
+    };
+    if matches!(status, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) {
+        return Err(run_entry_conflict());
+    }
+    run_registry_status(status)?;
+    let write_key = RunKey(write_key);
+    let status = unsafe { RegDeleteValueW(write_key.0, name.as_ptr()) };
+    if matches!(status, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) {
+        return Err(run_entry_conflict());
+    }
+    run_registry_status(status)?;
+
+    // TxR is read-committed. Validate the original bytes through the ordinary
+    // handle after staging the deletion, while the staged write is still
+    // private and a competing write would conflict with the transaction.
+    if read_owned_run_entry(key, name, original)?.as_deref() != Some(original) {
+        return Err(run_entry_conflict());
+    }
+
+    drop(write_key);
+    if unsafe { CommitTransaction(transaction.0) } == 0 {
+        let error = io::Error::last_os_error();
+        return Err(run_transaction_error(error));
+    }
+    Ok(())
+}
+
+fn run_entry_conflict() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "the invoking user's Backstage Run entry changed during cleanup. Retry profile cleanup",
+    )
+}
+
+fn run_registry_status(status: u32) -> io::Result<()> {
+    match status {
+        ERROR_SUCCESS => Ok(()),
+        code => Err(run_transaction_error(io::Error::from_raw_os_error(
+            code as i32,
+        ))),
+    }
+}
+
+fn run_transaction_error(error: io::Error) -> io::Error {
+    match error.raw_os_error().map(|code| code as u32) {
+        Some(
+            ERROR_TRANSACTIONAL_CONFLICT
+            | ERROR_TRANSACTION_ALREADY_ABORTED
+            | ERROR_TRANSACTION_NOT_ACTIVE
+            | ERROR_KEY_DELETED,
+        ) => io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!("Backstage Run entry transaction failed. Retry profile cleanup ({error})"),
+        ),
+        _ => error,
+    }
+}
+
+fn read_owned_run_entry(
+    key: &RunKey,
+    name: &[u16],
+    expected: &[u16],
+) -> io::Result<Option<Vec<u16>>> {
     let mut actual = vec![0u16; expected.len()];
     let mut length = size_of_val(actual.as_slice()) as u32;
     let mut kind = 0;
@@ -239,22 +349,10 @@ fn remove_owned_run_entry(tray: &Path) -> CliResult<bool> {
         )
     };
     if matches!(status, ERROR_FILE_NOT_FOUND | ERROR_MORE_DATA) {
-        return Ok(false);
+        return Ok(None);
     }
-    if status != ERROR_SUCCESS {
-        return Err(io::Error::from_raw_os_error(status as i32).into());
-    }
-    if !matches_run_entry(kind, length as usize, &actual, &expected) {
-        return Ok(false);
-    }
-    let status = unsafe { RegDeleteValueW(key.0, name.as_ptr()) };
-    if status == ERROR_FILE_NOT_FOUND {
-        return Ok(false);
-    }
-    if status != ERROR_SUCCESS {
-        return Err(io::Error::from_raw_os_error(status as i32).into());
-    }
-    Ok(true)
+    run_registry_status(status)?;
+    Ok(matches_run_entry(kind, length as usize, &actual, expected).then_some(actual))
 }
 
 fn matches_run_entry(kind: u32, length: usize, actual: &[u16], expected: &[u16]) -> bool {
@@ -269,6 +367,98 @@ fn matches_run_entry(kind: u32, length: usize, actual: &[u16], expected: &[u16])
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use windows_sys::Win32::System::Registry::{
+        REG_CREATED_NEW_KEY, REG_OPTION_NON_VOLATILE, RegCreateKeyExW, RegDeleteKeyW,
+        RegSetValueExW,
+    };
+
+    struct TestRunKey {
+        key: RunKey,
+        path: Vec<u16>,
+    }
+
+    impl TestRunKey {
+        fn create() -> io::Result<Self> {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path: Vec<_> = format!(
+                r"Software\BackstageRunCleanupTest-{}-{stamp}",
+                process::id()
+            )
+            .encode_utf16()
+            .chain([0])
+            .collect();
+            let mut key = null_mut();
+            let mut disposition = 0;
+            run_registry_status(unsafe {
+                RegCreateKeyExW(
+                    HKEY_CURRENT_USER,
+                    path.as_ptr(),
+                    0,
+                    null(),
+                    REG_OPTION_NON_VOLATILE,
+                    KEY_QUERY_VALUE | KEY_SET_VALUE,
+                    null(),
+                    &mut key,
+                    &mut disposition,
+                )
+            })?;
+            let key = RunKey(key);
+            assert_eq!(disposition, REG_CREATED_NEW_KEY);
+            Ok(Self { key, path })
+        }
+
+        fn write(&self, name: &[u16], data: &[u16]) -> io::Result<()> {
+            run_registry_status(unsafe {
+                RegSetValueExW(
+                    self.key.0,
+                    name.as_ptr(),
+                    0,
+                    REG_SZ,
+                    data.as_ptr().cast(),
+                    size_of_val(data) as u32,
+                )
+            })
+        }
+    }
+
+    impl Drop for TestRunKey {
+        fn drop(&mut self) {
+            unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, self.path.as_ptr()) };
+        }
+    }
+
+    #[test]
+    fn run_entry_delete_preserves_an_intervening_edit() -> io::Result<()> {
+        let fixture = TestRunKey::create()?;
+        let name: Vec<_> = "Backstage\0".encode_utf16().collect();
+        let expected: Vec<_> = "\"C:\\Backstage\\backstage-tray.exe\"\0"
+            .encode_utf16()
+            .collect();
+        let replacement: Vec<_> = "\"C:\\Backstage\\user-replace00.exe\"\0"
+            .encode_utf16()
+            .collect();
+
+        fixture.write(&name, &expected)?;
+        let original = read_owned_run_entry(&fixture.key, &name, &expected)?.unwrap();
+        fixture.write(&name, &replacement)?;
+        let error = delete_run_entry_if_unchanged(&fixture.key, &fixture.path, &name, &original)
+            .expect_err("cleanup must refuse a stale Run entry");
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(
+            read_owned_run_entry(&fixture.key, &name, &replacement)?,
+            Some(replacement),
+        );
+        assert!(!compare_delete_run_entry(&fixture.path, &name, &expected)?);
+
+        fixture.write(&name, &expected)?;
+        assert!(compare_delete_run_entry(&fixture.path, &name, &expected)?);
+        assert!(!compare_delete_run_entry(&fixture.path, &name, &expected)?);
+        Ok(())
+    }
 
     #[test]
     fn matches_only_the_exact_owned_reg_sz() {
