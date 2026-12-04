@@ -45,17 +45,17 @@ fn owned_by(control: &IAudioSessionControl2, target: u32) -> bool {
     status.0 == 0 && process == target
 }
 
-fn read_owned_string(value: PWSTR) -> Result<String> {
+fn read_owned_string(value: PWSTR) -> windows::core::Result<String> {
     let string = unsafe { value.to_string() };
     unsafe { CoTaskMemFree(Some(value.0.cast())) };
-    Ok(string?)
+    string.map_err(Into::into)
 }
 
 #[implement(IAudioSessionNotification)]
 struct Notification {
     target: u32,
     index: usize,
-    sender: Sender<(usize, i64)>,
+    sender: Sender<SessionNotice>,
 }
 
 impl IAudioSessionNotification_Impl for Notification_Impl {
@@ -63,7 +63,12 @@ impl IAudioSessionNotification_Impl for Notification_Impl {
         let tick = qpc()?;
         let control = session.ok()?.cast::<IAudioSessionControl2>()?;
         if owned_by(&control, self.target) {
-            let _ = self.sender.send((self.index, tick));
+            let instance = read_owned_string(unsafe { control.GetSessionInstanceIdentifier()? })?;
+            let _ = self.sender.send(SessionNotice {
+                endpoint_index: self.index,
+                tick,
+                instance,
+            });
         }
         Ok(())
     }
@@ -80,9 +85,15 @@ impl Drop for Registration {
     }
 }
 
+pub struct SessionNotice {
+    pub endpoint_index: usize,
+    pub tick: i64,
+    pub instance: String,
+}
+
 pub struct Notifications {
     _registrations: Vec<Registration>,
-    pub receiver: Receiver<(usize, i64)>,
+    pub receiver: Receiver<SessionNotice>,
 }
 
 struct Endpoint {

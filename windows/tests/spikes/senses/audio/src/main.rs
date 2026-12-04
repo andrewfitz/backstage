@@ -262,6 +262,7 @@ impl Recording {
                     "error":error.to_string(), "qpc_frequency":frequency, "packet_records":self.trace.packets,
                     "first_fault":self.trace.first_fault, "native_summary":self.trace.summary,
                     "causal_fault":self.trace.causal.as_ref().and_then(|trace| trace.fault),
+                    "causal_coverage_break":self.trace.causal.as_ref().and_then(|trace| trace.coverage_break.as_ref()),
                     "recorder_done":self.trace.done,
                     "recorder_exit":joined.as_ref().ok().and_then(|exit| exit.code()),
                     "drain_error":joined.err().map(|error| error.to_string()),
@@ -304,6 +305,7 @@ impl Recording {
                 "recorder_exit":exit.code(), "recorder_done":trace.done, "packet_records":trace.packets,
                 "native_summary":trace.summary, "native_clock_fault":trace.first_fault,
                 "nonmonotonic_packet_records":trace.nonmonotonic_packets, "causal_fault":causal.fault,
+                "causal_coverage_break":causal.coverage_break,
                 "marker_writer_error":post_requested.as_ref().and_then(|result| result.as_ref().err()).map(ToString::to_string),
                 "witness":witness}),
             )?;
@@ -575,12 +577,19 @@ fn run(mode: &str, endpoint: &str, output: PathBuf) -> Result<()> {
     let approved = first.prepare(qpc_frequency)?;
     sessions.require_sole_endpoint(endpoint)?;
     let tone = play(pid, &first.name, qpc_frequency, approved)?;
-    let (endpoint_index, notification_qpc) =
-        notices.receiver.recv_timeout(Duration::from_secs(2))?;
+    let notice = notices.receiver.recv_timeout(Duration::from_secs(2))?;
+    let endpoint_index = notice.endpoint_index;
+    let notification_qpc = notice.tick;
     let session = sessions.await_owned(pid)?;
+    if endpoint_index != session.index
+        || notice.instance.is_empty()
+        || notice.instance != session.instance
+    {
+        return Err("session notification did not identify the exact fixture session".into());
+    }
     let original_mute = session.muted()?;
     let original_volume = session.volume()?;
-    if endpoint_index != session.index || original_mute || original_volume < 0.1 {
+    if original_mute || original_volume < 0.1 {
         return Err("unexpected audio route or inaudible pre-existing fixture baseline".into());
     }
 
@@ -588,25 +597,32 @@ fn run(mode: &str, endpoint: &str, output: PathBuf) -> Result<()> {
     // enumeration changes. The scope guard also restores settings after a failed phase.
     let mut restore = sessions::Restore::new(&sessions, &session, original_mute, original_volume);
     let journal = output.join("mute-journal.json");
-    if race {
+    let mute_bracket = if race {
         Journal::write(&journal, &session, pid, original_mute)?;
         restore.mute_written = true;
+        let before = qpc()?;
         session.set_mute(true)?;
-    }
-    let mute_qpc = if race { Some(qpc()?) } else { None };
-    if race && !session.muted()? {
-        return Err("session mute did not read back during the first-tone race".into());
-    }
-    if let Some(mute) = mute_qpc {
+        let after = qpc()?;
+        if !session.muted()? {
+            return Err("session mute did not read back during the first-tone race".into());
+        }
+        let readback = qpc()?;
         emit(
             json!({"event":"race_mute_observed","recording":first.name,"fixture_pid":pid,
-            "session_notification_qpc":notification_qpc,"mute_qpc":mute,"mute_readback":true}),
+            "session_notification_qpc":notification_qpc,"mute_qpc":after,
+            "mute_call_qpc":[before, after],"mute_readback_qpc":readback,"mute_readback":true}),
         )?;
-    }
+        Some([before, after])
+    } else {
+        None
+    };
+    let mute_qpc = mute_bracket.map(|[_, after]| after);
     let interval = tone.finish()?;
     let command_qpc = interval.dispatch_qpc;
     let completed_qpc = interval.completed_qpc;
-    if notification_qpc < command_qpc || mute_qpc.is_some_and(|mute| mute < notification_qpc) {
+    if notification_qpc < command_qpc
+        || mute_bracket.is_some_and(|[before, after]| before < notification_qpc || after < before)
+    {
         return Err("first-tone command, notification and mute were not observed in order".into());
     }
     if mute_qpc.is_some_and(|mute| mute >= completed_qpc) {
@@ -615,7 +631,7 @@ fn run(mode: &str, endpoint: &str, output: PathBuf) -> Result<()> {
     let first_detections = first.finish(command_qpc, completed_qpc, qpc_frequency);
     // The fixture's renderer and the endpoint capture observe different
     // streams. Keep their outcomes distinct if endpoint coverage is refused.
-    let tap_result = mute_qpc
+    let tap_result = mute_bracket
         .filter(|_| tap)
         .map(|mute| render_tap::report(&tap_path, command_qpc, completed_qpc, mute, qpc_frequency))
         .transpose();

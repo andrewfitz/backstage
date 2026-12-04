@@ -99,21 +99,41 @@ impl ClockInterval {
         }
     }
 
-    fn mute_delay_ms(&self, mute: i64, start: i64, frequency: i64) -> Option<[f64; 2]> {
+    fn mute_delay_ms(&self, mute: [i64; 2], start: i64, frequency: i64) -> Option<[f64; 2]> {
         let [zero, progressed] = [self.zero?, self.progressed?];
-        if self.invalid || zero >= progressed || start <= 0 || frequency <= 0 {
+        let [mute_before, mute_after] = mute;
+        if self.invalid
+            || zero >= progressed
+            || start <= 0
+            || frequency <= 0
+            || mute_before <= 0
+            || mute_after < mute_before
+        {
             return None;
         }
         // A zero position can also refer to the first frame. Start provides
         // the conservative lower bound for when its playback could begin.
-        let lower = start as f64 / frequency as f64;
-        let upper = progressed.saturating_add(1) as f64 / TICKS_PER_SECOND as f64;
-        let mute = mute as f64 / frequency as f64;
-        (upper >= lower).then_some([1000.0 * (mute - upper), 1000.0 * (mute - lower)])
+        let ticks = i128::from(TICKS_PER_SECOND);
+        let frequency = i128::from(frequency);
+        let lower = i128::from(start) * ticks;
+        let upper = (i128::from(progressed) + 1) * frequency;
+        let to_ms = |delta| 1000.0 * delta as f64 / (frequency * ticks) as f64;
+        (upper >= lower).then(|| {
+            [
+                to_ms(i128::from(mute_before) * ticks - upper),
+                to_ms(i128::from(mute_after) * ticks - lower),
+            ]
+        })
     }
 }
 
-pub fn report(path: &Path, dispatch: i64, completed: i64, mute: i64, frequency: i64) -> Result<()> {
+pub fn report(
+    path: &Path,
+    dispatch: i64,
+    completed: i64,
+    mute: [i64; 2],
+    frequency: i64,
+) -> Result<()> {
     if fs::metadata(path)?.len() > 256 * 1024 {
         return Err("fixture render tap evidence exceeded its size bound".into());
     }
@@ -195,7 +215,7 @@ pub fn report(path: &Path, dispatch: i64, completed: i64, mute: i64, frequency: 
     emit(
         json!({"event":"experimental_fixture_render_tap","frames_submitted":frames_submitted,
         "sample_rate":rate,"first_nonzero_frame":0,"render_buffer_peak":maximum,
-        "mute_qpc":mute,"unusable_clock_observations":clock.unusable,
+        "mute_qpc":mute[1],"mute_call_qpc":mute,"unusable_clock_observations":clock.unusable,
         "first_render_to_mute_ms_bounds":interval}),
     )
 }
@@ -223,9 +243,9 @@ mod tests {
         clock.observe(observation(0, 1_050_000, 1_050_000), FREQUENCY);
         clock.observe(observation(480, 1_150_000, 1_150_000), FREQUENCY);
         let bounds = clock
-            .mute_delay_ms(1_100_000, 1_000_000, FREQUENCY)
+            .mute_delay_ms([1_090_000, 1_100_000], 1_000_000, FREQUENCY)
             .unwrap();
-        assert!((bounds[0] + 5.0001).abs() < 0.000001);
+        assert!((bounds[0] + 6.0001).abs() < 0.000001);
         assert!((bounds[1] - 10.0).abs() < 0.000001);
     }
 
@@ -236,7 +256,7 @@ mod tests {
         clock.observe(observation(480, 1_150_000, 1_150_000), FREQUENCY);
         assert!(
             clock
-                .mute_delay_ms(1_100_000, 1_000_000, FREQUENCY)
+                .mute_delay_ms([1_090_000, 1_100_000], 1_000_000, FREQUENCY)
                 .is_none()
         );
         clock.observe(observation(0, 1_200_000, 1_200_000), FREQUENCY);

@@ -25,6 +25,15 @@ pub struct Witness {
     pub tone_windows: u64,
 }
 
+#[derive(Serialize)]
+pub struct CoverageBreak {
+    expected_frame: u64,
+    reported_frame: u64,
+    flags: u32,
+    dequeue_qpc_before: i64,
+    dequeue_qpc_after: i64,
+}
+
 enum Phase {
     Pre,
     Between,
@@ -35,6 +44,7 @@ enum Phase {
 pub struct CausalTrace {
     phase: Phase,
     pub fault: Option<&'static str>,
+    pub coverage_break: Option<CoverageBreak>,
     pub pre_end: u64,
     pub pre_dequeue_before: i64,
     post_first: u64,
@@ -62,6 +72,7 @@ impl Default for CausalTrace {
         Self {
             phase: Phase::Pre,
             fault: None,
+            coverage_break: None,
             pre_end: 0,
             pre_dequeue_before: 0,
             post_first: 0,
@@ -128,6 +139,13 @@ impl CausalTrace {
             if !matches!(self.phase, Phase::Complete)
                 || self.next_packet.saturating_sub(self.next_window) >= u64::from(rate / 50)
             {
+                self.coverage_break.get_or_insert(CoverageBreak {
+                    expected_frame: self.next_packet,
+                    reported_frame: position,
+                    flags,
+                    dequeue_qpc_before: before,
+                    dequeue_qpc_after: after,
+                });
                 self.reject("invalid_causal_packet");
                 return;
             }
