@@ -9,6 +9,8 @@
 
 #include "E5ChildPaintProtocol.h"
 #ifdef BACKSTAGE_E5_CHILD_RENDEZVOUS
+#include <aclapi.h>
+#include <shlobj.h>
 #include <iterator>
 #include "E5ChildInvitation.h"
 #include "LimitedViewerChannel.h"
@@ -162,41 +164,132 @@ bool authenticated_parent(HANDLE pipe, HANDLE parent, const std::wstring& kit, c
                     reinterpret_cast<const TOKEN_USER*>(parentUser.data())->User.Sid) != FALSE;
 }
 
+
+bool non_console() {
+    DWORD session = 0;
+    const DWORD console = WTSGetActiveConsoleSessionId();
+    return console != 0 && console != static_cast<DWORD>(-1) &&
+           ProcessIdToSessionId(GetCurrentProcessId(), &session) && session != 0 && session != console;
+}
+
+bool protected_record(HANDLE file, const std::wstring& path) {
+    const std::wstring absolute = L"\\\\?\\" + path;
+    wchar_t actual[MAX_PATH]{};
+    const DWORD length = GetFinalPathNameByHandleW(file, actual, static_cast<DWORD>(std::size(actual)),
+                                                    FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (length == 0 || length >= std::size(actual) || _wcsicmp(actual, absolute.c_str()) != 0)
+        return false;
+
+    PSID owner = nullptr;
+    PACL dacl = nullptr;
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    const DWORD status = GetSecurityInfo(file, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                                         &owner, nullptr, &dacl, nullptr, &descriptor);
+    const auto trusted = [](PSID sid) {
+        return IsWellKnownSid(sid, WinBuiltinAdministratorsSid) || IsWellKnownSid(sid, WinLocalSystemSid);
+    };
+    bool verified = status == ERROR_SUCCESS && owner && dacl && trusted(owner);
+    constexpr DWORD writes = FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES |
+                             DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
+    if (verified) {
+        for (DWORD i = 0; i < dacl->AceCount; ++i) {
+            void* raw = nullptr;
+            if (!GetAce(dacl, i, &raw)) { verified = false; break; }
+            const auto* header = static_cast<const ACE_HEADER*>(raw);
+            if (header->AceType != ACCESS_ALLOWED_ACE_TYPE) { verified = false; break; }
+            const auto* allowed = static_cast<const ACCESS_ALLOWED_ACE*>(raw);
+            PSID sid = const_cast<DWORD*>(&allowed->SidStart);
+            if (!IsValidSid(sid) || ((allowed->Mask & writes) != 0 && !trusted(sid))) {
+                verified = false;
+                break;
+            }
+        }
+    }
+    if (descriptor) LocalFree(descriptor);
+    return verified;
+}
+
+e5_invitation::ReadResult open_failure() {
+    const DWORD error = GetLastError();
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND
+        ? e5_invitation::ReadResult::missing : e5_invitation::ReadResult::refused;
+}
+
+e5_invitation::ReadResult read_invitation(const std::array<std::wstring, 5>& directories, const char* runId, const char* nonce,
+                                          e5_invitation::Invitation& record) {
+    using e5_invitation::ReadResult;
+    std::array<limited_viewer::Handle, 5> parents;
+    for (std::size_t i = 0; i < directories.size(); ++i) {
+        parents[i].value = CreateFileW(directories[i].c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                       nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (parents[i].value == INVALID_HANDLE_VALUE) return open_failure();
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (!GetFileInformationByHandle(parents[i].value, &info) ||
+            (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != FILE_ATTRIBUTE_DIRECTORY)
+            return ReadResult::refused;
+    }
+    const std::wstring path = directories.back() + L"\\paint-pending.txt";
+    limited_viewer::Handle file;
+    file.value = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
+                             OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file.value == INVALID_HANDLE_VALUE) return open_failure();
+    LARGE_INTEGER size{};
+    BY_HANDLE_FILE_INFORMATION info{};
+    char bytes[e5_invitation::maxWireBytes];
+    DWORD read = 0;
+    if (!GetFileInformationByHandle(file.value, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0 ||
+        !protected_record(file.value, path) || !GetFileSizeEx(file.value, &size) || size.QuadPart <= 0 ||
+        size.QuadPart > static_cast<LONGLONG>(sizeof(bytes)) ||
+        !ReadFile(file.value, bytes, static_cast<DWORD>(size.QuadPart), &read, nullptr) ||
+        read != static_cast<DWORD>(size.QuadPart))
+        return ReadResult::refused;
+    const std::string_view wire(bytes, read);
+    const bool parsed = nonce ? e5_invitation::parse(wire, runId, nonce, record)
+                              : e5_invitation::parse(wire, runId, record);
+    return parsed ? ReadResult::verified : ReadResult::refused;
+}
+
 bool accept_invitation(const char* runId, const char* nonce, limited_viewer::Handle& pipe,
-                       DWORD& session, LONGLONG& logon) {
-    if (!e5_paint::valid_nonce(runId) || !e5_paint::valid_nonce(nonce)) return false;
+                       DWORD& session, LONGLONG& logon, std::string& challengeText) {
+    if (!non_console() || !e5_paint::valid_nonce(runId) || (nonce && !e5_paint::valid_nonce(nonce))) return false;
     wchar_t self[MAX_PATH]{};
     const DWORD length = GetModuleFileNameW(nullptr, self, static_cast<DWORD>(std::size(self)));
     if (length == 0 || length >= std::size(self)) return false;
     wchar_t* basename = std::wcsrchr(self, L'\\');
     if (!basename || _wcsicmp(basename + 1, L"E5ChildPaintFixture.exe") != 0) return false;
     const std::wstring kit(self, basename);
-    const std::wstring run(runId, runId + 32);
-    const std::wstring challenge(nonce, nonce + 32);
-    const std::wstring path = kit + L"\\Recovery\\" + run + L"\\paint-pending.txt";
-    e5_invitation::Invitation record{};
-    {
-        limited_viewer::Handle file;
-        file.value = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
-                                 OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-        LARGE_INTEGER size{};
-        BY_HANDLE_FILE_INFORMATION info{};
-        char bytes[e5_invitation::maxWireBytes];
-        DWORD read = 0;
-        if (file.value == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(file.value, &info) ||
-            (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0 ||
-            !GetFileSizeEx(file.value, &size) || size.QuadPart <= 0 ||
-            size.QuadPart > static_cast<LONGLONG>(sizeof(bytes)) ||
-            !ReadFile(file.value, bytes, static_cast<DWORD>(size.QuadPart), &read, nullptr) ||
-            read != static_cast<DWORD>(size.QuadPart) ||
-            !e5_invitation::parse(std::string_view(bytes, read), runId, nonce, record))
-            return false;
+    PWSTR folder = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_ProgramFiles, 0, nullptr, &folder)) || !folder) {
+        CoTaskMemFree(folder);
+        return false;
     }
+    const std::wstring program(folder);
+    CoTaskMemFree(folder);
+    if (program.size() < 3 || program[1] != L':' || program[2] != L'\\' ||
+        GetDriveTypeW(program.substr(0, 3).c_str()) != DRIVE_FIXED)
+        return false;
+    const std::wstring testsRoot = program + L"\\BackstageTests";
+    const std::wstring expectedKit = testsRoot + L"\\E0ChildSession";
+    if (_wcsicmp(kit.c_str(), expectedKit.c_str()) != 0) return false;
+    const std::wstring run(runId, runId + 32);
+    const std::wstring recovery = expectedKit + L"\\Recovery";
+    const std::array<std::wstring, 5> directories{program, testsRoot, expectedKit, recovery, recovery + L"\\" + run};
+    e5_invitation::Invitation record{};
+    const auto startupDeadline = GetTickCount64() + e5_invitation::awaitBudgetMs;
+    if (nonce) {
+        if (read_invitation(directories, runId, nonce, record) != e5_invitation::ReadResult::verified) return false;
+    } else if (!e5_invitation::await_record(startupDeadline, GetTickCount64,
+        [&] { return non_console() ? read_invitation(directories, runId, nullptr, record) : e5_invitation::ReadResult::refused; },
+        [](std::uint64_t milliseconds) { Sleep(static_cast<DWORD>(milliseconds)); })) return false;
+
+    const std::wstring challenge(record.nonce.begin(), record.nonce.end());
     session = record.childSession;
     logon = static_cast<LONGLONG>(record.childLogon);
     const auto now = utc_ticks();
     if (!e5_invitation::live(record, now) || !at_child_desktop(session, logon)) return false;
-    const auto deadline = GetTickCount64() + (record.expires - now) / 10000;
+    const auto recordDeadline = GetTickCount64() + (record.expires - now) / 10000;
+    const auto deadline = startupDeadline < recordDeadline ? startupDeadline : recordDeadline;
     const std::wstring pipeName = L"\\\\.\\pipe\\Backstage.E5.ChildPaint." + run + L"." + challenge;
     pipe.value = CreateFileW(pipeName.c_str(), GENERIC_READ | FILE_WRITE_DATA, 0, nullptr, OPEN_EXISTING,
                              SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
@@ -206,24 +299,35 @@ bool accept_invitation(const char* runId, const char* nonce, limited_viewer::Han
     if (!parent.value || !authenticated_parent(pipe.value, parent.value, kit, record) ||
         !receive(pipe.value, deadline, 'G'))
         return false;
-    return at_child_desktop(session, logon) && authenticated_parent(pipe.value, parent.value, kit, record) &&
-           GetTickCount64() < deadline && e5_invitation::live(record, utc_ticks());
+    if (!at_child_desktop(session, logon) || !authenticated_parent(pipe.value, parent.value, kit, record) ||
+        GetTickCount64() >= deadline || !e5_invitation::live(record, utc_ticks())) return false;
+    challengeText.assign(record.nonce.begin(), record.nonce.end());
+    return true;
 }
 #endif
 
 }  // namespace
 
 int main(int argc, char** argv) {
+#ifdef BACKSTAGE_E5_CHILD_RENDEZVOUS
+    auto deadline = GetTickCount64() + e5_paint::lifetimeMs;
+    const bool awaiting = argc == 3 && std::strcmp(argv[1], "--await-rendezvous") == 0;
+    if (!awaiting && (argc != 4 || !e5_paint::valid_nonce(argv[3]))) return EXIT_FAILURE;
+#else
     const auto deadline = GetTickCount64() + e5_paint::lifetimeMs;
     if (argc != 4 || !e5_paint::valid_nonce(argv[3])) return EXIT_FAILURE;
+#endif
     DWORD expectedSession = 0;
     LONGLONG expectedLogon = 0;
 #ifdef BACKSTAGE_E5_CHILD_RENDEZVOUS
     limited_viewer::Handle rendezvous;
-    const bool enrolled = std::strcmp(argv[1], "--rendezvous") == 0;
+    std::string challenge;
+    const bool enrolled = awaiting || std::strcmp(argv[1], "--rendezvous") == 0;
     if (enrolled) {
-        if (!accept_invitation(argv[2], argv[3], rendezvous, expectedSession, expectedLogon)) return EXIT_FAILURE;
+        if (!accept_invitation(argv[2], awaiting ? nullptr : argv[3], rendezvous, expectedSession, expectedLogon, challenge))
+            return EXIT_FAILURE;
         rendezvousOutput = rendezvous.value;
+        if (awaiting) deadline = GetTickCount64() + e5_paint::lifetimeMs;
     } else
 #endif
     if (!parse_positive(argv[1], expectedSession) || !parse_positive(argv[2], expectedLogon) ||
@@ -251,7 +355,12 @@ int main(int argc, char** argv) {
         !at_child_desktop(expectedSession, expectedLogon))
         return EXIT_FAILURE;
 
-    Paint paint{e5_paint::pattern(argv[3], false), false};
+    const std::string_view paintNonce =
+#ifdef BACKSTAGE_E5_CHILD_RENDEZVOUS
+        enrolled ? std::string_view(challenge) :
+#endif
+        std::string_view(argv[3]);
+    Paint paint{e5_paint::pattern(paintNonce, false), false};
     const HWND window = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
         windowClass, L"Backstage child paint fixture", WS_POPUP, origin, origin, extent, extent,
         nullptr, nullptr, instance, &paint);
@@ -265,7 +374,7 @@ int main(int argc, char** argv) {
     bool completed = repaint() && report("painted A\n") && receive(input, deadline, 'B') &&
                      at_child_desktop(expectedSession, expectedLogon);
     if (completed) {
-        paint.colors = e5_paint::pattern(argv[3], true);
+        paint.colors = e5_paint::pattern(paintNonce, true);
         completed = repaint() && report("painted B\n") && receive(input, deadline, 'Q') &&
                     at_child_desktop(expectedSession, expectedLogon);
     }

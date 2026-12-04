@@ -33,6 +33,7 @@ internal sealed class E5VisibleProofRequest
     internal readonly string FixtureSha256;
     internal readonly string RunnerSha256;
     internal readonly string Nonce;
+    internal string ChildRunId { get { return Viewer.ChildRunId; } }
 
     internal E5VisibleProofRequest(E5FrameTarget viewer, ChildOwnership child, E5PaintRegion region,
                                    string fixtureSha256, string runnerSha256, string nonce)

@@ -14,10 +14,12 @@ internal sealed class E5FrameTarget
     internal readonly uint WindowThread;
     internal readonly int Width;
     internal readonly int Height;
+    internal readonly string ChildRunId;
     private readonly Func<ChildOwnership, string, string, IE5ChildRendezvous> openRendezvous;
 
     internal E5FrameTarget(SafeProcessHandle process, uint pid, long created, IntPtr window, uint windowThread, int width, int height,
-                           Func<ChildOwnership, string, string, IE5ChildRendezvous> openRendezvous = null)
+                           Func<ChildOwnership, string, string, IE5ChildRendezvous> openRendezvous = null,
+                           string childRunId = null)
     {
         Process = process;
         Pid = pid;
@@ -26,6 +28,7 @@ internal sealed class E5FrameTarget
         WindowThread = windowThread;
         Width = width;
         Height = height;
+        ChildRunId = childRunId;
         this.openRendezvous = openRendezvous;
     }
 

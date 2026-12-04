@@ -278,10 +278,16 @@ creation. The lease retains the fixture process and locked image.
 [Local pipe creation](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-createnamedpipea)
 
 Compile the fixed fixture with `/DBACKSTAGE_E5_CHILD_RENDEZVOUS` and add
-`advapi32.lib` to its link command for invitation mode. The future startup route
-invokes the digest-pinned `E5ChildPaintFixture.exe --rendezvous <run-id> <nonce>`
-inside the owned child. The fixture derives the pending record path from its
-own protected kit, requires the exact supplied identifiers, and verifies the
+`advapi32.lib`, `shell32.lib`, `ole32.lib`, and `uuid.lib` to its link command.
+The external startup route can invoke the digest-pinned
+`E5ChildPaintFixture.exe --await-rendezvous <run-id>` using the launch request's
+`ChildRunId`. The parent console exits before any record I/O. In the child the
+fixture waits up to eight seconds for the one protected pending file, refuses
+reparse points and writable or untrusted records, and reads the nonce from that
+file. It opens no other invitation path. The parent allows starts in that window
+only if the fixture started after or at the verified child logon. The existing
+`--rendezvous <run-id> <nonce>` command remains available for an already
+published record. Both entries verify the
 invitation, local child desktop, and pinned high-integrity parent process and
 pipe session. It reads exactly `G` during the invitation window. It then uses
 the same duplex pipe for `ready`, `A`, `B`, `Q` and paint acknowledgements. It

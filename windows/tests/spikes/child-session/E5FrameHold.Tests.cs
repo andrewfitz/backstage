@@ -72,7 +72,8 @@ internal static class E5FrameHoldTests
         Require(proof.Poll() == E5FrameResult.Failed);
         using (var held = new Microsoft.Win32.SafeHandles.SafeProcessHandle(new IntPtr(123), false))
         {
-            var target = new E5FrameTarget(held, 321, 456, new IntPtr(789), 42, 1024, 768);
+            const string runId = "1234567890abcdef1234567890abcdef";
+            var target = new E5FrameTarget(held, 321, 456, new IntPtr(789), 42, 1024, 768, childRunId: runId);
             var clipped = new E5VisibleProofProvider(launcher, new E5PaintRegion(900, 64, 320, 320), fixtureDigest, runnerDigest);
             Require(Refused(() => clipped.Begin(target, owner)) && launcher.Starts == 0);
             var invalid = new E5VisibleProofProvider(launcher, region, fixtureDigest, runnerDigest);
@@ -80,7 +81,7 @@ internal static class E5FrameHoldTests
             proof.Begin(target, owner);
             Require(launcher.Starts == 1 && launcher.Request.Viewer == target && launcher.Request.Child == owner &&
                     launcher.Request.FixtureSha256 == fixtureDigest && launcher.Request.RunnerSha256 == runnerDigest &&
-                    launcher.Request.Region.Left == 64 && launcher.Request.Nonce.Length == 32 &&
+                    launcher.Request.ChildRunId == runId && launcher.Request.Region.Left == 64 && launcher.Request.Nonce.Length == 32 &&
                     launcher.Request.Nonce.Trim("0123456789abcdef".ToCharArray()).Length == 0);
             Require(Refused(() => proof.Begin(target, owner)) && launcher.Starts == 1);
             Require(proof.Poll() == E5FrameResult.Pending);
@@ -117,7 +118,7 @@ internal static class E5FrameHoldTests
         Require(!invitation.TryClaim(issued - 1, 102, issued - 1, 3, issued - 10));
         Require(!invitation.TryClaim(invitation.Expires, 102, issued, 3, issued - 10));
         Require(!invitation.TryClaim(issued + 1, 101, issued, 3, issued - 10));
-        Require(!invitation.TryClaim(issued + 1, 102, issued - 1, 3, issued - 10));
+        Require(!invitation.TryClaim(issued + 1, 102, issued - 11, 3, issued - 10));
         Require(!invitation.TryClaim(issued + 1, 102, issued + 2, 3, issued - 10));
         Require(!invitation.TryClaim(issued + 1, 102, issued, 2, issued - 10));
         Require(!invitation.TryClaim(issued + 1, 102, issued, 3, issued - 9));
@@ -128,6 +129,13 @@ internal static class E5FrameHoldTests
                 System.Threading.Interlocked.Increment(ref winners);
         });
         Require(winners == 1 && !invitation.TryClaim(issued + 1, 102, issued, 3, issued - 10));
+
+        long earlyWindow = E5PendingChild.EarlyStartBudgetMs * TimeSpan.TicksPerMillisecond;
+        long olderLogon = issued - earlyWindow - 10;
+        var early = new E5PendingChild(run, nonce, 101, olderLogon - 1, new ChildOwnership(3, olderLogon), issued);
+        Require(!early.TryClaim(issued + 1, 102, issued - earlyWindow, 3, olderLogon));
+        Require(early.TryClaim(issued + 1, 102, issued - earlyWindow + 1, 3, olderLogon));
+        Require(!early.TryClaim(issued + 1, 102, issued - 1, 3, olderLogon));
 
         var handoff = new E5PipeHandoff();
         winners = 0;

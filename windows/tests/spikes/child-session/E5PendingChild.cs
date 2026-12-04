@@ -28,7 +28,9 @@ internal sealed class E5PipeHandoff
 internal sealed class E5PendingChild
 {
     internal const int BudgetMs = 3500;
+    internal const int EarlyStartBudgetMs = 8000;
     private const long BudgetTicks = BudgetMs * TimeSpan.TicksPerMillisecond;
+    private const long EarlyStartBudgetTicks = EarlyStartBudgetMs * TimeSpan.TicksPerMillisecond;
     private const string Version = "BackstageE5Child1";
     private int claimed;
 
@@ -98,7 +100,9 @@ internal sealed class E5PendingChild
     internal bool TryClaim(long utcFileTime, uint peerPid, long peerCreated, uint peerSession, long peerLogon)
     {
         if (!IsLive(utcFileTime) || peerPid == 0 || peerPid == ParentPid ||
-            peerCreated < Issued || peerCreated > utcFileTime || peerSession != SessionId || peerLogon != LogonTime)
+            peerCreated < LogonTime || peerCreated > utcFileTime ||
+            (peerCreated < Issued && Issued - peerCreated >= EarlyStartBudgetTicks) ||
+            peerSession != SessionId || peerLogon != LogonTime)
             return false;
         return Interlocked.CompareExchange(ref claimed, 1, 0) == 0;
     }
