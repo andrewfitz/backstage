@@ -93,5 +93,6 @@ A separate `/MACHINEPATH=1` install and repair added one owned entry, retained
 the native `REG_EXPAND_SZ` type and left the invoking user's `PATH` value
 untouched. Generated uninstall restored the exact original raw machine value.
 The pinned guard removed the two empty lock files and the empty owned
-directories after Inno exited. The later package with stricter uninstall
-receipts also compiled for both architectures. See the [native test log](../docs/vm-log.md).
+directories after Inno exited. The later outer launcher verified the closed
+uninstall receipt during its native ARM64 install, repair, upgrade, and uninstall
+cycle. [Native test log](../docs/vm-log.md) · [Outer launcher coverage](LAUNCHER.md)

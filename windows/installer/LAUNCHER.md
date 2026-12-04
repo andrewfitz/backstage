@@ -62,5 +62,15 @@ PATH entry and exact installation receipts.
 Uninstall waited for Inno's closed receipt and restored the original raw
 machine `PATH` and registry snapshot. Independent inspection confirmed no
 product files, state, registration, or temporary setup directory remained.
-The machine-phase test started elevated. The interactive UAC handoff and
-ARM64 outer execution still need native coverage. [VM log](../docs/vm-log.md)
+In a separate AMD64 upgrade run, the native updater staged the 0.1.1 outer
+signed with the local test key. The installer upgraded all three executables
+from that file. Running the 0.1.0 outer against 0.1.1 refused the downgrade
+and preserved the newer files and registration. Generated uninstall restored
+the baseline. The updater's production key also rejected the test manifest.
+
+The ARM64 outer also completed install, same-version repair, upgrade from
+0.1.0 to 0.1.1, and generated uninstall on Windows 11 build 26100.9974.
+All four operations exited zero. The installed executable hashes matched each
+version, and the final machine and user PATH values matched the baseline.
+Both machine-phase tests started elevated. Interactive UAC handoff still
+needs native coverage. [VM log](../docs/vm-log.md)
