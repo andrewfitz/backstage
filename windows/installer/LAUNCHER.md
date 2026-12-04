@@ -32,9 +32,13 @@ Use the same outer executable with `--cleanup-user` before removing the app
 files. The launcher calls the protected installed CLI in the invoking user's
 session and checks its exit. The CLI refuses an elevated session and checks
 for an idle Backstage home before changing that user's integrations. Then
-remove the app files using Apps & features. Profile cleanup and machine
+run the same outer executable with `--uninstall-app-files` and optionally
+`/VERYSILENT`. The elevated coordinator invokes the registered protected
+uninstaller, waits for its exit and completion marker, and runs the bundled
+guard to retire empty machine state. Exit 26 means machine state cleanup
+could not be confirmed. Rerun the uninstall command to retry cleanup after
+the native uninstall registration is gone. Profile cleanup and machine
 uninstall are separate qualification operations.
 
 The outer qualifies app-file install, repair and upgrade. The developer
-preview depends on backend, driver, child-session, PATH and uninstall
-integration, and native lifecycle evidence.
+preview depends on backend, driver, child-session and native lifecycle evidence.

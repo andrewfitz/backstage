@@ -34,7 +34,13 @@ def compose(args):
             "-p", "backstage-installer",
         ],
         cwd=INSTALLER_DIR,
-        env={**os.environ, "BACKSTAGE_INNO_DIR": str(output), "BACKSTAGE_INNO_SHA256": digest},
+        env={
+            **os.environ,
+            "BACKSTAGE_INNO_DIR": str(output),
+            "BACKSTAGE_INNO_SHA256": digest,
+            "BACKSTAGE_GUARD_PATH": str(script.parent / "payload" / "backstage-install-guard.exe"),
+            "BACKSTAGE_GUARD_SHA256": args.guard_sha256,
+        },
         check=True,
     )
     launcher = cargo_target / target / "release" / "backstage-installer.exe"

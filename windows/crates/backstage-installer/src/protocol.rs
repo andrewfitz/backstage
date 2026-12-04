@@ -7,10 +7,34 @@ pub enum Action {
         silent: bool,
         machine_path: bool,
     },
+    Uninstall {
+        elevated: bool,
+        silent: bool,
+    },
     CleanupUser,
 }
 
 pub fn action(args: &[&OsStr]) -> Option<Action> {
+    let uninstall = |options: &[&OsStr], elevated| match options {
+        [] => Some(Action::Uninstall {
+            elevated,
+            silent: false,
+        }),
+        [flag] if *flag == "/VERYSILENT" => Some(Action::Uninstall {
+            elevated,
+            silent: true,
+        }),
+        _ => None,
+    };
+    match args {
+        [operation, options @ ..] if *operation == "--uninstall-app-files" => {
+            return uninstall(options, false);
+        }
+        [operation, options @ ..] if *operation == "__machine-uninstall" => {
+            return uninstall(options, true);
+        }
+        _ => {}
+    }
     let elevated = args.first() == Some(&OsStr::new("__machine-install"));
     let args = if elevated { &args[1..] } else { args };
     if let [operation, flags @ ..] = args
@@ -57,8 +81,17 @@ fn log_message(line: &[u8]) -> Option<&[u8]> {
 }
 
 pub fn installation_exit(process_exit: u32, log: &[u8], machine_path: bool) -> u8 {
+    operation_exit(process_exit, log, b"BACKSTAGE_SETUP_APPLIED", machine_path)
+}
+
+pub fn uninstallation_exit(process_exit: u32, log: &[u8]) -> u8 {
+    operation_exit(process_exit, log, b"BACKSTAGE_UNINSTALL_APPLIED", false)
+}
+
+fn operation_exit(process_exit: u32, log: &[u8], applied_marker: &[u8], machine_path: bool) -> u8 {
     let mut guard = None;
-    let mut applied = false;
+    let mut applied = 0u32;
+    let mut incomplete = false;
     for line in log.split(|b| *b == b'\n') {
         let Some(message) = log_message(line.strip_suffix(b"\r").unwrap_or(line)) else {
             continue;
@@ -70,17 +103,33 @@ pub fn installation_exit(process_exit: u32, log: &[u8], machine_path: bool) -> u
                 b"23" => Some(23),
                 _ => None,
             };
-            applied = false;
-        } else if message == b"BACKSTAGE_SETUP_APPLIED" && guard == Some(0) {
-            applied = true;
+        } else if message == applied_marker {
+            applied = applied.saturating_add(1);
+            incomplete |= guard != Some(0);
+        } else if message.starts_with(b"BACKSTAGE_UNINSTALL_INCOMPLETE") {
+            incomplete = true;
         }
     }
-    match (process_exit, guard, applied) {
-        (0, Some(0), true) => 0,
-        (24, Some(0), false) if machine_path => 24,
-        (2..=8, Some(20 | 23), false) => guard.unwrap(),
+    match (process_exit, guard, applied, incomplete) {
+        (0, Some(0), 1, false) => 0,
+        (24, Some(0), 0, false) if machine_path => 24,
+        (1..=8, Some(code @ (20 | 23)), 0, false) => code,
         _ => 1,
     }
+}
+
+pub fn uninstall_diagnostic(log: &[u8]) -> Option<String> {
+    let failure = log
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| log_message(line.strip_suffix(b"\r").unwrap_or(line)))
+        .find_map(|message| message.strip_prefix(b"BACKSTAGE_UNINSTALL_INCOMPLETE "))?;
+    let failure = &failure[..failure.len().min(512)];
+    Some(
+        String::from_utf8_lossy(failure)
+            .chars()
+            .filter(|character| !character.is_control())
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -170,5 +219,37 @@ mod tests {
         assert_eq!(exit(24, &partial), 1);
         assert_eq!(exit(0, &partial), 1);
         assert_eq!(installation_exit(24, &partial, true), 24);
+    }
+
+    #[test]
+    fn uninstall_accepts_only_its_own_single_complete_receipt() {
+        let guard = "BACKSTAGE_SETUP_RESULT 0";
+        let applied = "BACKSTAGE_UNINSTALL_APPLIED";
+        assert_eq!(uninstallation_exit(0, &setup_log(&[guard, applied])), 0);
+        for markers in [
+            vec![applied],
+            vec![guard, "BACKSTAGE_SETUP_APPLIED"],
+            vec![guard, applied, applied],
+            vec![applied, guard, applied],
+            vec![guard, "BACKSTAGE_UNINSTALL_INCOMPLETE PATH", applied],
+        ] {
+            assert_eq!(uninstallation_exit(0, &setup_log(&markers)), 1);
+        }
+        assert_eq!(
+            uninstall_diagnostic(&setup_log(&[
+                "BACKSTAGE_UNINSTALL_INCOMPLETE PATH remains."
+            ])),
+            Some("PATH remains.".into())
+        );
+        let parse = |args: &[&str]| action(&args.iter().map(OsStr::new).collect::<Vec<_>>());
+        assert_eq!(
+            parse(&["--uninstall-app-files", "/VERYSILENT"]),
+            Some(Action::Uninstall {
+                elevated: false,
+                silent: true
+            }),
+        );
+        assert_eq!(parse(&["--uninstall-app-files", "C:\\other.exe"]), None);
+        assert_eq!(parse(&["__machine-uninstall", "/MACHINEPATH=1"]), None);
     }
 }

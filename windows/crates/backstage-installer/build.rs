@@ -2,17 +2,24 @@ use sha2::{Digest, Sha256};
 use std::{env, fs, path::PathBuf};
 
 fn main() {
-    for name in ["BACKSTAGE_INNO_DIR", "BACKSTAGE_INNO_SHA256"] {
+    for name in [
+        "BACKSTAGE_INNO_DIR",
+        "BACKSTAGE_INNO_SHA256",
+        "BACKSTAGE_GUARD_PATH",
+        "BACKSTAGE_GUARD_SHA256",
+    ] {
         println!("cargo:rerun-if-env-changed={name}");
     }
-    let output = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("installer.exe");
-    let data = match (
+    let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let (installer, guard) = match (
         env::var_os("BACKSTAGE_INNO_DIR"),
         env::var_os("BACKSTAGE_INNO_SHA256"),
+        env::var_os("BACKSTAGE_GUARD_PATH"),
+        env::var_os("BACKSTAGE_GUARD_SHA256"),
     ) {
         // Ordinary workspace builds produce an inert launcher.
-        (None, None) => Vec::new(),
-        (Some(directory), Some(expected)) => {
+        (None, None, None, None) => (Vec::new(), Vec::new()),
+        (Some(directory), Some(expected), Some(guard), Some(guard_digest)) => {
             let architecture = match env::var("TARGET").unwrap().as_str() {
                 "x86_64-pc-windows-msvc" => "x64",
                 "aarch64-pc-windows-msvc" => "arm64",
@@ -21,17 +28,25 @@ fn main() {
             let version = env!("CARGO_PKG_VERSION");
             let inner = PathBuf::from(directory)
                 .join(format!("Backstage-app-files-{version}-{architecture}.exe"));
-            println!("cargo:rerun-if-changed={}", inner.display());
-            let data = fs::read(inner).expect("read the native Inno output");
-            assert!(data.starts_with(b"MZ"), "Inno output has no DOS header");
-            assert_eq!(
-                expected.to_str(),
-                Some(format!("{:x}", Sha256::digest(&data)).as_str()),
-                "Inno output differs from the pinned build digest"
-            );
-            data
+            (
+                read_pinned(inner, expected, "Inno output"),
+                read_pinned(guard.into(), guard_digest, "machine guard"),
+            )
         }
-        _ => panic!("both the Inno output directory and its pinned digest are required"),
+        _ => panic!("the Inno output and native guard paths and pinned digests are required"),
     };
-    fs::write(output, data).expect("embed the pinned Inno output");
+    fs::write(output.join("installer.exe"), installer).expect("embed the pinned Inno output");
+    fs::write(output.join("guard.exe"), guard).expect("embed the pinned machine guard");
+}
+
+fn read_pinned(path: PathBuf, expected: std::ffi::OsString, component: &str) -> Vec<u8> {
+    println!("cargo:rerun-if-changed={}", path.display());
+    let data = fs::read(path).unwrap_or_else(|error| panic!("read {component}: {error}"));
+    assert!(data.starts_with(b"MZ"), "{component} has no DOS header");
+    assert_eq!(
+        expected.to_str(),
+        Some(format!("{:x}", Sha256::digest(&data)).as_str()),
+        "{component} differs from the pinned build digest"
+    );
+    data
 }

@@ -1,4 +1,6 @@
-use crate::protocol::{Action, action, installation_exit};
+use crate::protocol::{
+    Action, action, installation_exit, uninstall_diagnostic, uninstallation_exit,
+};
 use backstage_win::{
     InstalledMachine, MINIMUM_WINDOWS_BUILD, create_setup_directory, known_folder,
 };
@@ -14,13 +16,16 @@ use std::{
         process::CommandExt,
     },
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, ExitStatus},
     ptr::{null, null_mut},
 };
 use windows_sys::{
     Wdk::System::SystemServices::RtlGetVersion,
     Win32::{
-        Foundation::{CloseHandle, ERROR_CANCELLED, HANDLE, WAIT_OBJECT_0},
+        Foundation::{
+            CloseHandle, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE,
+            WAIT_OBJECT_0,
+        },
         Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
         Storage::FileSystem::{
             FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -28,6 +33,7 @@ use windows_sys::{
         },
         System::{
             Com::{COINIT_APARTMENTTHREADED, CoCreateGuid, CoInitializeEx, CoUninitialize},
+            Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY, RegGetValueW},
             SystemInformation::{
                 IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64, OSVERSIONINFOW,
             },
@@ -38,8 +44,8 @@ use windows_sys::{
         },
         UI::{
             Shell::{
-                FOLDERID_ProgramFiles, FOLDERID_System, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC,
-                SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+                FOLDERID_ProgramData, FOLDERID_ProgramFiles, FOLDERID_System, SEE_MASK_FLAG_NO_UI,
+                SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
             },
             WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW, SW_SHOWNORMAL},
         },
@@ -48,11 +54,14 @@ use windows_sys::{
 };
 
 const INNER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/installer.exe"));
+const GUARD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/guard.exe"));
 const LOG_LIMIT: u64 = 8 * 1024 * 1024;
 const QUALIFY: &str = "/APPFILES=1";
 const SILENT: &str = "/VERYSILENT";
 const MACHINE_PATH: &str = "/MACHINEPATH=1";
 const SCRATCH_CLEANUP_FAILED: u8 = 25;
+const MACHINE_PRUNE_FAILED: u8 = 26;
+const APP_FILES_UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{9C2C288C-AF1D-4D09-9C7F-44409CFDA606}_is1";
 
 fn wide(value: &OsStr) -> Vec<u16> {
     value.encode_wide().chain([0]).collect()
@@ -146,7 +155,10 @@ pub fn run() -> u8 {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
     let parsed = action(&args.iter().map(OsString::as_os_str).collect::<Vec<_>>());
     let silent = args.iter().any(|arg| arg == SILENT);
-    let child = matches!(parsed, Some(Action::Install { elevated: true, .. }));
+    let child = matches!(
+        parsed,
+        Some(Action::Install { elevated: true, .. } | Action::Uninstall { elevated: true, .. })
+    );
     let (code, message) = match dispatch(parsed) {
         Ok(0) => return 0,
         Ok(20) => (20, "Backstage is in use. Close it in every signed-in session and retry.".into()),
@@ -154,6 +166,7 @@ pub fn run() -> u8 {
         Ok(23) => (23, "Another Backstage setup operation is running.".into()),
         Ok(24) => (24, "Backstage applied the app files. Run setup again with /MACHINEPATH=1 to finish machine PATH registration.".into()),
         Ok(SCRATCH_CLEANUP_FAILED) => (SCRATCH_CLEANUP_FAILED, "Backstage Setup could not remove its protected temporary files. See the elevated setup diagnostic before retrying.".into()),
+        Ok(MACHINE_PRUNE_FAILED) => (MACHINE_PRUNE_FAILED, "Backstage could not confirm that protected machine state was removed. Retry --uninstall-app-files.".into()),
         Ok(_) => (1, "Backstage Setup did not confirm that the operation completed.".into()),
         Err(error) if error.raw_os_error() == Some(ERROR_CANCELLED as i32) => return 2,
         Err(error) => (1, error.to_string()),
@@ -174,9 +187,9 @@ pub fn run() -> u8 {
 
 fn dispatch(action: Option<Action>) -> io::Result<u8> {
     let action = action.ok_or_else(|| {
-        io::Error::other("For app-file qualification, run Backstage Setup with /APPFILES=1 and optionally /VERYSILENT and /MACHINEPATH=1. Use --cleanup-user for invoking-user profile cleanup.")
+        io::Error::other("Use /APPFILES=1 to qualify install, --uninstall-app-files to remove the app files, or --cleanup-user for invoking-user profile cleanup.")
     })?;
-    if INNER.is_empty() {
+    if INNER.is_empty() || GUARD.is_empty() {
         return Err(io::Error::other(
             "This build has no bundled Backstage installer.",
         ));
@@ -190,11 +203,7 @@ fn dispatch(action: Option<Action>) -> io::Result<u8> {
             silent,
             machine_path,
         } => {
-            if elevated != is_elevated()? {
-                return Err(io::Error::other(
-                    "Start Backstage Setup from an unelevated Windows session.",
-                ));
-            }
+            require_elevation_phase(elevated)?;
             if elevated {
                 with_scratch(|scratch| install(scratch, silent, machine_path))
             } else {
@@ -208,8 +217,30 @@ fn dispatch(action: Option<Action>) -> io::Result<u8> {
                 elevate(&parameters)
             }
         }
+        Action::Uninstall { elevated, silent } => {
+            require_elevation_phase(elevated)?;
+            if elevated {
+                with_scratch(|scratch| uninstall(scratch, silent))
+            } else {
+                let parameters = if silent {
+                    "__machine-uninstall /VERYSILENT"
+                } else {
+                    "__machine-uninstall"
+                };
+                elevate(parameters)
+            }
+        }
         Action::CleanupUser => cleanup_user(),
     }
+}
+
+fn require_elevation_phase(elevated: bool) -> io::Result<()> {
+    if elevated != is_elevated()? {
+        return Err(io::Error::other(
+            "Start Backstage Setup from an unelevated Windows session.",
+        ));
+    }
+    Ok(())
 }
 
 // Deny deletion while a pathname is used across the shell handoff. Open
@@ -284,8 +315,7 @@ fn elevate(parameters: &str) -> io::Result<u8> {
         return Err(io::Error::last_os_error());
     }
     Ok(match exit {
-        0 | 20 | 22 | 23 | 24 => exit as u8,
-        value if value == u32::from(SCRATCH_CLEANUP_FAILED) => SCRATCH_CLEANUP_FAILED,
+        0 | 20 | 22 | 23 | 24 | 25 | 26 => exit as u8,
         _ => 1,
     })
 }
@@ -329,26 +359,52 @@ fn with_scratch(operation: impl FnOnce(&Path) -> io::Result<u8>) -> io::Result<u
 fn install(scratch: &Path, silent: bool, machine_path: bool) -> io::Result<u8> {
     let executable = scratch.join("setup.exe");
     let log = scratch.join("setup.log");
-    {
-        let mut file = File::create_new(&executable)?;
-        file.write_all(INNER)?;
-        file.sync_all()?;
+    let _image = write_image(&executable, INNER)?;
+    let mut command = inno_command(&executable, scratch, &log, silent)?;
+    command.arg(QUALIFY);
+    if machine_path {
+        command.arg(MACHINE_PATH);
     }
-    let _image = OpenOptions::new()
+    let status = command.status()?;
+    let contents = read_receipt(&log, status)?;
+    let exit = installation_exit(status.code().unwrap_or(1) as u32, &contents, machine_path);
+    if exit == 1 {
+        eprintln!(
+            "The bundled installer returned {status} without a successful Backstage receipt."
+        );
+    }
+    Ok(exit)
+}
+
+fn write_image(executable: &Path, bytes: &[u8]) -> io::Result<File> {
+    let mut file = File::create_new(executable)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ)
-        .open(&executable)?;
-    let mut command = Command::new(&executable);
+        .open(executable)
+}
+
+fn protected_command(executable: &Path, scratch: &Path) -> io::Result<Command> {
+    let mut command = Command::new(executable);
     command
         .current_dir(scratch)
         .env("PATH", known_folder(&FOLDERID_System)?)
         .env("TEMP", scratch)
-        .env("TMP", scratch)
-        .arg(QUALIFY);
-    if machine_path {
-        command.arg(MACHINE_PATH);
-    }
-    // Inno requires quotes around the value, rather than around the whole switch.
+        .env("TMP", scratch);
+    Ok(command)
+}
+
+fn inno_command(
+    executable: &Path,
+    scratch: &Path,
+    log: &Path,
+    silent: bool,
+) -> io::Result<Command> {
+    let mut command = protected_command(executable, scratch)?;
+    // Inno expects quotes around only the value.
     let mut log_argument = OsString::from("/LOG=\"");
     log_argument.push(log.as_os_str());
     log_argument.push("\"");
@@ -357,9 +413,12 @@ fn install(scratch: &Path, silent: bool, machine_path: bool) -> io::Result<u8> {
     if silent {
         command.args([SILENT, "/SUPPRESSMSGBOXES"]);
     }
-    let status = command.status()?;
+    Ok(command)
+}
+
+fn read_receipt(log: &Path, status: ExitStatus) -> io::Result<Vec<u8>> {
     let mut contents = Vec::new();
-    match File::open(&log) {
+    match File::open(log) {
         Ok(file) => {
             file.take(LOG_LIMIT + 1).read_to_end(&mut contents)?;
             if contents.len() as u64 > LOG_LIMIT {
@@ -371,13 +430,113 @@ fn install(scratch: &Path, silent: bool, machine_path: bool) -> io::Result<u8> {
         Err(error) if error.kind() == io::ErrorKind::NotFound && !status.success() => {}
         Err(error) => return Err(error),
     }
-    let exit = installation_exit(status.code().unwrap_or(1) as u32, &contents, machine_path);
-    if exit == 1 {
-        eprintln!(
-            "The bundled installer returned {status} without a successful Backstage receipt."
-        );
+    Ok(contents)
+}
+
+fn registered_uninstaller(executable: &Path) -> io::Result<bool> {
+    let key = wide(OsStr::new(APP_FILES_UNINSTALL_KEY));
+    let value_name = wide(OsStr::new("UninstallString"));
+    let mut expected = OsString::from("\"");
+    expected.push(executable);
+    expected.push("\"");
+    let expected = wide(&expected);
+    let mut value = vec![0u16; expected.len()];
+    let mut bytes = (value.len() * size_of::<u16>()) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            value_name.as_ptr(),
+            RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY,
+            null_mut(),
+            value.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(false);
     }
-    Ok(exit)
+    if status != ERROR_SUCCESS {
+        return Err(io::Error::other(format!(
+            "Could not read the native Backstage uninstall registration (Windows error {status})."
+        )));
+    }
+    if bytes as usize != value.len() * size_of::<u16>() || value != expected {
+        return Err(io::Error::other(
+            "The native Backstage uninstall registration has an unexpected path or arguments.",
+        ));
+    }
+    Ok(true)
+}
+
+fn uninstall(scratch: &Path, silent: bool) -> io::Result<u8> {
+    let installed = known_folder(&FOLDERID_ProgramFiles)?.join("Backstage");
+    let executable = installed.join("unins000.exe");
+    let guard = scratch.join("backstage-install-guard.exe");
+    let _guard_image = write_image(&guard, GUARD)?;
+    if !registered_uninstaller(&executable)? {
+        // Resume after a previous uninstaller exit. The guard requires that
+        // app files and receipts are already gone before deleting empty state.
+        return finish_uninstall(&guard, scratch, &installed);
+    }
+    let locks = lock_path(&executable)?;
+    if InstalledMachine::for_executable(&executable)?.is_none() {
+        return Err(io::Error::other(
+            "Backstage uninstall requires the protected installation.",
+        ));
+    }
+    let log = scratch.join("uninstall.log");
+    let mut child = inno_command(&executable, scratch, &log, silent)?.spawn()?;
+    // Inno must be able to delete its own installation after it has started.
+    drop(locks);
+    let status = child.wait()?;
+    let contents = read_receipt(&log, status)?;
+    let exit = uninstallation_exit(status.code().unwrap_or(1) as u32, &contents);
+    if exit != 0 {
+        if exit == 1 {
+            eprintln!(
+                "The registered uninstaller returned {status} without a successful Backstage receipt."
+            );
+            if let Some(diagnostic) = uninstall_diagnostic(&contents) {
+                eprintln!("{diagnostic}");
+            }
+        }
+        return Ok(exit);
+    }
+    finish_uninstall(&guard, scratch, &installed)
+}
+
+fn finish_uninstall(guard: &Path, scratch: &Path, installed: &Path) -> io::Result<u8> {
+    match prune_machine(guard, scratch, installed) {
+        Ok(()) => Ok(0),
+        result => {
+            eprintln!("Protected machine state cleanup failed after uninstall: {result:?}.");
+            Ok(MACHINE_PRUNE_FAILED)
+        }
+    }
+}
+
+fn prune_machine(guard: &Path, scratch: &Path, installed: &Path) -> io::Result<()> {
+    let status = protected_command(guard, scratch)?
+        .arg("prune-empty-install")
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other(format!("machine guard returned {status}")));
+    }
+    let state = known_folder(&FOLDERID_ProgramData)?.join("Backstage");
+    for directory in [installed, &state] {
+        match fs::symlink_metadata(directory) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+            Ok(_) => {
+                return Err(io::Error::other(format!(
+                    "{} still exists",
+                    directory.display()
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn cleanup_user() -> io::Result<u8> {
