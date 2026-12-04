@@ -35,8 +35,12 @@ impl Drop for Handle {
 }
 
 pub(super) fn require_elevated() -> io::Result<()> {
+    require_elevated_process(unsafe { GetCurrentProcess() })
+}
+
+fn require_elevated_process(process: HANDLE) -> io::Result<()> {
     let mut raw = null_mut();
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) } == 0 {
+    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut raw) } == 0 {
         return Err(io::Error::last_os_error());
     }
     let token = Handle(raw);
@@ -121,6 +125,7 @@ pub(super) fn open_exact_parent() -> io::Result<Handle> {
     if started_at(parent.0)? >= started_at(unsafe { GetCurrentProcess() })? {
         return Err(io::Error::other("the setup helper's parent process exited"));
     }
+    require_elevated_process(parent.0)?;
     Ok(parent)
 }
 
