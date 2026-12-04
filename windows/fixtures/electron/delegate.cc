@@ -19,6 +19,9 @@ const wchar_t* ExpectedProbe() {
   if (_wcsicmp(image, LR"(C:\Program Files\BackstageSensesElectronDelegateV2\fixtures\electron\electron.exe)") == 0) {
     return LR"(C:\Program Files\BackstageSensesElectronDelegateV2\senses-probe.exe)";
   }
+  if (_wcsicmp(image, LR"(C:\Program Files\BackstageSensesElectronDelegateV3\fixtures\electron\electron.exe)") == 0) {
+    return LR"(C:\Program Files\BackstageSensesElectronDelegateV3\senses-probe.exe)";
+  }
   return nullptr;
 }
 

@@ -251,9 +251,22 @@ pub fn run(arguments: Vec<OsString>) -> Result<u8> {
             })?;
             let trial = input::Trial::new(&fixture, operation, activation)?;
             trial.launched(control.0, history)?;
+            let startup_control = warm_permit
+                .as_ref()
+                .is_some_and(activation::WarmPermit::extended_startup);
+            let discovery_seconds = crate::activation_policy::window_discovery_seconds(
+                profile,
+                operation,
+                startup_control,
+            );
+            if startup_control {
+                desktop::emit(
+                    json!({"event":"fixture-startup-control", "timeoutSeconds":discovery_seconds}),
+                )?;
+            }
             let window = input::trace("fixture-window-discovery", control.0, || {
                 // Check the prelaunch foreground watch while waiting, including if no window appears.
-                let discovered = desktop::wait(Duration::from_secs(12), || {
+                let discovered = desktop::wait(Duration::from_secs(discovery_seconds), || {
                     if let Some(watch) = &cold_watch {
                         watch.unchanged()?;
                     }

@@ -8,7 +8,7 @@ function ownedYieldRequest() {
   if (!argument || process.platform !== 'win32') return;
   const request = argument.slice(argument.indexOf('=') + 1);
   const expectedPath = delegation
-    ? /^C:\\BackstageE0\\senses-electron-delegate(?:-v2)?-results\\run-[a-f0-9]{32}\\electron-uia-invoke\\fixture-delegate\.json$/i
+    ? /^C:\\BackstageE0\\senses-electron-delegate(?:-v[23])?-results\\run-[a-f0-9]{32}\\electron-uia-invoke\\fixture-delegate\.json$/i
     : /^C:\\BackstageE0\\senses-framework-yield-results\\run-[a-f0-9]{32}\\electron-uia-invoke\\fixture-yield\.json$/i;
   if (expectedPath.test(request)) return { path: request, delegation: Boolean(delegation) };
 }

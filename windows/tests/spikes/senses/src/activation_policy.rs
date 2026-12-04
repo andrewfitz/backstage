@@ -18,6 +18,14 @@ pub fn warm_fixture_entry(profile: &str, operation: &str) -> Option<&'static str
     }
 }
 
+pub fn window_discovery_seconds(profile: &str, operation: &str, startup_control: bool) -> u64 {
+    if startup_control && profile == "electron" && operation == "uia-invoke" {
+        45
+    } else {
+        12
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Receipt {
     #[default]
@@ -42,6 +50,20 @@ mod tests {
     use super::*;
 
     const RUN: &str = "run-0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn extends_only_the_protected_electron_startup_control() {
+        assert_eq!(window_discovery_seconds("electron", "uia-invoke", true), 45);
+        assert_eq!(
+            window_discovery_seconds("electron", "uia-invoke", false),
+            12
+        );
+        assert_eq!(
+            window_discovery_seconds("electron", "posted-click", true),
+            12
+        );
+        assert_eq!(window_discovery_seconds("flutter", "uia-invoke", true), 12);
+    }
 
     #[test]
     fn warm_profiles_only_cover_the_three_observed_cold_startup_failures() {

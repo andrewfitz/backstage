@@ -39,6 +39,8 @@ const ELECTRON_DELEGATE_KIT: &str = r"C:\Program Files\BackstageSensesElectronDe
 const ELECTRON_DELEGATE_RESULTS: &str = r"C:\BackstageE0\senses-electron-delegate-results";
 const ELECTRON_DELEGATE_V2_KIT: &str = r"C:\Program Files\BackstageSensesElectronDelegateV2";
 const ELECTRON_DELEGATE_V2_RESULTS: &str = r"C:\BackstageE0\senses-electron-delegate-v2-results";
+const ELECTRON_STARTUP_KIT: &str = r"C:\Program Files\BackstageSensesElectronDelegateV3";
+const ELECTRON_STARTUP_RESULTS: &str = r"C:\BackstageE0\senses-electron-delegate-v3-results";
 
 pub(crate) struct Permit(());
 type ControlProof = (RECT, POINT, u32);
@@ -154,6 +156,7 @@ impl Permit {
 pub(crate) struct WarmPermit {
     yield_request: Option<PathBuf>,
     delegate: bool,
+    extended_startup: bool,
 }
 
 impl WarmPermit {
@@ -174,8 +177,17 @@ impl WarmPermit {
             &running,
             &Path::new(ELECTRON_DELEGATE_V2_KIT).join("senses-probe.exe"),
         );
+        let extended_startup = delegate
+            && profile == "electron"
+            && same_path(
+                &running,
+                &Path::new(ELECTRON_STARTUP_KIT).join("senses-probe.exe"),
+            );
         let (kit, results) = match (delegate, fixture_yield, profile) {
             (true, _, "flutter") => (FLUTTER_DELEGATE_KIT, FLUTTER_DELEGATE_RESULTS),
+            (true, _, "electron") if extended_startup => {
+                (ELECTRON_STARTUP_KIT, ELECTRON_STARTUP_RESULTS)
+            }
             (true, _, "electron") if electron_v2 => {
                 (ELECTRON_DELEGATE_V2_KIT, ELECTRON_DELEGATE_V2_RESULTS)
             }
@@ -257,7 +269,12 @@ impl WarmPermit {
         Ok(Self {
             yield_request,
             delegate,
+            extended_startup,
         })
+    }
+
+    pub fn extended_startup(&self) -> bool {
+        self.extended_startup
     }
 
     pub fn fixture_argument(&self) -> Option<OsString> {
