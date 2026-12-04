@@ -4,6 +4,7 @@ const PRE: [u8; 3] = [1, 2, 1];
 const POST: [u8; 3] = [2, 1, 2];
 const MIN_SYMBOL_WINDOWS: u8 = 3;
 const TAIL_WINDOWS: u8 = 2;
+const STARTUP_QUIET_WINDOWS: u64 = 5;
 
 #[derive(Clone, Copy)]
 pub struct Window {
@@ -98,6 +99,14 @@ impl Default for CausalTrace {
 }
 
 impl CausalTrace {
+    pub fn startup_quiet_end(&self) -> Option<u64> {
+        (self.fault.is_none()
+            && self.pre_dequeue_before == 0
+            && self.tones == 0
+            && self.windows >= STARTUP_QUIET_WINDOWS)
+            .then_some(self.next_window)
+    }
+
     pub fn reject(&mut self, fault: &'static str) {
         self.fault.get_or_insert(fault);
     }
@@ -318,6 +327,23 @@ mod tests {
 
     fn verify(trace: &CausalTrace) -> Option<Witness> {
         trace.witness(225, 230, 430, 450, 1000)
+    }
+
+    #[test]
+    fn startup_requires_five_quiet_windows_in_the_original_continuous_span() {
+        let mut trace = CausalTrace::default();
+        for _ in 0..4 {
+            push(&mut trace, 0, false);
+        }
+        assert_eq!(trace.startup_quiet_end(), None);
+        push(&mut trace, 0, false);
+        assert_eq!(trace.startup_quiet_end(), Some(5 * 960));
+        trace.packet(6 * 960, 960, 48_000, 1, 120, 121);
+        assert_eq!(trace.startup_quiet_end(), None);
+
+        let mut trace = CausalTrace::default();
+        code(&mut trace, PRE);
+        assert_eq!(trace.startup_quiet_end(), None);
     }
 
     #[test]

@@ -14,6 +14,9 @@ pub enum RecorderEvent {
     Ready {
         endpoints: usize,
         tone_hz: u32,
+        mmcss_task: Option<String>,
+        mmcss_index: Option<u32>,
+        thread_id: Option<u32>,
     },
     ClockSetup {
         endpoint_index: usize,

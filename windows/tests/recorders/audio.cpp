@@ -3,6 +3,7 @@
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <audioclientactivationparams.h>
+#include <avrt.h>
 #include <tlhelp32.h>
 #include <ks.h>
 #include <ksmedia.h>
@@ -16,6 +17,8 @@
 #include <memory>
 #include <numbers>
 #include <vector>
+
+#pragma comment(lib, "avrt.lib")
 
 using Microsoft::WRL::ComPtr;
 
@@ -79,6 +82,41 @@ struct Apartment {
 
     ~Apartment() {
         CoUninitialize();
+    }
+};
+
+class CausalRecorderScheduling {
+    HANDLE task{};
+
+public:
+    DWORD index{};
+
+    explicit CausalRecorderScheduling(bool causal) {
+        if (causal) {
+            task = AvSetMmThreadCharacteristicsW(L"Audio", &index);
+            if (!task) {
+                std::fprintf(stderr, "register causal recorder with MMCSS failed (%lu)\n",
+                             GetLastError());
+                throw std::runtime_error("register causal recorder with MMCSS");
+            }
+        }
+    }
+
+    CausalRecorderScheduling(const CausalRecorderScheduling&) = delete;
+    CausalRecorderScheduling& operator=(const CausalRecorderScheduling&) = delete;
+
+    bool revert() noexcept {
+        if (task && !AvRevertMmThreadCharacteristics(task)) {
+            std::fprintf(stderr, "revert causal recorder MMCSS registration failed (%lu)\n",
+                         GetLastError());
+            return false;
+        }
+        task = nullptr;
+        return true;
+    }
+
+    ~CausalRecorderScheduling() {
+        revert();
     }
 };
 
@@ -699,6 +737,7 @@ int wmain(int argc, wchar_t** argv) {
             endpoints[index].causal = causal;
             endpoints[index].initialize(*device.Get(), frequency, pinned, clockAnchors);
         }
+        CausalRecorderScheduling scheduling(causal);
         for (auto& endpoint : endpoints) {
             mark(capture_start);
             check(endpoint.client->Start(), "start loopback");
@@ -722,7 +761,13 @@ int wmain(int argc, wchar_t** argv) {
         }
 
         const auto start = GetTickCount64();
-        std::printf("{\"event\":\"ready\",\"endpoints\":%u,\"tone_hz\":%lu}\n", count, frequency);
+        if (causal) {
+            std::printf("{\"event\":\"ready\",\"endpoints\":%u,\"tone_hz\":%lu,"
+                        "\"mmcss_task\":\"Audio\",\"mmcss_index\":%lu,\"thread_id\":%lu}\n",
+                        count, frequency, scheduling.index, GetCurrentThreadId());
+        } else {
+            std::printf("{\"event\":\"ready\",\"endpoints\":%u,\"tone_hz\":%lu}\n", count, frequency);
+        }
         if (clockAnchors) {
             endpoints[0].describeClocks();
             endpoints[0].observeClocks();
@@ -754,6 +799,7 @@ int wmain(int argc, wchar_t** argv) {
                         "\"peak_tone\":%.6f}\n", index, endpoint.totalFrames, endpoint.windows,
                         endpoint.toneWindows, endpoint.discontinuities, endpoint.peakTone);
         }
+        if (!scheduling.revert()) throw std::runtime_error("revert causal recorder MMCSS registration");
         std::puts("{\"event\":\"done\"}");
         return 0;
     } catch (const std::exception& error) {

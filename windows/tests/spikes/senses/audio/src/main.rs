@@ -194,17 +194,24 @@ impl Recording {
 
     fn await_pre_roll(&mut self, frequency: i64) -> Result<i64> {
         let first = self.next_line()?.ok_or("missing recorder readiness")?;
-        if !matches!(
-            serde_json::from_str(&first)?,
-            RecorderEvent::Ready {
-                endpoints: 1,
-                tone_hz: 440
-            }
-        ) {
+        let RecorderEvent::Ready {
+            endpoints: 1,
+            tone_hz: 440,
+            mmcss_task,
+            mmcss_index,
+            thread_id,
+        } = serde_json::from_str(&first)?
+        else {
             return Err("recorder did not confirm baseline endpoint coverage".into());
-        }
+        };
         if self.marker_writer.is_some() {
-            let requested = self.write_marker("pre")?;
+            if mmcss_task.as_deref() != Some("Audio")
+                || mmcss_index.is_none()
+                || thread_id.is_none_or(|id| id == 0)
+            {
+                return Err("causal recorder did not confirm MMCSS registration".into());
+            }
+            let mut requested = None;
             while let Some(line) = self.next_line()? {
                 self.trace.observe(&line, frequency);
                 let trace = self.trace.causal.as_ref().ok_or("missing causal trace")?;
@@ -213,8 +220,22 @@ impl Recording {
                         "recorder ended or reported invalid causal pre-marker evidence".into(),
                     );
                 }
+                let Some(requested_qpc) = requested else {
+                    if let Some(end_frame) = trace.startup_quiet_end() {
+                        if self.child.0.try_wait()?.is_some() {
+                            return Err("recorder exited before pre-marker authorization".into());
+                        }
+                        emit(
+                            json!({"event":"causal_startup_quiet", "recording":self.name,
+                            "end_frame":end_frame, "mmcss_task":mmcss_task,
+                            "mmcss_index":mmcss_index, "thread_id":thread_id}),
+                        )?;
+                        requested = Some(self.write_marker("pre")?);
+                    }
+                    continue;
+                };
                 if trace.pre_end != 0 {
-                    if trace.pre_dequeue_before < requested {
+                    if trace.pre_dequeue_before < requested_qpc {
                         return Err(
                             "pre-marker was acquired before its writer was requested".into()
                         );
