@@ -10,6 +10,7 @@ mod product_guard;
 mod recording_trace;
 mod render_tap;
 mod sessions;
+mod silent_guard;
 mod windows_test;
 
 use serde::{Deserialize, Serialize};
@@ -845,6 +846,17 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
         [worker, journal] if worker == "--mute-worker" => mute_worker(Path::new(journal)),
+        [worker, name, guid, mac, endpoint] if worker == "--silent-render-worker" => {
+            require_test_desktop()?;
+            verify_pins(name, guid, mac)?;
+            silent_guard::worker(endpoint.to_str().ok_or("invalid approved endpoint identifier")?)
+        }
+        [mode, name, guid, mac, endpoint, output] if mode == "guard-silent" => {
+            require_test_desktop()?;
+            verify_pins(name, guid, mac)?;
+            let approved = endpoint.to_str().ok_or("invalid approved endpoint identifier")?;
+            silent_guard::run([name, guid, mac], approved, Path::new(output))
+        }
         [mode, name, guid, mac] if mode == "inventory" => {
             require_test_desktop()?;
             verify_pins(name, guid, mac)?;
@@ -860,7 +872,7 @@ fn main() -> Result<()> {
             let mode = mode.to_str().ok_or("invalid E11 mode")?;
             run(mode, approved, output.into())
         }
-        _ => Err("usage: backstage-e11-audio-probe inventory GUEST MACHINE_GUID MAC\n       backstage-e11-audio-probe (levels|race|levels-causal|race-causal|levels-causal-process|race-causal-tap|guard-causal-tap) GUEST MACHINE_GUID MAC APPROVED_ENDPOINT NEW_OUTPUT_DIRECTORY".into()),
+        _ => Err("usage: backstage-e11-audio-probe inventory GUEST MACHINE_GUID MAC\n       backstage-e11-audio-probe (levels|race|levels-causal|race-causal|levels-causal-process|race-causal-tap|guard-causal-tap|guard-silent) GUEST MACHINE_GUID MAC APPROVED_ENDPOINT NEW_OUTPUT_DIRECTORY".into()),
     }
 }
 
