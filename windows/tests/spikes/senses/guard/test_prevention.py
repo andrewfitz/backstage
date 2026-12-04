@@ -64,7 +64,7 @@ def evidence(mode, index):
                 target_rows.append(target("key_edge", start + edge, down=down))
             else:
                 vk, scan = TEST_KEYS[letter]
-                key_rows.append(dict(event="key", qpc=start + edge, vk=vk, scan=scan,
+                key_rows.append(dict(event="key", qpc=start + edge, run_nonce=nonce, vk=vk, scan=scan,
                                      repeat=1, extended=False, down=down))
     stimulus_rows.append(trace("done", 65))
     event_rows.append(record("done", 70, **event_boundary))
@@ -152,6 +152,11 @@ class PreventionTests(unittest.TestCase):
         keys = self.phases["guarded"]["keys"]
         keys.insert(2, dict(keys[1]))
         with self.assertRaisesRegex(ValueError, "sink stream differs"):
+            self.run_checker()
+
+    def test_rejects_key_record_spliced_from_another_run(self):
+        self.phases["guarded"]["keys"][1]["run_nonce"] = "0" * 32
+        with self.assertRaisesRegex(ValueError, "run nonce mismatch"):
             self.run_checker()
 
     def test_rejects_guarded_challenger_text(self):

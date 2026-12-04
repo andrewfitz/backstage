@@ -57,10 +57,10 @@ static LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wparam
             const bool down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
             const auto metadata = static_cast<unsigned long>(lparam);
             std::printf("{\"event\":\"key\",\"elapsed_ms\":%llu,\"down\":%s,"
-                        "\"vk\":%u,\"scan\":%lu,\"repeat\":%lu,\"extended\":%s",
+                        "\"vk\":%u,\"scan\":%lu,\"repeat\":%lu,\"extended\":%s,\"run_nonce\":\"%ls\"",
                         elapsed(started), down ? "true" : "false", static_cast<unsigned>(wparam),
                         (metadata >> 16) & 0xff, metadata & 0xffff,
-                        (metadata & 0x1000000) ? "true" : "false");
+                        (metadata & 0x1000000) ? "true" : "false", runNonce ? runNonce : L"");
             if (runNonce) {
                 std::printf(",\"qpc\":%lld", counter);
             }

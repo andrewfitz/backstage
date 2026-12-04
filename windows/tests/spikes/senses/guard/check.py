@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 import sys
+import re
 from typing import Any
 
 
@@ -64,8 +65,11 @@ TEST_KEYS = {"a": (0x41, 0x1E), "s": (0x53, 0x1F), "d": (0x44, 0x20),
              "l": (0x4C, 0x26)}
 
 
-def sink_stream(path: Path) -> list[Key]:
+def sink_stream(path: Path, nonce: str | None = None) -> list[Key]:
     rows = object_log(path)[1:-1]
+    if nonce is not None:
+        require(all(row.get("run_nonce") == nonce for row in rows),
+                f"{path}: key record run nonce mismatch")
     require(all(row.get("event") == "key" for row in rows),
             f"{path}: unknown key-recorder event")
     times = [number(row, "elapsed_ms") for row in rows]
@@ -76,17 +80,29 @@ def sink_stream(path: Path) -> list[Key]:
 def check_e8(args: argparse.Namespace) -> dict[str, Any]:
     require(1 <= len(args.sequence) <= 200 and all(char in TEST_KEYS for char in args.sequence),
             "use 1 to 200 US-layout letters drawn from asdfjkl")
+    logs = {name: object_log(path) for name, path in {
+        "baseline": args.keys_baseline, "challenge_keys": args.keys_challenge,
+        "challenge_events": args.events_challenge, "guarded_keys": args.keys_guarded,
+        "guarded_events": args.events_guarded}.items()}
+    nonces = {name: rows[0].get("run_nonce") for name, rows in logs.items()}
+    require(all(isinstance(nonce, str) and re.fullmatch(r"[0-9a-f]{32}", nonce or "")
+                for nonce in nonces.values()), "E8 logs require a valid run nonce")
+    require(nonces["challenge_keys"] == nonces["challenge_events"],
+            "challenge key and foreground logs have different run nonces")
+    require(nonces["guarded_keys"] == nonces["guarded_events"],
+            "guarded key and foreground logs have different run nonces")
     expected = [Key(*TEST_KEYS[char], down, False)
                 for char in args.sequence for down in (True, False)]
-    require(sink_stream(args.keys_baseline) == expected,
+    require(sink_stream(args.keys_baseline, object_log(args.keys_baseline)[0]["run_nonce"]) == expected,
             "the hardware-only baseline did not deliver the exact key stream")
     require(events_saw_challenger(object_log(args.events_challenge)),
             "the unguarded control never gave focus to the challenger")
-    require(sink_stream(args.keys_challenge) != expected,
+    require(sink_stream(args.keys_challenge, object_log(args.keys_challenge)[0]["run_nonce"]) != expected,
             "the unguarded challenge did not disrupt hardware delivery")
     require(events_saw_challenger(object_log(args.events_guarded)),
             "the foreground recorder did not observe the contention needed to test replay")
-    guarded = sink_stream(args.keys_guarded)
+    guarded_log = object_log(args.keys_guarded)
+    guarded = sink_stream(args.keys_guarded, guarded_log[0]["run_nonce"])
     require(guarded == expected,
             f"guarded key delivery differs from the expected sequence ({len(guarded)} of "
             f"{len(expected)} expected messages observed)")
