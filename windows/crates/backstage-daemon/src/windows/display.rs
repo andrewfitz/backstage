@@ -776,10 +776,14 @@ impl Backend for DisplayBackend {
                 self.finish_app(id)?;
             }
         }
+        let mut first_error = None;
         for update in audio {
-            update.refresh()?;
+            if let Err(error) = update.refresh() {
+                first_error.get_or_insert(error);
+            }
         }
-        self.auto_send()
+        let auto_send = self.auto_send();
+        first_error.map_or(auto_send, Err)
     }
 
     fn drain_adoptions(&self) -> BackendResult<Vec<Adoption>> {
