@@ -201,21 +201,35 @@ begin
     Result := 24;
 end;
 
+procedure IncompleteUninstall(const Failure: String);
+begin
+  Log('BACKSTAGE_UNINSTALL_INCOMPLETE ' + Failure);
+  RaiseException(Failure);
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   GuardPath: String;
 begin
   if CurUninstallStep <> usPostUninstall then
     Exit;
-  if FileExists(FixedAppDir + '\backstage.exe') or FileExists(FixedAppDir + '\backstage-tray.exe') then
-    RaiseException('Backstage files remain on disk. Finish uninstall before removing its machine PATH.');
+  if FileExists(FixedAppDir + '\backstage.exe') or DirExists(FixedAppDir + '\backstage.exe') or
+     FileExists(FixedAppDir + '\backstage-tray.exe') or DirExists(FixedAppDir + '\backstage-tray.exe') then
+    IncompleteUninstall('Backstage files remain on disk. Retry uninstall before removing its machine PATH.');
+  if RegValueExists(HKLM64, AppFilesKey, 'Version') then
+    IncompleteUninstall('The installed Backstage version receipt remains. Retry uninstall.');
 
   GuardPath := FixedAppDir + '\' + GuardName;
   if RegValueExists(HKLM64, AppFilesKey, 'PathOwner') and not ApplyMachinePath(GuardPath, 'remove-path') then
-    RaiseException('Backstage app files were removed. Run backstage-install-guard.exe remove-path as administrator to finish machine PATH removal.');
-  if not DeleteFile(GuardPath) then
-    RaiseException('Backstage could not remove its machine guard.');
-  RemoveDir(FixedAppDir);
-  RegDeleteKeyIfEmpty(HKLM64, AppFilesKey);
+    IncompleteUninstall('Backstage app files were removed. Run backstage-install-guard.exe remove-path as administrator to finish machine PATH removal.');
+  if RegKeyExists(HKLM64, AppFilesKey) then
+  begin
+    if not RegDeleteKeyIfEmpty(HKLM64, AppFilesKey) or RegKeyExists(HKLM64, AppFilesKey) then
+      IncompleteUninstall('The Backstage app-file registry key remains. The machine guard was kept for recovery.');
+  end;
+  if not DeleteFile(GuardPath) or FileExists(GuardPath) or DirExists(GuardPath) then
+    IncompleteUninstall('Backstage could not remove its machine guard.');
+  // The native uninstaller can still have files open. The outer coordinator
+  // prunes the empty protected directories after this process exits.
   Log('BACKSTAGE_UNINSTALL_APPLIED');
 end;
