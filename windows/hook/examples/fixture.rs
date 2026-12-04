@@ -2,7 +2,17 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-#[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(
+    windows,
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        all(
+            feature = "abi-fixture-matrix",
+            any(target_arch = "x86", target_arch = "arm64ec")
+        )
+    )
+))]
 mod native {
     use backstage_fixture_hook::FixtureHook;
     use std::ffi::OsString;
@@ -166,12 +176,32 @@ mod native {
     }
 }
 
-#[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(
+    windows,
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        all(
+            feature = "abi-fixture-matrix",
+            any(target_arch = "x86", target_arch = "arm64ec")
+        )
+    )
+))]
 fn main() -> std::io::Result<()> {
     native::run()
 }
 
-#[cfg(not(all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))))]
+#[cfg(not(all(
+    windows,
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        all(
+            feature = "abi-fixture-matrix",
+            any(target_arch = "x86", target_arch = "arm64ec")
+        )
+    )
+)))]
 fn main() {
     eprintln!("The fixture requires native Win32 x64 or ARM64.");
 }

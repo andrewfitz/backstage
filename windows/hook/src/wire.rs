@@ -11,17 +11,49 @@ pub const FLAG_TASKBAR: u16 = 1;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u16)]
 pub enum Machine {
+    #[cfg(feature = "abi-fixture-matrix")]
+    X86 = 0x014c,
     X64 = 0x8664,
     Arm64 = 0xaa64,
+    #[cfg(feature = "abi-fixture-matrix")]
+    Arm64Ec = 0xa641,
 }
 
 impl Machine {
     /// Interprets the process and native machine values from IsWow64Process2.
     pub fn from_windows_machines(process_machine: u16, native_machine: u16) -> Result<Self, Error> {
-        if process_machine != 0 {
-            return Err(Error::Machine);
+        match (process_machine, native_machine) {
+            (0, 0x8664) => Ok(Self::X64),
+            (0, 0xaa64) => Ok(Self::Arm64),
+            _ => Err(Error::Machine),
         }
-        Self::try_from(native_machine)
+    }
+
+    /// Cross-check the kernel machine report against an independently identified fixture image.
+    #[cfg(feature = "abi-fixture-matrix")]
+    pub fn fixture_abi_matches(self, process: u16, native: u16) -> bool {
+        match self {
+            Self::X86 => matches!((process, native), (0, 0x014c) | (0x014c, 0x8664 | 0xaa64)),
+            Self::X64 => matches!((process, native), (0, 0x8664) | (0 | 0x8664, 0xaa64)),
+            Self::Arm64 => (process, native) == (0, 0xaa64),
+            Self::Arm64Ec => matches!((process, native), (0 | 0x8664, 0xaa64)),
+        }
+    }
+
+    /// ABI of this cooperating fixture build, independently of Windows emulation reporting.
+    #[cfg(feature = "abi-fixture-matrix")]
+    pub fn compiled_fixture() -> Option<Self> {
+        if cfg!(target_arch = "x86") {
+            Some(Self::X86)
+        } else if cfg!(target_arch = "x86_64") {
+            Some(Self::X64)
+        } else if cfg!(target_arch = "aarch64") {
+            Some(Self::Arm64)
+        } else if cfg!(target_arch = "arm64ec") {
+            Some(Self::Arm64Ec)
+        } else {
+            None
+        }
     }
 }
 
@@ -30,8 +62,12 @@ impl TryFrom<u16> for Machine {
 
     fn try_from(value: u16) -> Result<Self, Error> {
         match value {
+            #[cfg(feature = "abi-fixture-matrix")]
+            0x014c => Ok(Self::X86),
             0x8664 => Ok(Self::X64),
             0xaa64 => Ok(Self::Arm64),
+            #[cfg(feature = "abi-fixture-matrix")]
+            0xa641 => Ok(Self::Arm64Ec),
             _ => Err(Error::Machine),
         }
     }
@@ -440,5 +476,17 @@ mod tests {
                 Err(Error::Machine)
             );
         }
+    }
+
+    #[cfg(feature = "abi-fixture-matrix")]
+    #[test]
+    fn fixture_image_disambiguates_emulation_without_changing_the_native_gate() {
+        assert!(Machine::X86.fixture_abi_matches(0x014c, 0x8664));
+        assert!(Machine::X86.fixture_abi_matches(0x014c, 0xaa64));
+        assert!(Machine::Arm64Ec.fixture_abi_matches(0x8664, 0xaa64));
+        assert!(!Machine::Arm64Ec.fixture_abi_matches(0, 0x8664));
+        assert!(!Machine::Arm64.fixture_abi_matches(0x8664, 0xaa64));
+        assert!(Machine::from_windows_machines(0x014c, 0xaa64).is_err());
+        assert!(Machine::from_windows_machines(0xa641, 0xaa64).is_err());
     }
 }

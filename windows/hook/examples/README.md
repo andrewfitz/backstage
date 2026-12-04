@@ -59,6 +59,31 @@ cargo test --locked --test native_fixture -- --ignored --nocapture
 Use an EWDK build shell for the architecture under test. The static CRT flag
 keeps these fixtures independent of an installed MSVC redistributable.
 
+### Cooperative ABI fixture matrix
+
+For x86 on x64 or ARM64, x64 on ARM64, and ARM64EC on ARM64, build the
+standalone hook crate with the explicit `abi-fixture-matrix` feature. Use the
+matching EWDK libraries and Microsoft linker for ARM64EC. The final ARM64EC
+image carries an x64 COFF machine field; the test also checks the PE load
+configuration for ARM64EC metadata. Keep each target's test controller,
+fixture, and sibling DLL together.
+
+```powershell
+$target = 'i686-pc-windows-msvc'  # or arm64ec-pc-windows-msvc on ARM64
+$env:RUSTFLAGS = '-C target-feature=+crt-static'
+cargo build --locked --release --target $target --features abi-fixture-matrix --lib --example fixture
+Copy-Item "target/$target/release/backstage_fixture_hook.dll" "target/$target/release/examples/backstage_fixture_hook.dll"
+cargo test --locked --release --target $target --features abi-fixture-matrix --test native_fixture --no-run
+```
+
+Run only the exact sealed test executable in the disposable medium-integrity
+console. The `cooperative_refuses_primary_only` test needs one primary monitor.
+The `cooperative_startup` test requires a separately held test lease on an
+exact nonprimary monitor. Use `--ignored --exact <test> --nocapture` and keep
+the output and joined exit code. These tests record the cooperating fixture's
+same-ABI lifecycle; the production launcher's admission and E13 parent/child
+matrix still require their own evidence.
+
 The controller launches only the Cargo-built `fixture.exe` beside the staged
 DLL. It verifies the image and machine while the fixture is suspended and in its
 own kill-on-close job. It passes the opt-in channel and a separate observation

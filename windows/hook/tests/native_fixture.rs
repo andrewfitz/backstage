@@ -1,4 +1,14 @@
-#![cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
+#![cfg(all(
+    windows,
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        all(
+            feature = "abi-fixture-matrix",
+            any(target_arch = "x86", target_arch = "arm64ec")
+        )
+    )
+))]
 
 use backstage_fixture_hook::wire::{
     Bounds, FLAG_TASKBAR, Machine, Phase, RESPONSE_LEN, Request, Response,
@@ -242,11 +252,16 @@ impl Child {
             QueryFullProcessImageNameW(process.as_raw_handle(), 0, image.as_mut_ptr(), &mut length)
         })?;
         let child_image = OsString::from_wide(&image[..length as usize]);
-        if std::fs::canonicalize(child_image)? != std::fs::canonicalize(fixture)?
+        if std::fs::canonicalize(&child_image)? != std::fs::canonicalize(fixture)?
             || machine_for(process.as_raw_handle())? != machine_for(unsafe { GetCurrentProcess() })?
         {
             return Err(io::Error::other("unexpected fixture image or architecture"));
         }
+        #[cfg(feature = "abi-fixture-matrix")]
+        backstage_fixture_hook::verify_fixture_exe(
+            &mut File::open(child_image)?,
+            machine_for(process.as_raw_handle())?,
+        )?;
         Ok(Self {
             job,
             process,
@@ -387,7 +402,12 @@ fn machine_for(handle: HANDLE) -> io::Result<Machine> {
     let mut process = 0;
     let mut native = 0;
     checked(unsafe { IsWow64Process2(handle, &mut process, &mut native) })?;
-    Machine::from_windows_machines(process, native).map_err(io::Error::other)
+    #[cfg(not(feature = "abi-fixture-matrix"))]
+    return Machine::from_windows_machines(process, native).map_err(io::Error::other);
+    #[cfg(feature = "abi-fixture-matrix")]
+    Machine::compiled_fixture()
+        .filter(|machine| machine.fixture_abi_matches(process, native))
+        .ok_or_else(|| io::Error::other("fixture execution ABI differs"))
 }
 
 fn require_interactive_user() -> io::Result<()> {
@@ -658,6 +678,8 @@ fn cooperative_startup() -> Result<(), Box<dyn std::error::Error>> {
                 request.machine = match machine {
                     Machine::X64 => Machine::Arm64,
                     Machine::Arm64 => Machine::X64,
+                    #[cfg(feature = "abi-fixture-matrix")]
+                    Machine::X86 | Machine::Arm64Ec => Machine::Arm64,
                 };
             }
             "bounds" => request.bounds.left += 1,

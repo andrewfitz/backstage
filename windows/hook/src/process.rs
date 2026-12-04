@@ -44,6 +44,7 @@ pub(crate) fn current_identity() -> io::Result<Identity> {
     let mut process_machine = 0;
     let mut native_machine = 0;
     check(unsafe { IsWow64Process2(process, &mut process_machine, &mut native_machine) })?;
+    #[cfg(not(feature = "abi-fixture-matrix"))]
     let machine = Machine::from_windows_machines(process_machine, native_machine)
         .ok()
         .filter(|machine| Some(*machine) == compiled_machine())
@@ -53,6 +54,17 @@ pub(crate) fn current_identity() -> io::Result<Identity> {
                 "fixture hook requires matching native x64 or ARM64",
             )
         })?;
+    #[cfg(feature = "abi-fixture-matrix")]
+    let machine = {
+        let machine = Machine::compiled_fixture()
+            .filter(|machine| machine.fixture_abi_matches(process_machine, native_machine))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::Unsupported, "fixture execution ABI differs")
+            })?;
+        let mut executable = std::fs::File::open(std::env::current_exe()?)?;
+        crate::image::verify_fixture_exe(&mut executable, machine)?;
+        machine
+    };
 
     let mut birth = FILETIME::default();
     let mut exit = FILETIME::default();
@@ -67,6 +79,7 @@ pub(crate) fn current_identity() -> io::Result<Identity> {
     })
 }
 
+#[cfg(not(feature = "abi-fixture-matrix"))]
 fn compiled_machine() -> Option<Machine> {
     if cfg!(target_arch = "x86_64") {
         Some(Machine::X64)

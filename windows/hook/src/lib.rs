@@ -16,5 +16,9 @@ mod process;
 #[cfg(windows)]
 pub use client::FixtureHook;
 
+#[cfg(all(windows, feature = "abi-fixture-matrix"))]
+#[doc(hidden)]
+pub use image::verify_fixture_exe;
+
 pub const CHANNEL_ENV: &str = "BACKSTAGE_FIXTURE_HOOK_V1";
 pub const RELEASE: u8 = 1;
