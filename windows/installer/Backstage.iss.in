@@ -72,14 +72,32 @@ begin
   Result := ExpandConstant('{commonpf64}\Backstage');
 end;
 
+function ReadUpdaterOwnership(var Owned: Boolean): Boolean;
+var
+  Receipt: Cardinal;
+begin
+  Owned := False;
+  Result := True;
+  if not RegValueExists(HKLM64, AppFilesKey, UpdaterOwnershipValue) then
+    Exit;
+  if not RegQueryDWordValue(HKLM64, AppFilesKey, UpdaterOwnershipValue, Receipt) then
+  begin
+    Result := False;
+    Exit;
+  end;
+  Owned := Receipt = 1;
+  Result := Owned;
+end;
+
 // A package without the updater replaces the prior uninstall log. Keep the
 // ownership receipt until setup or uninstall has removed the owned executable.
 function RemoveOwnedUpdater: Boolean;
 var
   Filename: String;
+  Owned: Boolean;
 begin
-  Result := True;
-  if not RegValueExists(HKLM64, AppFilesKey, UpdaterOwnershipValue) then
+  Result := ReadUpdaterOwnership(Owned);
+  if not Result or not Owned then
     Exit;
   Filename := FixedAppDir + '\' + UpdaterName;
   if DirExists(Filename) or (FileExists(Filename) and not DeleteFile(Filename)) then
@@ -154,11 +172,16 @@ function CheckExistingInstallation: String;
 var
   InstalledText: String;
   InstalledVersion, PackageVersion: Int64;
+  UpdaterOwned: Boolean;
 begin
   Result := '';
+  if not ReadUpdaterOwnership(UpdaterOwned) then
+  begin
+    Result := 'The Backstage updater ownership receipt is invalid.';
+    Exit;
+  end;
   if DirExists(FixedAppDir + '\' + UpdaterName) or
-     (FileExists(FixedAppDir + '\' + UpdaterName) and
-      not RegValueExists(HKLM64, AppFilesKey, UpdaterOwnershipValue)) then
+     (FileExists(FixedAppDir + '\' + UpdaterName) and not UpdaterOwned) then
   begin
     Result := 'The install directory already contains an updater of unknown ownership.';
     Exit;
@@ -201,12 +224,17 @@ end;
 function InitializeUninstall: Boolean;
 var
   Failure: String;
+  UpdaterOwned: Boolean;
 begin
   Result := False;
   if CompareText(ExpandConstant('{app}'), FixedAppDir) <> 0 then
     Failure := 'Backstage needs the native Program Files install directory.'
   else
+  begin
     Failure := AcquireGuard(FixedAppDir + '\' + GuardName, FixedAppDir);
+    if (Failure = '') and not ReadUpdaterOwnership(UpdaterOwned) then
+      Failure := 'The Backstage updater ownership receipt is invalid.';
+  end;
   if Failure <> '' then
   begin
     Log(Failure);

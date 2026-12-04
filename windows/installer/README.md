@@ -62,6 +62,11 @@ Capture the setup log and installed file hashes.
    verify the managed updater is removed. Repeat with the updater included
    and verify generated uninstall removes it. If an updater process prevents
    removal, close it and retry the reported setup or uninstall failure.
+6. With an updater-bearing package installed, save the native HKLM app-files
+   receipt and temporarily set `UpdaterOwned` to a DWORD value of 0. Verify
+   repair, upgrade and uninstall fail before replacing or deleting the updater.
+   Repeat using a string value of `1`, then restore the DWORD value of 1 and
+   verify uninstall succeeds.
 
 To include machine PATH in the qualification, first snapshot the raw registry
 value and its type. Add `/MACHINEPATH=1` to the setup arguments alongside
