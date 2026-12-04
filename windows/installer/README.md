@@ -50,9 +50,16 @@ Capture the setup log and installed file hashes.
    Apps & features to uninstall. Check the three files, version receipt and
    uninstaller registration against the initial snapshot.
 
-For separate machine PATH qualification, take a snapshot of the raw registry
-value and its type. With all Backstage sessions closed, run these commands
-from an administrative shell:
+To include machine PATH in the qualification, first snapshot the raw registry
+value and its type. Add `/MACHINEPATH=1` to the setup arguments alongside
+`/APPFILES=1`. Setup holds both machine leases while it registers PATH after
+the app files commit. Exit code 24 means the app files installed and PATH
+registration still needs a retry. Uninstall removes an owned PATH entry after
+it removes the executables. A PATH removal error leaves the guard and receipt
+available for recovery.
+
+With all Backstage sessions closed, use these administrative commands for
+standalone qualification and recovery:
 
 ```powershell
 & "$env:ProgramFiles\Backstage\backstage-install-guard.exe" register-path
@@ -62,13 +69,13 @@ from an administrative shell:
 The guard commits the PATH edit and ownership receipt together. Repeat
 registration to check idempotence. Confirm that removal restores the raw
 baseline, preserves unrelated edits, and leaves a preexisting Backstage
-entry unclaimed. The uninstaller requires removal of any Backstage-owned
-entry before discarding the guard executable. These commands require the
-guard built with machine PATH support.
+entry unclaimed. The uninstaller retains its guard if it cannot remove an
+owned PATH entry. These commands require the guard built with machine PATH
+support.
 
 The qualified scope is the app files and their registration. The product
 installer remains gated on Windows edition and backend qualification,
-driver and child-session setup, integration of machine PATH registration,
+driver and child-session setup, native qualification of machine PATH registration,
 invoking-user cleanup, and native lifecycle evidence. This package uses no
 per-user setup step. Invoke the installed CLI by its full path during the
 test.

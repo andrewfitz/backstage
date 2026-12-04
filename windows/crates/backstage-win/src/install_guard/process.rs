@@ -13,6 +13,7 @@ use windows_sys::Win32::{
         ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
     },
     Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
+    Storage::FileSystem::GetFinalPathNameByHandleW,
     System::{
         Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
@@ -130,7 +131,7 @@ pub(super) fn open_exact_parent() -> io::Result<Handle> {
 }
 
 impl Handle {
-    pub(super) fn transfer(&self, files: [&File; 2]) -> io::Result<()> {
+    pub(super) fn transfer(&self, files: [&File; 2]) -> io::Result<[usize; 2]> {
         let current = unsafe { GetCurrentProcess() };
         let mut remote = [null_mut(); 2];
         for (index, file) in files.into_iter().enumerate() {
@@ -164,7 +165,52 @@ impl Handle {
                 return Err(error);
             }
         }
-        Ok(())
+        Ok(remote.map(|handle| handle as usize))
+    }
+
+    pub(super) fn duplicate_lease(&self, raw: usize, expected: &Path) -> io::Result<Self> {
+        let mut local = null_mut();
+        if unsafe {
+            DuplicateHandle(
+                self.0,
+                raw as HANDLE,
+                GetCurrentProcess(),
+                &mut local,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let lease = Self(local);
+        let mut name = vec![0u16; 32_768];
+        let length =
+            unsafe { GetFinalPathNameByHandleW(lease.0, name.as_mut_ptr(), name.len() as u32, 0) };
+        if length == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if length as usize >= name.len() {
+            return Err(io::Error::other(
+                "setup lease path exceeds the native path limit",
+            ));
+        }
+        let actual = PathBuf::from(OsString::from_wide(&name[..length as usize]));
+        if actual != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "setup lease has the wrong file identity",
+            ));
+        }
+        let share_probe = File::open(expected);
+        if !matches!(share_probe, Err(error) if error.raw_os_error() == Some(32)) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "setup lease must exclude other opens",
+            ));
+        }
+        Ok(lease)
     }
 }
 

@@ -48,24 +48,50 @@ impl InstalledMachine {
 }
 
 /// Transfer both setup leases to the exact process which invoked this helper.
-pub fn acquire_install_guard() -> Result<(), (u8, String)> {
+pub fn acquire_install_guard() -> Result<[usize; 2], (u8, String)> {
     transfer_install_leases().map_err(report_failure)
 }
 
 /// Apply reversible PATH registration as a separate, elevated operation.
 pub fn update_machine_path(action: Action) -> Result<(), (u8, String)> {
-    with_setup_leases(|install, _, _| {
-        if matches!(action, Action::Register) && !install.join("backstage.exe").is_file() {
-            return Err(
-                io::Error::new(io::ErrorKind::NotFound, "Backstage app files are missing").into(),
-            );
-        }
-        if machine_path::update(action, install)? {
-            notify_environment_change();
-        }
-        Ok(())
-    })
-    .map_err(report_failure)
+    with_setup_leases(|install, _, _| apply_path(action, install)).map_err(report_failure)
+}
+
+/// Change PATH while the elevated installer holds the transferred leases.
+pub fn update_machine_path_under_install_guard(
+    action: Action,
+    owner: usize,
+    gate: usize,
+) -> Result<(), (u8, String)> {
+    let run = || {
+        process::require_elevated()?;
+        let parent = process::open_exact_parent()?;
+        let state = known_folder(&FOLDERID_ProgramData)?.join(PRODUCT_DIRECTORY);
+        validate(&state)?;
+        let state = fs::canonicalize(state)?;
+        let owner_path = state.join(OWNER_LOCK);
+        let gate_path = state.join(MachineLaunchGate::FILE_NAME);
+        directory::validate_plain(&owner_path, false)?;
+        directory::validate_plain(&gate_path, false)?;
+        let _owner = parent.duplicate_lease(owner, &owner_path)?;
+        let _gate = parent.duplicate_lease(gate, &gate_path)?;
+        let install = known_folder(&FOLDERID_ProgramFiles)?.join(PRODUCT_DIRECTORY);
+        validate(&install)?;
+        apply_path(action, &install)
+    };
+    run().map_err(report_failure)
+}
+
+fn apply_path(action: Action, install: &Path) -> Result<(), Failure> {
+    if matches!(action, Action::Register) && !install.join("backstage.exe").is_file() {
+        return Err(
+            io::Error::new(io::ErrorKind::NotFound, "Backstage app files are missing").into(),
+        );
+    }
+    if machine_path::update(action, install)? {
+        notify_environment_change();
+    }
+    Ok(())
 }
 
 fn notify_environment_change() {
@@ -109,18 +135,15 @@ impl From<io::Error> for Failure {
     }
 }
 
-fn transfer_install_leases() -> Result<(), Failure> {
+fn transfer_install_leases() -> Result<[usize; 2], Failure> {
     process::require_elevated()?;
     let parent = process::open_exact_parent()?;
-    with_setup_leases(|_, owner, gate| {
-        parent.transfer([owner, gate])?;
-        Ok(())
-    })
+    with_setup_leases(|_, owner, gate| Ok(parent.transfer([owner, gate])?))
 }
 
-fn with_setup_leases(
-    run: impl FnOnce(&Path, &File, &File) -> Result<(), Failure>,
-) -> Result<(), Failure> {
+fn with_setup_leases<T>(
+    run: impl FnOnce(&Path, &File, &File) -> Result<T, Failure>,
+) -> Result<T, Failure> {
     process::require_elevated()?;
     let state = known_folder(&FOLDERID_ProgramData)?.join(PRODUCT_DIRECTORY);
     provision(&state)?;

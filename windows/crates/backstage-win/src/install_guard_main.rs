@@ -2,14 +2,28 @@
 fn main() -> std::process::ExitCode {
     let mut args = std::env::args_os().skip(1);
     use backstage_win::MachinePathAction;
-    let command = args.next().and_then(|arg| arg.into_string().ok());
-    let result = match (command.as_deref(), args.next()) {
-        (Some("acquire"), None) => backstage_win::acquire_install_guard(),
-        (Some("register-path"), None) => {
-            backstage_win::update_machine_path(MachinePathAction::Register)
-        }
-        (Some("remove-path"), None) => {
-            backstage_win::update_machine_path(MachinePathAction::Remove)
+    let args: Vec<_> = args.by_ref().collect();
+    let parse = |index: usize| args.get(index).and_then(|argument| argument.to_str());
+    let result = match (parse(0), args.len()) {
+        (Some("acquire"), 1) => backstage_win::acquire_install_guard().map(|[owner, gate]| {
+            println!("BACKSTAGE_LEASE {owner} {gate}");
+        }),
+        (Some("register-path" | "remove-path"), 1 | 3) => {
+            let action = if parse(0) == Some("register-path") {
+                MachinePathAction::Register
+            } else {
+                MachinePathAction::Remove
+            };
+            if args.len() == 1 {
+                backstage_win::update_machine_path(action)
+            } else if let (Some(owner), Some(gate)) = (
+                parse(1).and_then(|value| value.parse().ok()),
+                parse(2).and_then(|value| value.parse().ok()),
+            ) {
+                backstage_win::update_machine_path_under_install_guard(action, owner, gate)
+            } else {
+                Err((2, "invalid installer lease handles".into()))
+            }
         }
         _ => {
             eprintln!("usage: backstage-install-guard acquire|register-path|remove-path");

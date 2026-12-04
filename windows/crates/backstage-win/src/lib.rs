@@ -13,7 +13,10 @@ pub use wgc::try_get_next_frame;
 #[cfg(windows)]
 mod install_guard;
 #[cfg(windows)]
-pub use install_guard::{InstalledMachine, acquire_install_guard, known_folder, update_machine_path};
+pub use install_guard::{
+    InstalledMachine, acquire_install_guard, known_folder, update_machine_path,
+    update_machine_path_under_install_guard,
+};
 
 #[cfg(any(windows, test))]
 #[path = "../../../installer/machine_path.rs"]
