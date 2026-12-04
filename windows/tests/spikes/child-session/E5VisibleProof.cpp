@@ -116,6 +116,12 @@ bool duplex_byte(HANDLE pipe, HANDLE fixture, char& value, bool writing, ULONGLO
     return true;
 }
 
+// These bounded exit codes accompany startup_refused in the supervisor log.
+enum class StartupExit : int {
+    verified = 0, challenge = 60, transport, pipe_type, fixture, region,
+    viewer_process, control, root, client_dimensions, client_mapping, monitor_bounds, sample_hit, wgc_target
+};
+
 class ViewerTransport final : public e5_proof::Transport {
 public:
     ViewerTransport(e5_capture::Target target, e5_capture::Region region, Fixture fixture, HANDLE commands, HANDLE replies,
@@ -126,20 +132,12 @@ public:
     void pause() override { Sleep(20); }
 
     bool startup_verified() override {
-#ifdef BACKSTAGE_E5_CLOAK_PROOF
-        const auto request = wgc_request();
-        return duplex_ && duplex_peer() && GetFileType(commands_) == FILE_TYPE_PIPE &&
-               exact_fixture_process(fixture_) && backstage_e5_wgc_target_ready(&request) == 1;
-#else
-        RECT bounds{};
-        DWORD thread = 0;
-        return (duplex_ ? duplex_peer() : commands_ != replies_) && GetFileType(commands_) == FILE_TYPE_PIPE &&
-               GetFileType(replies_) == FILE_TYPE_PIPE && exact_fixture_process(fixture_) &&
-               e5_capture::within(target_.width, target_.height, region_) &&
-               e5_capture::verify_process(target_) &&
-               e5_capture::visible_region(target_, region_, bounds, thread);
-#endif
+        startupExit_ = check_startup();
+        return startupExit_ == StartupExit::verified;
     }
+
+    StartupExit startup_exit() const { return startupExit_; }
+
 
     bool send(char command) override {
         DWORD written = 0;
@@ -223,6 +221,35 @@ public:
 #endif
 
 private:
+    StartupExit startupExit_ = StartupExit::challenge;
+
+    StartupExit check_startup() const {
+        if (duplex_ ? !duplex_peer() : commands_ == replies_) return StartupExit::transport;
+        if (GetFileType(commands_) != FILE_TYPE_PIPE || GetFileType(replies_) != FILE_TYPE_PIPE)
+            return StartupExit::pipe_type;
+        if (!exact_fixture_process(fixture_)) return StartupExit::fixture;
+#ifdef BACKSTAGE_E5_CLOAK_PROOF
+        const auto request = wgc_request();
+        return duplex_ && backstage_e5_wgc_target_ready(&request) == 1
+            ? StartupExit::verified : StartupExit::wgc_target;
+#else
+        if (!e5_capture::within(target_.width, target_.height, region_)) return StartupExit::region;
+        if (!e5_capture::verify_process(target_)) return StartupExit::viewer_process;
+        RECT bounds{};
+        DWORD thread = 0;
+        using Status = e5_capture::VisibleRegionStatus;
+        switch (e5_capture::check_visible_region(target_, region_, bounds, thread)) {
+        case Status::verified: return StartupExit::verified;
+        case Status::control: return StartupExit::control;
+        case Status::root: return StartupExit::root;
+        case Status::client_dimensions: return StartupExit::client_dimensions;
+        case Status::client_mapping: return StartupExit::client_mapping;
+        case Status::monitor_bounds: return StartupExit::monitor_bounds;
+        case Status::sample_hit: return StartupExit::sample_hit;
+        }
+        return StartupExit::viewer_process;
+#endif
+    }
 #ifdef BACKSTAGE_E5_CLOAK_PROOF
     std::uint32_t wgcResult_ = 0;
     WgcRequest wgc_request() const {
@@ -303,5 +330,6 @@ int main(int argc, char** argv) {
 #else
     std::printf("{\"event\":\"visible_frame_proof\",\"result\":\"%s\"}\n", result_name(result));
 #endif
+    if (result == e5_proof::Result::refused) return static_cast<int>(transport.startup_exit());
     return result == e5_proof::Result::captured ? EXIT_SUCCESS : EXIT_FAILURE;
 }

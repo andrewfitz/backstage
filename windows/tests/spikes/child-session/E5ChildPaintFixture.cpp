@@ -142,7 +142,8 @@ enum class InvitationExit : int {
     grant_missing = 30, grant_recheck, parent_console, parent_pipe_pid, parent_pipe_session,
     parent_process_pid, parent_process_ended, parent_birth_query, parent_birth_mismatch,
     parent_image_query, parent_image_mismatch, self_token_open, parent_token_open,
-    self_token_identity, parent_token_identity, parent_user_mismatch
+    self_token_identity, parent_token_identity, parent_user_mismatch,
+    paint_pipe_type = 50, paint_class, paint_ready, paint_start_command, paint_child_recheck
 };
 
 InvitationExit win32_exit(InvitationExit fallback, unsigned category, DWORD error) {
@@ -367,22 +368,31 @@ int main(int argc, char** argv) {
         enrolled ? rendezvous.value :
 #endif
         GetStdHandle(STD_INPUT_HANDLE);
+    const HANDLE output =
 #ifdef BACKSTAGE_E5_CHILD_RENDEZVOUS
-    const HANDLE output = enrolled ? rendezvous.value : GetStdHandle(STD_OUTPUT_HANDLE);
-    if (GetFileType(input) != FILE_TYPE_PIPE || GetFileType(output) != FILE_TYPE_PIPE)
-#else
-    if (GetFileType(input) != FILE_TYPE_PIPE || GetFileType(GetStdHandle(STD_OUTPUT_HANDLE)) != FILE_TYPE_PIPE)
+        enrolled ? rendezvous.value :
 #endif
-        return EXIT_FAILURE;
+        GetStdHandle(STD_OUTPUT_HANDLE);
+#ifdef BACKSTAGE_E5_CHILD_RENDEZVOUS
+    const auto startupExit = [enrolled](InvitationExit reason) {
+        return enrolled ? static_cast<int>(reason) : EXIT_FAILURE;
+    };
+#else
+    enum class InvitationExit { paint_pipe_type, paint_class, paint_ready, paint_start_command, paint_child_recheck };
+    const auto startupExit = [](InvitationExit) { return EXIT_FAILURE; };
+#endif
+    if (GetFileType(input) != FILE_TYPE_PIPE || GetFileType(output) != FILE_TYPE_PIPE)
+        return startupExit(InvitationExit::paint_pipe_type);
 
     const HINSTANCE instance = GetModuleHandleW(nullptr);
     WNDCLASSW windowType{};
     windowType.lpfnWndProc = window_proc;
     windowType.hInstance = instance;
     windowType.lpszClassName = windowClass;
-    if (!RegisterClassW(&windowType) || !report("ready\n") || !receive(input, deadline, 'A') ||
-        !at_child_desktop(expectedSession, expectedLogon))
-        return EXIT_FAILURE;
+    if (!RegisterClassW(&windowType)) return startupExit(InvitationExit::paint_class);
+    if (!report("ready\n")) return startupExit(InvitationExit::paint_ready);
+    if (!receive(input, deadline, 'A')) return startupExit(InvitationExit::paint_start_command);
+    if (!at_child_desktop(expectedSession, expectedLogon)) return startupExit(InvitationExit::paint_child_recheck);
 
     const std::string_view paintNonce =
 #ifdef BACKSTAGE_E5_CHILD_RENDEZVOUS

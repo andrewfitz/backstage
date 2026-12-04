@@ -38,26 +38,30 @@ inline bool verify_process(const Target& target) {
     return (static_cast<std::uint64_t>(created.dwHighDateTime) << 32 | created.dwLowDateTime) == target.created;
 }
 
-inline bool visible_region(const Target& target, Region region, RECT& screen, DWORD& thread) {
+enum class VisibleRegionStatus {
+    verified, control, root, client_dimensions, client_mapping, monitor_bounds, sample_hit
+};
+
+inline VisibleRegionStatus check_visible_region(const Target& target, Region region, RECT& screen, DWORD& thread) {
     DWORD owner = 0;
     thread = GetWindowThreadProcessId(target.window, &owner);
     if (thread == 0 || (target.windowThread != 0 && thread != target.windowThread) ||
         owner != target.pid || !IsWindowVisible(target.window))
-        return false;
+        return VisibleRegionStatus::control;
     const HWND root = GetAncestor(target.window, GA_ROOT);
     DWORD rootOwner = 0, cloak = 0;
     if (!root || !GetWindowThreadProcessId(root, &rootOwner) || rootOwner != target.pid || IsIconic(root) ||
         FAILED(DwmGetWindowAttribute(root, DWMWA_CLOAKED, &cloak, sizeof(cloak))) || cloak != 0)
-        return false;
+        return VisibleRegionStatus::root;
 
     RECT client{};
     if (!GetClientRect(target.window, &client) || client.right != target.width || client.bottom != target.height)
-        return false;
+        return VisibleRegionStatus::client_dimensions;
     POINT origin{region.left, region.top}, end{region.left + region.width, region.top + region.height};
     if (!ClientToScreen(target.window, &origin) || !ClientToScreen(target.window, &end) ||
         static_cast<std::int64_t>(end.x) - origin.x != region.width ||
         static_cast<std::int64_t>(end.y) - origin.y != region.height)
-        return false;
+        return VisibleRegionStatus::client_mapping;
     screen = {origin.x, origin.y, end.x, end.y};
     MONITORINFO monitor{};
     monitor.cbSize = sizeof(monitor);
@@ -65,7 +69,7 @@ inline bool visible_region(const Target& target, Region region, RECT& screen, DW
     if (!display || !GetMonitorInfoW(display, &monitor) ||
         screen.left < monitor.rcMonitor.left || screen.top < monitor.rcMonitor.top ||
         screen.right > monitor.rcMonitor.right || screen.bottom > monitor.rcMonitor.bottom)
-        return false;
+        return VisibleRegionStatus::monitor_bounds;
 
     for (int y = 0; y < e5_paint::gridSide; ++y) {
         for (int x = 0; x < e5_paint::gridSide; ++x) {
@@ -74,10 +78,14 @@ inline bool visible_region(const Target& target, Region region, RECT& screen, DW
             DWORD hitPid = 0;
             if (!hit || !GetWindowThreadProcessId(hit, &hitPid) || hitPid != target.pid ||
                 (hit != target.window && !IsChild(target.window, hit)))
-                return false;
+                return VisibleRegionStatus::sample_hit;
         }
     }
-    return true;
+    return VisibleRegionStatus::verified;
+}
+
+inline bool visible_region(const Target& target, Region region, RECT& screen, DWORD& thread) {
+    return check_visible_region(target, region, screen, thread) == VisibleRegionStatus::verified;
 }
 
 inline bool capture_visible(const Target& target, Region region, Frame& frame) {
