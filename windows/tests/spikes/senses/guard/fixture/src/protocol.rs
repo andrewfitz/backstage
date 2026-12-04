@@ -7,6 +7,7 @@ pub enum Mode {
     Guarded,
     PreShow,
     FocusControl,
+    FocusRepeat,
 }
 
 impl Mode {
@@ -17,6 +18,7 @@ impl Mode {
             Self::Guarded => "guarded",
             Self::PreShow => "pre-show",
             Self::FocusControl => "focus-control",
+            Self::FocusRepeat => "focus-repeat",
         }
     }
 
@@ -55,6 +57,7 @@ pub fn config(args: &[String]) -> io::Result<Config> {
         "guarded" => Mode::Guarded,
         "pre-show" => Mode::PreShow,
         "focus-control" => Mode::FocusControl,
+        "focus-repeat" => Mode::FocusRepeat,
         _ => return Err(bad_config()),
     };
     Ok(Config {
@@ -68,7 +71,7 @@ pub fn config(args: &[String]) -> io::Result<Config> {
 fn bad_config() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "usage: e8-fixture --run-nonce NONCE --mode baseline|unguarded|guarded|pre-show|focus-control --x X --y Y",
+        "usage: e8-fixture --run-nonce NONCE --mode baseline|unguarded|guarded|pre-show|focus-control|focus-repeat --x X --y Y",
     )
 }
 
@@ -84,6 +87,7 @@ mod tests {
             Mode::Guarded,
             Mode::PreShow,
             Mode::FocusControl,
+            Mode::FocusRepeat,
         ] {
             let arguments = [
                 "--run-nonce",

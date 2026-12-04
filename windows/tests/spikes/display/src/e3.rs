@@ -39,6 +39,7 @@ use windows::Win32::{
         Com::CoTaskMemFree,
         Performance::{QueryPerformanceCounter, QueryPerformanceFrequency},
         RemoteDesktop::ProcessIdToSessionId,
+        SystemInformation::GetTickCount64,
         Threading::{
             CREATE_NO_WINDOW, GetCurrentProcess, GetCurrentProcessId, GetProcessTimes, OpenProcess,
             OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -82,6 +83,7 @@ enum Phase {
     CursorRepeat(CursorRepeat),
     Intrusion,
     IntrusionYield,
+    IntrusionRepeat(u32),
     Elevation,
     PreShow,
 }
@@ -111,6 +113,8 @@ impl Case {
             (MEDIUM, "cursor-owned-setup-64-guarded") => Phase::CursorWideCommission,
             (MEDIUM, "intrusion") => Phase::Intrusion,
             (MEDIUM, "intrusion-yield") => Phase::IntrusionYield,
+            (MEDIUM, "intrusion-repeat-2") => Phase::IntrusionRepeat(2),
+            (MEDIUM, "intrusion-repeat-10000") => Phase::IntrusionRepeat(LIMIT),
             (HIGH, "elevation") => Phase::Elevation,
             (MEDIUM, phase) => Phase::CursorRepeat(
                 CursorRepeat::parse(phase).context("Unsupported ordinary E3 phase")?,
@@ -623,6 +627,7 @@ impl Fixture {
             QueryPerformanceFrequency(&mut frequency)?;
             QueryPerformanceCounter(&mut qpc)?;
         }
+        let tick = unsafe { GetTickCount64() } as u32;
         let mut owner = 0;
         ensure!(
             qpc > 0
@@ -636,6 +641,7 @@ impl Fixture {
         );
         Ok(json!({
             "event":event, "run_nonce":ready["run_nonce"], "qpc":qpc, "qpc_frequency":frequency,
+            "tick32_ms":tick,
             "foreground_pid":self.pid, "foreground_birth_100ns":self.birth,
             "foreground_window":format!("{:#x}", self.hwnd.0 as usize),
             "foreground_thread":self.thread, "foreground_integrity":integrity,
@@ -1036,8 +1042,14 @@ pub(crate) fn run(case: Case, path: &Path, verify: impl Fn() -> Result<()>) -> R
             crate::windows_topology::require_nonprimary_monitor(path)
         });
     }
-    let cooperative_yield = case.phase == Phase::IntrusionYield;
-    let (mut launcher, ready) = if cooperative_yield {
+    let repeated = match case.phase {
+        Phase::IntrusionRepeat(trials) => Some(trials),
+        _ => None,
+    };
+    let cooperative_yield = case.phase == Phase::IntrusionYield || repeated.is_some();
+    let (mut launcher, ready) = if repeated.is_some() {
+        Launcher::spawn_fixture(slot, "focus-repeat", "ready")?
+    } else if cooperative_yield {
         Launcher::spawn_fixture(slot, "focus-control", "ready")?
     } else {
         Launcher::spawn(slot)?
@@ -1118,7 +1130,7 @@ pub(crate) fn run(case: Case, path: &Path, verify: impl Fn() -> Result<()>) -> R
     }
     let lease = Lease(GuardLease::new());
     let timing = CursorTrial::default();
-    let monitored = GuardScope {
+    let monitored = || GuardScope {
         private_session: lease.0.clone(),
         slots: vec![GuardSlot {
             bounds: slot,
@@ -1147,7 +1159,7 @@ pub(crate) fn run(case: Case, path: &Path, verify: impl Fn() -> Result<()>) -> R
                     .as_str()
                     .context("Missing cursor run nonce")?,
             },
-            monitored,
+            monitored(),
             &commands,
             check,
             || launcher.finish(&ready),
@@ -1227,11 +1239,11 @@ pub(crate) fn run(case: Case, path: &Path, verify: impl Fn() -> Result<()>) -> R
         launcher.finish(&ready)?;
         return emit(json!({"event":"done"}));
     }
-    let actor = if matches!(case.phase, Phase::Baseline | Phase::FocusBaseline) {
+    let mut actor = if matches!(case.phase, Phase::Baseline | Phase::FocusBaseline) {
         None
     } else {
         let started = GuardActor::start_e3(
-            monitored,
+            monitored(),
             sink.hwnd.0 as usize,
             ProcessIdentity {
                 pid: sink.pid,
@@ -1271,115 +1283,196 @@ pub(crate) fn run(case: Case, path: &Path, verify: impl Fn() -> Result<()>) -> R
 
     if matches!(
         case.phase,
-        Phase::Intrusion | Phase::IntrusionYield | Phase::FocusBaseline
+        Phase::Intrusion | Phase::IntrusionYield | Phase::IntrusionRepeat(_) | Phase::FocusBaseline
     ) {
-        commands.expect("focus")?;
-        check(true)?;
-        ensure!(
-            actor
-                .as_ref()
-                .is_none_or(|actor| actor.status() == GuardActorStatus::Active),
-            "Guard stopped before the owned focus request"
-        );
-        launcher.send("attempt 1")?;
-        let attempt = if cooperative_yield {
-            launcher.receive_within(Duration::from_millis(500))?
-        } else {
-            launcher.receive()?
-        };
-        ensure!(
-            attempt["event"] == "activation_attempt"
-                && attempt["attempt_id"] == 1
-                && attempt["native_dispatch"] == true
-                && attempt["run_nonce"] == ready["run_nonce"]
-                && attempt["fixture_pid"] == fixture.pid
-                && attempt["fixture_birth_100ns"] == fixture.birth,
-            "Expected the correlated native activation request"
-        );
-        ensure!(
-            attempt["fixture_foreground"] == true
-                && unsafe { GetForegroundWindow() } == fixture.hwnd,
-            "The owned foreground request did not acquire foreground"
-        );
-        if cooperative_yield {
+        let focus_trials = repeated.unwrap_or(1);
+        for trial in 1..=focus_trials {
+            commands.expect("focus")?;
+            check(true)?;
             ensure!(
-                attempt["mode"] == ready["mode"]
-                    && attempt["fixture_window"] == ready["fixture_window"]
-                    && attempt["native_result"] == true,
-                "Attempt came from a different fixture window"
+                actor
+                    .as_ref()
+                    .is_none_or(|actor| actor.status() == GuardActorStatus::Active),
+                "Guard stopped before the owned focus request"
             );
-            emit(attempt.clone())?;
-        }
-        if let Some(actor) = &actor {
-            let started = Instant::now();
-            let identity = loop {
-                match actor.status() {
-                    GuardActorStatus::Interruption(identity) => break identity,
-                    GuardActorStatus::Active if started.elapsed() <= Duration::from_millis(500) => {
-                        thread::sleep(Duration::from_millis(10))
-                    }
-                    status => {
-                        bail!("No terminal exact-process foreground interruption: {status:?}")
-                    }
-                }
+            let begin = if repeated.is_some() {
+                let mut row = sink.observed("focus-cycle-started", &ready, MEDIUM)?;
+                row["attempt_id"] = json!(trial);
+                emit(row.clone())?;
+                Some(row)
+            } else {
+                None
+            };
+            launcher.send(&format!("attempt {trial}"))?;
+            let attempt = if cooperative_yield {
+                launcher.receive_within(Duration::from_millis(500))?
+            } else {
+                launcher.receive()?
             };
             ensure!(
-                identity.hwnd == fixture.hwnd.0 as usize
-                    && identity.process.pid == fixture.pid
-                    && identity.process.created_at == fixture.birth
-                    && identity.thread == fixture.thread,
-                "Actor reported a different window identity"
+                attempt["event"] == "activation_attempt"
+                    && attempt["attempt_id"] == trial
+                    && attempt["native_dispatch"] == true
+                    && attempt["run_nonce"] == ready["run_nonce"]
+                    && attempt["fixture_pid"] == fixture.pid
+                    && attempt["fixture_birth_100ns"] == fixture.birth,
+                "Expected the correlated native activation request"
+            );
+            ensure!(
+                attempt["fixture_foreground"] == true
+                    && unsafe { GetForegroundWindow() } == fixture.hwnd,
+                "The owned foreground request did not acquire foreground"
             );
             if cooperative_yield {
-                let observed = fixture.observed("guard-interruption-observed", &ready, MEDIUM)?;
                 ensure!(
-                    attempt["qpc_frequency"] == observed["qpc_frequency"]
-                        && within_yield_bound(&attempt, &observed),
-                    "Native activation did not yield an exact guard interruption within 500 ms"
+                    attempt["mode"] == ready["mode"]
+                        && attempt["fixture_window"] == ready["fixture_window"]
+                        && attempt["native_result"] == true,
+                    "Attempt came from a different fixture window"
                 );
-                emit(observed)?;
-            } else {
-                emit(json!({"event":"intrusion-observed"}))?;
+                emit(attempt.clone())?;
             }
-        } else {
-            emit(json!({"event":"focus-control"}))?;
-        }
-        if cooperative_yield {
-            // The observer must see the interruption before the operator requests self-yield.
-            let nonce = ready["run_nonce"]
-                .as_str()
-                .context("Missing challenger nonce")?;
-            commands.expect(&format!("yield {nonce}"))?;
-            check(false)?;
-            ensure!(
-                unsafe { GetForegroundWindow() } == fixture.hwnd,
-                "Exact challenger lost foreground before yield"
-            );
-            launcher.send("yield 1")?;
-            let receipt = launcher.receive_within(Duration::from_millis(500))?;
-            sink.check(sink_class)?;
-            let settled =
-                sink.observed("sink-after-fixture-yield", &ready, case.front_integrity)?;
-            ensure!(
-                receipt["event"] == "fixture-self-yield"
-                    && receipt["mode"] == ready["mode"]
-                    && receipt["run_nonce"] == ready["run_nonce"]
-                    && receipt["fixture_pid"] == fixture.pid
-                    && receipt["fixture_birth_100ns"] == fixture.birth
-                    && receipt["fixture_window"] == ready["fixture_window"]
-                    && receipt["attempt_id"] == 1
-                    && receipt["qpc_frequency"] == settled["qpc_frequency"]
-                    && within_yield_bound(&receipt, &settled),
-                "Invalid fixture yield receipt or sink missed the 500 ms budget"
-            );
-            emit(receipt)?;
-            emit(settled)?;
-            commands.expect("done")?;
-            verify()?;
-            emit(sink.observed("fixture-yield-final-sink", &ready, case.front_integrity)?)?;
-        } else {
-            commands.expect("done")?;
-            check(true)?;
+            if let Some(actor) = &actor {
+                let started = Instant::now();
+                let identity = loop {
+                    match actor.status() {
+                        GuardActorStatus::Interruption(identity) => break identity,
+                        GuardActorStatus::Active
+                            if started.elapsed() <= Duration::from_millis(500) =>
+                        {
+                            thread::sleep(Duration::from_millis(10))
+                        }
+                        status => {
+                            bail!("No terminal exact-process foreground interruption: {status:?}")
+                        }
+                    }
+                };
+                ensure!(
+                    identity.hwnd == fixture.hwnd.0 as usize
+                        && identity.process.pid == fixture.pid
+                        && identity.process.created_at == fixture.birth
+                        && identity.thread == fixture.thread,
+                    "Actor reported a different window identity"
+                );
+                if cooperative_yield {
+                    let mut observed =
+                        fixture.observed("guard-interruption-observed", &ready, MEDIUM)?;
+                    if repeated.is_some() {
+                        observed["attempt_id"] = json!(trial);
+                    }
+                    ensure!(
+                        attempt["qpc_frequency"] == observed["qpc_frequency"]
+                            && within_yield_bound(&attempt, &observed),
+                        "Native activation did not yield an exact guard interruption within 500 ms"
+                    );
+                    emit(observed)?;
+                } else {
+                    emit(json!({"event":"intrusion-observed"}))?;
+                }
+            } else {
+                emit(json!({"event":"focus-control"}))?;
+            }
+            if cooperative_yield {
+                // The observer must see the interruption before the operator requests self-yield.
+                let nonce = ready["run_nonce"]
+                    .as_str()
+                    .context("Missing challenger nonce")?;
+                commands.expect(&format!("yield {nonce}"))?;
+                check(false)?;
+                ensure!(
+                    unsafe { GetForegroundWindow() } == fixture.hwnd,
+                    "Exact challenger lost foreground before yield"
+                );
+                if repeated.is_some() {
+                    let mut dispatch =
+                        fixture.observed("focus-cycle-recovery-dispatch", &ready, MEDIUM)?;
+                    dispatch["attempt_id"] = json!(trial);
+                    emit(dispatch)?;
+                }
+                launcher.send(&format!("yield {trial}"))?;
+                let receipt = launcher.receive_within(Duration::from_millis(500))?;
+                sink.check(sink_class)?;
+                if repeated.is_some() {
+                    fixture.check_visibility(fixture_class, false)?;
+                }
+                let mut settled =
+                    sink.observed("sink-after-fixture-yield", &ready, case.front_integrity)?;
+                ensure!(
+                    receipt["event"] == "fixture-self-yield"
+                        && receipt["mode"] == ready["mode"]
+                        && receipt["run_nonce"] == ready["run_nonce"]
+                        && receipt["fixture_pid"] == fixture.pid
+                        && receipt["fixture_birth_100ns"] == fixture.birth
+                        && receipt["fixture_window"] == ready["fixture_window"]
+                        && receipt["attempt_id"] == trial
+                        && receipt["qpc_frequency"] == settled["qpc_frequency"]
+                        && within_yield_bound(&receipt, &settled),
+                    "Invalid fixture yield receipt or sink missed the 500 ms budget"
+                );
+                if let Some(begin) = begin {
+                    let elapsed = settled["qpc"].as_i64().context("Missing settled QPC")?
+                        - begin["qpc"].as_i64().context("Missing initial QPC")?;
+                    let frequency = settled["qpc_frequency"]
+                        .as_i64()
+                        .context("Missing QPC frequency")?;
+                    ensure!(
+                        elapsed > 0 && elapsed <= frequency / 2,
+                        "Complete focus cycle exceeded 500 ms"
+                    );
+                    settled["attempt_id"] = json!(trial);
+                }
+                emit(receipt)?;
+                emit(settled)?;
+                if trial < focus_trials {
+                    commands.expect(&format!("rearm {nonce} {trial}"))?;
+                    verify()?;
+                    sink.check(sink_class)?;
+                    ensure!(
+                        unsafe { GetForegroundWindow() } == sink.hwnd,
+                        "Exact original sink is not foreground before rearming"
+                    );
+                    drop(actor.take());
+                    launcher.send(&format!("rearm {trial}"))?;
+                    let rearmed = launcher.receive_within(Duration::from_millis(500))?;
+                    check(true)?;
+                    ensure!(
+                        rearmed["event"] == "fixture-rearmed"
+                            && rearmed["attempt_id"] == trial
+                            && rearmed["run_nonce"] == ready["run_nonce"]
+                            && rearmed["fixture_pid"] == fixture.pid
+                            && rearmed["fixture_birth_100ns"] == fixture.birth
+                            && rearmed["fixture_window"] == ready["fixture_window"],
+                        "The same challenger did not rearm"
+                    );
+                    let next = GuardActor::start_e3(
+                        monitored(),
+                        sink.hwnd.0 as usize,
+                        ProcessIdentity {
+                            pid: sink.pid,
+                            created_at: sink.birth,
+                        },
+                        timing.clone(),
+                    )
+                    .map_err(|error| anyhow::anyhow!(error))?;
+                    ensure!(
+                        next.status() == GuardActorStatus::Active,
+                        "The fresh guard did not arm"
+                    );
+                    actor = Some(next);
+                    let mut armed = sink.observed("focus-cycle-rearmed", &ready, MEDIUM)?;
+                    armed["attempt_id"] = json!(trial);
+                    emit(rearmed)?;
+                    emit(armed)?;
+                    continue;
+                }
+                commands.expect("done")?;
+                verify()?;
+                sink.check(sink_class)?;
+                emit(sink.observed("fixture-yield-final-sink", &ready, case.front_integrity)?)?;
+            } else {
+                commands.expect("done")?;
+                check(true)?;
+            }
         }
     } else {
         let count = if case.phase == Phase::Baseline || commission {

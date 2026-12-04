@@ -91,12 +91,17 @@ def run(config, stage, output, jobs, child_class, checker, sink_setup, write_jso
         jobs.append(child)
         return child
 
+    count = config.get("focusTrials", 1)
+    require(type(count) is int and count in (1, 2, 10_000), "Expected an admitted focus trial count")
+    phase = "intrusion-yield" if count == 1 else f"intrusion-repeat-{count}"
+    limit = 1120 if count == 10_000 else 45
+    deadline = time.monotonic() + (1090 if count == 10_000 else 40)
     pins = [config[field] for field in PINS]
     controller = start("controller", "backstage-display-probe.exe", "e3-owned",
-                       *pins, output, "ordinary", "intrusion-yield")
+                       *pins, output, "ordinary", phase)
     slot = controller.expect("slot-ready")
     nonce = slot["run_nonce"]
-    sink = start("sink", "keys.exe", 45, nonce, "--finish-stdin")
+    sink = start("sink", "keys.exe", limit, nonce, "--finish-stdin")
     owned = sink.expect("ready", timeout=3)
     sink_identity = checker.identity(dict(owned, sink_window=owned["window"]), "sink")
     require(owned["run_nonce"] == nonce and sink_identity[0] == sink.process.pid,
@@ -108,32 +113,44 @@ def run(config, stage, output, jobs, child_class, checker, sink_setup, write_jso
     else:
         require(mode == "native-owned", "Unknown protected focus setup mode")
         activate_owned_sink(setup, slot, owned, output, write_json)
-    observer = start("observer", "events.exe", 20, slot["fixture_pid"], nonce,
+    observer = start("observer", "events.exe", limit if count > 1 else 20, slot["fixture_pid"], nonce,
                      sink.process.pid, "--finish-stdin")
     ready = observer.expect("ready", timeout=3)
     require(ready["run_nonce"] == nonce and checker.identity(ready, "foreground") == sink_identity,
             "The independent recorder did not start at the original sink")
     controller.send(f"bind {sink.process.pid}")
     controller.expect("ready", timeout=3)
-    controller.send("focus")
-    attempted = controller.expect("activation_attempt", timeout=2)
-    notice = controller.expect("guard-interruption-observed", timeout=2)
-    taken = observer.expect("foreground", timeout=2)
-    challenge = checker.identity(attempted, "fixture")
-    require(taken["run_nonce"] == notice["run_nonce"] == nonce
-            and challenge[0] == slot["fixture_pid"] and challenge[1] == slot["fixture_birth_100ns"]
-            and challenge == checker.identity(taken, "foreground")
-            and challenge == checker.identity(notice, "foreground")
-            and taken["foreground_thread"] == notice["foreground_thread"]
-            and attempted["qpc"] <= taken["qpc"],
-            "The independent recorder did not see the exact owned activation")
-    controller.send(f"yield {nonce}")
-    controller.expect("sink-after-fixture-yield", timeout=2)
-    restored = observer.expect("foreground", timeout=2)
-    require(restored["run_nonce"] == nonce
-            and checker.identity(restored, "foreground") == sink_identity
-            and restored["foreground_thread"] == ready["foreground_thread"],
-            "The independent recorder did not see the original sink return")
+    for trial in range(1, count + 1):
+        require(time.monotonic() < deadline, "Protected focus trial deadline expired before dispatch")
+        controller.send("focus")
+        attempted = controller.expect("activation_attempt", timeout=2)
+        notice = controller.expect("guard-interruption-observed", timeout=2)
+        taken = observer.expect("foreground", timeout=2)
+        challenge = checker.identity(attempted, "fixture")
+        require(taken["run_nonce"] == notice["run_nonce"] == nonce
+                and challenge[0] == slot["fixture_pid"] and challenge[1] == slot["fixture_birth_100ns"]
+                and challenge == checker.identity(taken, "foreground")
+                and challenge == checker.identity(notice, "foreground")
+                and taken["foreground_thread"] == notice["foreground_thread"]
+                and attempted["qpc"] <= taken["qpc"],
+                "The independent recorder did not see the exact owned activation")
+        if count > 1:
+            require(attempted["attempt_id"] == notice["attempt_id"] == trial,
+                    "The exact guard notice belongs to another focus trial")
+        controller.send(f"yield {nonce}")
+        controller.expect("sink-after-fixture-yield", timeout=2)
+        restored = observer.expect("foreground", timeout=2)
+        require(restored["run_nonce"] == nonce
+                and checker.identity(restored, "foreground") == sink_identity
+                and restored["foreground_thread"] == ready["foreground_thread"],
+                "The independent recorder did not see the original sink return")
+        if trial < count:
+            controller.send(f"rearm {nonce} {trial}")
+            armed = controller.expect("focus-cycle-rearmed", timeout=2)
+            require(armed["run_nonce"] == nonce and armed["attempt_id"] == trial
+                    and checker.identity(armed, "foreground") == sink_identity
+                    and restored["qpc"] <= armed["qpc"],
+                    "The fresh guard did not rearm behind the exact restored sink")
     observer.send(f"finish {nonce}")
     observer.expect("done", timeout=10)
     observer.join(3)
@@ -141,7 +158,8 @@ def run(config, stage, output, jobs, child_class, checker, sink_setup, write_jso
     controller.join(8)
     sink.send(f"finish {nonce}")
     sink.join(5)
-    return checker.verify(controller.rows, observer.rows)
+    return (checker.verify(controller.rows, observer.rows) if count == 1
+            else checker.verify_repeat(controller.rows, observer.rows, count))
 
 
 def finish_failed_recorders(jobs):

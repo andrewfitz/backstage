@@ -292,7 +292,7 @@ function Save-ConsoleConfig {
     if ($exerciseMode -ceq 'e3-focus') {
         $payload.e3Focus = @{
             stage = $E3FocusPin.stage; python = $E3FocusPin.python; config = $e3FocusConfig
-            archiveSha256 = $E3FocusPin.archiveSha256
+            archiveSha256 = $E3FocusPin.archiveSha256; trials = $E3FocusPin.trials
         }
     }
     $payload | ConvertTo-Json -Depth 30 | Set-Content -LiteralPath $pending -Encoding UTF8
@@ -314,7 +314,7 @@ function Save-E3FocusConfig {
         computer = $ExpectedComputerName; machineGuid = $machineGuid; mac = $mac
         devicePath = '\\?\ROOT#BACKSTAGEDISPLAY#0000#{' + $interfaceGuid + '}'
         instanceId = $instance; interfaceGuid = $interfaceGuid
-        inputs = $focusInputs
+        inputs = $focusInputs; focusTrials = $E3FocusPin.trials
     } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $e3FocusConfig -Encoding ASCII
     Assert-TrustedFile $e3FocusConfig
 }
@@ -653,8 +653,10 @@ if ($FirstPartyE1) {
     }
 } elseif ($E3CursorPin -or $E3FocusPin) {
     $e3 = if ($E3FocusPin) { $E3FocusPin } else { $E3CursorPin }
-    if ($TaskWaitSeconds -lt 125 -or $TaskWaitSeconds -gt 180) {
-        throw 'Use a 125-180 second console cutoff for the E3 cursor exercise.'
+    $longFocus = $E3FocusPin -and $E3FocusPin.trials -eq 10000
+    if (($longFocus -and $TaskWaitSeconds -ne 1200) -or
+        (!$longFocus -and ($TaskWaitSeconds -lt 125 -or $TaskWaitSeconds -gt 180))) {
+        throw 'The protected E3 exercise cutoff does not match its trial count.'
     }
     Assert-TrustedDirectory ([IO.DirectoryInfo]::new($e3.stage)) $false
     Assert-Arm64File $e3.python

@@ -454,9 +454,15 @@ function Invoke-Exercise {
         }
         $measurement = Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json
         $children = @($measurement.processes)
+        $expectedFocus = if ($focus.trials -eq 1) {
+            $measurement.measurement.diagnostic -ceq 'guard interruption followed by fixture self-yield'
+        } else {
+            $focus.trials -in 2, 10000 -and $measurement.measurement.focus_cycles -eq $focus.trials -and
+                $measurement.measurement.diagnostic -ceq 'guard interruptions followed by cooperative fixture recovery'
+        }
         if ($measurement.diagnosticComplete -isnot [bool] -or !$measurement.diagnosticComplete -or
             $measurement.cleanupVerified -isnot [bool] -or !$measurement.cleanupVerified -or
-            $measurement.measurement.diagnostic -cne 'guard interruption followed by fixture self-yield' -or
+            !$expectedFocus -or
             $children.Count -ne 3 -or (($children.name | Sort-Object) -join ',') -cne 'controller,observer,sink' -or
             @($children | Where-Object {
                 $_.joined -isnot [bool] -or !$_.joined -or $null -eq $_.exit -or $_.exit -ne 0 -or

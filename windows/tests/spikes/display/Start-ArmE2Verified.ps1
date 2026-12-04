@@ -24,6 +24,8 @@ param(
     [switch]$E8PreShow,
     [string]$E3Archive,
     [string]$E3FocusArchive,
+    [ValidateSet(1, 2, 10000)][int]$E3FocusTrials = 1,
+    [ValidatePattern('^[0-9a-f]{64}$')][string]$E3FocusArchiveSha256,
     [guid]$E3VmUuid,
     [string]$E3QemuName,
     [int]$E3LauncherPid,
@@ -47,9 +49,12 @@ if (($FirstPartyE1 -and ($E3Cursor -or $E3FocusArchive)) -or ($E3Cursor -and $E3
 }
 if ($E8PreShow -and ($FirstPartyE1 -or $E3Cursor -or $E3FocusArchive)) { throw 'Select the protected E8 fixture separately.' }
 if (-not $E3Cursor -and @($PSBoundParameters.Keys | Where-Object {
-    $_ -like 'E3*' -and $_ -notin @('E3Cursor', 'E3FocusArchive')
+    $_ -like 'E3*' -and $_ -notin @('E3Cursor', 'E3FocusArchive', 'E3FocusTrials', 'E3FocusArchiveSha256')
 }).Count) {
     throw 'E3 pins require the separate E3Cursor exercise.'
+}
+if (!$E3FocusArchive -and ($PSBoundParameters.ContainsKey('E3FocusTrials') -or $E3FocusArchiveSha256)) {
+    throw 'Focus count and digest require the exact protected focus archive.'
 }
 $doctorPins = [ordered]@{
     'backstage.exe' = 'a7721266f6d9b25b1f8f566ef60f5ec0e7e54f84718ff2db3f24decc3a927d35'
@@ -418,8 +423,9 @@ if ($E3Cursor) {
 }
 
 if ($E3FocusArchive) {
-    if ($TaskWaitSeconds -lt 125 -or $TaskWaitSeconds -gt 180) {
-        throw 'Use a 125-180 second cutoff for the protected focus exercise.'
+    if (($E3FocusTrials -eq 10000 -and $TaskWaitSeconds -ne 1200) -or
+        ($E3FocusTrials -ne 10000 -and ($TaskWaitSeconds -lt 125 -or $TaskWaitSeconds -gt 180))) {
+        throw 'Expected the fixed long-trial cutoff or a 125-180 second focus commissioning cutoff.'
     }
     $version = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
     if ([string]$version.CurrentBuildNumber -cne '26100' -or [int]$version.UBR -ne 9974) {
@@ -428,6 +434,10 @@ if ($E3FocusArchive) {
     $e3Names = @('backstage-display-probe.exe', 'events.exe', 'keys.exe', 'e8-launch.exe',
         'e8-fixture.exe', 'run_e3_cursor.py', 'check_e3_focus_control.py', 'run_e3_focus_control.py')
     $e3ArchiveHash = '1f8ed513656c240fd218d488d2c6a18a053facca1477f6ce818def0b9c60a025'
+    if ($E3FocusTrials -ne 1 -and !$E3FocusArchiveSha256) {
+        throw 'Repeated focus requires an independently sealed worker digest.'
+    }
+    if ($E3FocusArchiveSha256) { $e3ArchiveHash = $E3FocusArchiveSha256 }
     $e3 = Read-PinnedArchive $E3FocusArchive $e3ArchiveHash $e3Names
     $e3Stage = Join-Path $programFiles.FullName ($run.Name -ireplace '^Backstage-E2-', 'Backstage-E3-')
     if (Test-Path -LiteralPath $e3Stage) { throw 'Expected a fresh E3 focus stage.' }
@@ -435,7 +445,7 @@ if ($E3FocusArchive) {
     Assert-PinnedRuntime $runtime 'b9a797d73f5775ff485160e08ef86bc7d2c9e0543a51220835e17db9ac5d50dd'
     $e3FocusPin = @{
         stage = $e3Stage; python = (Join-Path $runtime 'python.exe'); inputs = $e3.pins
-        archiveSha256 = $e3ArchiveHash
+        archiveSha256 = $e3ArchiveHash; trials = $E3FocusTrials
     }
 }
 

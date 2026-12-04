@@ -1,4 +1,4 @@
-use crate::commands::{Command, command};
+use crate::commands::{Command, FocusState, command};
 use crate::desktop::{require_active_desktop, require_interactive_user};
 use crate::protocol::{Config, Mode, config};
 use crate::test_input::{MAX_TEST_CHARACTERS, MAX_TEST_EDGES, test_character};
@@ -195,7 +195,7 @@ impl<'a> Evidence<'a> {
         )
     }
 
-    fn yield_foreground(&self, out: &mut impl Write) -> io::Result<()> {
+    fn yield_foreground(&self, out: &mut impl Write, id: u32) -> io::Result<()> {
         self.verify_window()?;
         let start = qpc()?;
         if unsafe { GetForegroundWindow() } != self.window {
@@ -211,8 +211,31 @@ impl<'a> Evidence<'a> {
             out,
             "fixture-self-yield",
             start,
-            json!({"attempt_id":1,"qpc_end":qpc()?}),
+            json!({"attempt_id":id,"qpc_end":qpc()?}),
         )
+    }
+
+    fn rearm(&self, out: &mut impl Write, id: u32) -> io::Result<()> {
+        self.verify_window()?;
+        let foreground = unsafe { GetForegroundWindow() };
+        if foreground.is_null()
+            || foreground == self.window
+            || unsafe { IsWindowVisible(self.window) } != 0
+        {
+            return Err(io::Error::other(
+                "expected the same hidden challenger and another foreground",
+            ));
+        }
+        unsafe { ShowWindow(self.window, SW_SHOWNOACTIVATE) };
+        self.verify_window()?;
+        if unsafe { IsWindowVisible(self.window) } == 0
+            || unsafe { GetForegroundWindow() } != foreground
+        {
+            return Err(io::Error::other(
+                "rearming the challenger disturbed foreground",
+            ));
+        }
+        self.emit(out, "fixture-rearmed", qpc()?, json!({"attempt_id":id}))
     }
 
     fn emit_edges(&self, out: &mut impl Write) -> io::Result<()> {
@@ -387,7 +410,7 @@ pub fn run() -> io::Result<()> {
         }),
     )?;
     let mut attempts = 0;
-    let mut yielded = false;
+    let mut focus_state = FocusState::Ready;
     loop {
         let mut message = MSG::default();
         for _ in 0..256 {
@@ -413,14 +436,19 @@ pub fn run() -> io::Result<()> {
             ));
         }
         match commands.try_recv() {
-            Ok(line) => match command(&line?, config.mode, attempts + 1, yielded)? {
+            Ok(line) => match command(&line?, config.mode, attempts + 1, focus_state)? {
                 Command::Attempt(id) => {
                     evidence.attempt(&mut out, id)?;
                     attempts += 1;
+                    focus_state = FocusState::Acquired;
                 }
-                Command::Yield => {
-                    evidence.yield_foreground(&mut out)?;
-                    yielded = true;
+                Command::Yield(id) => {
+                    evidence.yield_foreground(&mut out, id)?;
+                    focus_state = FocusState::Yielded;
+                }
+                Command::Rearm(id) => {
+                    evidence.rearm(&mut out, id)?;
+                    focus_state = FocusState::Ready;
                 }
                 Command::Done => {
                     evidence.verify_window()?;

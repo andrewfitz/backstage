@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import check_e3_focus_control as checker
-from check_e3_focus_control import verify
+from check_e3_focus_control import verify, verify_repeat
 from run_e3_cursor import write_json
 from run_e3_focus_control import PINS, activate_owned_sink, run, wait_for_owned_foreground
 
@@ -51,6 +51,44 @@ class FocusControlEvidence(unittest.TestCase):
         self.assertEqual(result["diagnostic"], "guard interruption followed by fixture self-yield")
         self.assertEqual(result["settled_elapsed_qpc"], 10)
         self.assertNotIn("qualified", result)
+
+    def repeated(self):
+        initial, attempt, notice, release, settled, final, done = self.controller
+        ready, taken, restored, recorded_done = self.observer
+        control = [initial]
+        independent = [ready]
+        for trial in (1, 2):
+            offset = (trial - 1) * 100
+            begin = dict(initial, event="focus-cycle-started", qpc=15)
+            dispatch = dict(notice, event="focus-cycle-recovery-dispatch", qpc=40)
+            cycle = [begin, dict(attempt, mode="focus-repeat"), notice, dispatch,
+                     dict(release, mode="focus-repeat"), settled]
+            if trial == 1:
+                cycle.extend([
+                    dict(release, event="fixture-rearmed", qpc=62, mode="focus-repeat"),
+                    dict(settled, event="focus-cycle-rearmed", qpc=64),
+                ])
+            for row in cycle:
+                row = dict(row, qpc=row["qpc"] + offset, tick32_ms=row["qpc"] + offset, attempt_id=trial)
+                if "qpc_end" in row:
+                    row["qpc_end"] += offset
+                control.append(row)
+            independent.extend([dict(taken, qpc=taken["qpc"] + offset, tick32_ms=taken["qpc"] + offset),
+                                dict(restored, qpc=restored["qpc"] + offset, tick32_ms=restored["qpc"] + offset)])
+        return control + [dict(final, qpc=180), done], independent + [dict(recorded_done, qpc=170)]
+
+    def test_repeated_focus_rejects_restoration_or_rearm_from_a_different_identity(self):
+        control, independent = self.repeated()
+        self.assertEqual(verify_repeat(control, independent, 2)["focus_cycles"], 2)
+        control[7]["fixture_birth_100ns"] += 1
+        with self.assertRaisesRegex(ValueError, "changed fixture identity"):
+            verify_repeat(control, independent, 2)
+
+    def test_repeat_recovery_cannot_dispatch_before_the_independent_callback(self):
+        control, independent = self.repeated()
+        independent[1]["qpc"] = 41
+        with self.assertRaisesRegex(ValueError, "was reordered"):
+            verify_repeat(control, independent, 2)
 
     def test_rejects_unobserved_acquisition_even_with_controller_claim(self):
         self.observer.pop(1)
