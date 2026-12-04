@@ -2,6 +2,8 @@
 
 The Rust workspace targets Windows 11 24H2 or later on x64 and ARM64. The Windows build plan is in [the repository research docs](../docs/research/windows-build-plan.md).
 
+The Windows CLI supports offline commands, including help, hook decisions, and agent configuration. The packaged tray currently cannot complete a hidden GUI launch in either mode. `backstage doctor` reports the local driver, display guard, and isolated-stage availability. A started display driver alone does not enable managed windows. Isolated launches require the viewer to supply a verified child session to the daemon. [Display guard results](docs/spikes/E3.md) · [Child-session results](docs/spikes/E5.md) · [Stage operations](crates/backstage-stage/README.md)
+
 Run the portable Rust workspace checks from this directory.
 
 ```sh
