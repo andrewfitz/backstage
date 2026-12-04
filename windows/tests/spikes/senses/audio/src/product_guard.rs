@@ -89,9 +89,14 @@ impl FixtureJob {
 pub struct Guard {
     stop: mpsc::Sender<()>,
     worker: Option<thread::JoinHandle<std::result::Result<RestoreReport, String>>>,
-    first_mute: mpsc::Receiver<[i64; 2]>,
+    first_mute: mpsc::Receiver<GuardPass>,
     journal: PathBuf,
     identity: ProcessIdentity,
+}
+
+pub struct GuardPass {
+    pub qpc: [i64; 2],
+    pub trigger: &'static str,
 }
 
 #[derive(Deserialize)]
@@ -115,12 +120,14 @@ impl Guard {
         let (ready, started) = mpsc::sync_channel(1);
         let (stop, stopping) = mpsc::channel();
         let (observed, first_mute) = mpsc::sync_channel(1);
+        let (notify, wake) = mpsc::sync_channel(1);
         let journal = journal.to_path_buf();
         let worker_journal = journal.clone();
         let worker = thread::Builder::new()
             .name("e11-product-audio".into())
             .spawn(move || {
-                let mut audio = Audio::open(&worker_journal).map_err(|error| error.to_string())?;
+                let mut audio = Audio::open_with_session_wake(&worker_journal, Some(notify))
+                    .map_err(|error| error.to_string())?;
                 let authorize = |identity| owner.authorizes(identity);
                 let mut first_refresh = true;
                 let mut seen = false;
@@ -146,11 +153,18 @@ impl Guard {
                         "wrong_birth_rejected":true,"journal_written":false,"refresh_pause_ms":50}),
                     )?;
                     ready.send(())?;
-                    // The display daemon sleeps 50 ms after maintenance completes.
-                    while matches!(
-                        stopping.recv_timeout(Duration::from_millis(50)),
-                        Err(mpsc::RecvTimeoutError::Timeout)
-                    ) {
+                    loop {
+                        // Match the production maintenance loop's signal and fallback.
+                        let trigger = match wake.recv_timeout(Duration::from_millis(50)) {
+                            Ok(()) => "session_notification",
+                            Err(mpsc::RecvTimeoutError::Timeout) => "timer",
+                            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                return Err("production audio wake channel disconnected".into());
+                            }
+                        };
+                        if !matches!(stopping.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                            break;
+                        }
                         let before = qpc()?;
                         let report = audio.guard(identity, authorize)?;
                         let after = qpc()?;
@@ -165,11 +179,11 @@ impl Guard {
                         }
                         if first_refresh {
                             emit(json!({"event":"product_guard_first_refresh",
-                                "guard_qpc":[before, after],"muted":report.muted}))?;
+                                "guard_qpc":[before, after],"trigger":trigger,"muted":report.muted}))?;
                             first_refresh = false;
                         }
                         if report.muted == 1 && !seen {
-                            observed.send([before, after])?;
+                            observed.send(GuardPass { qpc: [before, after], trigger })?;
                             seen = true;
                         }
                     }
@@ -199,8 +213,8 @@ impl Guard {
         Ok(guard)
     }
 
-    pub fn observe(&self, session: &Session) -> Result<[i64; 2]> {
-        let bracket = self.first_mute.recv_timeout(Duration::from_secs(2))?;
+    pub fn observe(&self, session: &Session) -> Result<GuardPass> {
+        let pass = self.first_mute.recv_timeout(Duration::from_secs(2))?;
         let [entry]: [JournalEntry; 1] = serde_json::from_slice(&fs::read(&self.journal)?)?;
         if entry.key.endpoint != session.endpoint
             || entry.key.instance != session.instance
@@ -216,9 +230,11 @@ impl Guard {
         }
         let readback = qpc()?;
         let retained: Value = serde_json::from_slice(&fs::read(&self.journal)?)?;
-        emit(json!({"event":"product_guard_mute","guard_qpc":bracket,
-            "readback_qpc":readback,"mute_readback":true,"journal":retained}))?;
-        Ok(bracket)
+        emit(
+            json!({"event":"product_guard_mute","guard_qpc":pass.qpc,"trigger":pass.trigger,
+            "readback_qpc":readback,"mute_readback":true,"journal":retained}),
+        )?;
+        Ok(pass)
     }
 
     pub fn finish(&mut self) -> Result<RestoreReport> {

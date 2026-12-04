@@ -599,16 +599,17 @@ fn run(mode: &str, endpoint: &str, output: PathBuf) -> Result<()> {
             {
                 return Err("product trial did not observe the exact fixture session".into());
             }
-            let bracket = guard.observe(&session);
-            Ok((notice, session, bracket))
+            let pass = guard.observe(&session);
+            Ok((notice, session, pass))
         })();
         let interval = tone.finish()?;
         let dispatch = interval.dispatch_qpc;
         let completed = interval.completed_qpc;
         let detections = first.finish(dispatch, completed, qpc_frequency);
         let restored = guard.finish();
-        let (notice, session, bracket) = evidence?;
-        let bracket = bracket?;
+        let (notice, session, pass) = evidence?;
+        let pass = pass?;
+        let bracket = pass.qpc;
         if notice.tick < dispatch || bracket[1] < dispatch {
             return Err(
                 "product notification or guard completion preceded fixture dispatch".into(),
@@ -617,6 +618,7 @@ fn run(mode: &str, endpoint: &str, output: PathBuf) -> Result<()> {
         emit(
             json!({"event":"product_guard_timing","notification_qpc":notice.tick,
             "guard_qpc":bracket,"command_qpc":dispatch,"completed_qpc":completed,
+            "trigger":pass.trigger,
             "guard_completed_before_playback_return":bracket[1] < completed}),
         )?;
         render_tap::report(
@@ -660,6 +662,11 @@ fn run(mode: &str, endpoint: &str, output: PathBuf) -> Result<()> {
             json!({"event":"product_guard_endpoint","first_tone_windows":detections,
             "restored_tone_windows":control_windows}),
         )?;
+        if pass.trigger != "session_notification" {
+            return Err(
+                "the fixture mute used the timer fallback instead of the production wake".into(),
+            );
+        }
         sessions.require_sole_endpoint(endpoint)?;
         fixture.stop()?;
         return emit(json!({"event":"done","fixture_exited":true}));
