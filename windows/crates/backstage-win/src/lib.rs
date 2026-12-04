@@ -13,7 +13,7 @@ pub use wgc::try_get_next_frame;
 #[cfg(windows)]
 mod install_guard;
 #[cfg(windows)]
-pub use install_guard::{InstalledMachine, acquire_install_guard};
+pub use install_guard::{InstalledMachine, acquire_install_guard, known_folder};
 
 /// Windows 11 24H2 is the oldest supported release.
 pub const MINIMUM_WINDOWS_BUILD: u32 = 26_100;

@@ -35,7 +35,7 @@ pub(super) fn wide(value: &OsStr) -> Vec<u16> {
     value.encode_wide().chain([0]).collect()
 }
 
-pub(super) fn known_folder(id: &GUID) -> io::Result<PathBuf> {
+pub fn known_folder(id: &GUID) -> io::Result<PathBuf> {
     let mut pointer = null_mut();
     let status = unsafe { SHGetKnownFolderPath(id, 0, null_mut(), &mut pointer) };
     if status < 0 || pointer.is_null() {

@@ -9,7 +9,8 @@ use std::{
 };
 
 use crate::{MachineLaunchGate, MachineLaunchGateError};
-use directory::{known_folder, provision, validate};
+pub use directory::known_folder;
+use directory::{provision, validate};
 use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramData, FOLDERID_ProgramFiles};
 
 const OWNER_LOCK: &str = "installer-owner.lock";

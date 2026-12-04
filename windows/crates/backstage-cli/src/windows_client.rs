@@ -19,8 +19,11 @@ use std::{
 };
 use windows_sys::Win32::Foundation::{ERROR_PIPE_BUSY, ERROR_SEM_TIMEOUT};
 
+mod cleanup;
 mod processes;
 mod startup;
+
+pub use cleanup::cleanup_user;
 
 pub fn forward(argv: Vec<String>, args: &Args) -> CliResult<i32> {
     let home = backstage_home()?;

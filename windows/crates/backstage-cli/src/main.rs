@@ -41,6 +41,10 @@ fn main() {
 }
 
 fn run(raw: Vec<String>) -> CliResult<i32> {
+    #[cfg(windows)]
+    if raw.as_slice() == ["__cleanup-user"] {
+        return windows_client::cleanup_user();
+    }
     let args = Args::parse(&raw)?;
     if args.command == "help" || args.has("help") {
         io::stdout().write_all(help(Some(&args.command)).as_bytes())?;

@@ -83,6 +83,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sysinfo",
+ "windows",
  "windows-sys",
 ]
 
