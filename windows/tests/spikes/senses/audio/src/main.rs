@@ -7,6 +7,7 @@ mod guest_adapter;
 mod mac_address;
 mod process_capture;
 mod recording_trace;
+mod render_tap;
 mod sessions;
 mod windows_test;
 
@@ -505,11 +506,13 @@ fn measure(
 }
 
 fn run(mode: &str, endpoint: &str, output: PathBuf) -> Result<()> {
-    let causal = matches!(
-        mode,
-        "levels-causal" | "race-causal" | "levels-causal-process"
-    );
-    let race = matches!(mode, "race" | "race-causal");
+    let tap = mode == "race-causal-tap";
+    let causal = tap
+        || matches!(
+            mode,
+            "levels-causal" | "race-causal" | "levels-causal-process"
+        );
+    let race = tap || matches!(mode, "race" | "race-causal");
     let controller = std::env::current_exe()?;
     let fixture = controller.with_file_name("BackstageWin32Fixture.exe");
     let recorder = controller.with_file_name("audio.exe");
@@ -527,7 +530,20 @@ fn run(mode: &str, endpoint: &str, output: PathBuf) -> Result<()> {
     let output = output.canonicalize()?;
     let isolated_fixture = output.join("BackstageWin32Fixture.exe");
     fs::copy(fixture, &isolated_fixture)?;
-    let mut fixture = OwnedChild(Command::new(isolated_fixture).arg("--e11-audio").spawn()?);
+    let mut fixture_command = Command::new(isolated_fixture);
+    let tap_path = output.join("fixture-render-tap.jsonl");
+    if tap {
+        let evidence = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tap_path)?;
+        fixture_command
+            .args(["--e11-render-tap", endpoint])
+            .stdout(Stdio::from(evidence));
+    } else {
+        fixture_command.arg("--e11-audio");
+    }
+    let mut fixture = OwnedChild(fixture_command.spawn()?);
     let pid = fixture.0.id();
     let _ = fixture_window(pid)?;
     let qpc_frequency = sessions::qpc_frequency()?;
@@ -601,6 +617,9 @@ fn run(mode: &str, endpoint: &str, output: PathBuf) -> Result<()> {
     }))?;
 
     if race {
+        if let Some(mute) = mute_qpc.filter(|_| tap) {
+            render_tap::report(&tap_path, command_qpc, completed_qpc, mute, qpc_frequency)?;
+        }
         restore.restore()?;
     } else {
         if first_detections[endpoint_index] < 3
@@ -697,14 +716,14 @@ fn main() -> Result<()> {
             emit(json!({"event":"inventory","active_render_endpoints":sessions.endpoint_ids().collect::<Vec<_>>()}))
         }
         [mode, name, guid, mac, endpoint, output]
-            if mode == "levels" || mode == "race" || mode == "levels-causal" || mode == "race-causal" || mode == "levels-causal-process" => {
+            if mode == "levels" || mode == "race" || mode == "levels-causal" || mode == "race-causal" || mode == "levels-causal-process" || mode == "race-causal-tap" => {
             require_test_desktop()?;
             verify_pins(name, guid, mac)?;
             let approved = endpoint.to_str().ok_or("invalid approved endpoint identifier")?;
             let mode = mode.to_str().ok_or("invalid E11 mode")?;
             run(mode, approved, output.into())
         }
-        _ => Err("usage: backstage-e11-audio-probe inventory GUEST MACHINE_GUID MAC\n       backstage-e11-audio-probe (levels|race|levels-causal|race-causal|levels-causal-process) GUEST MACHINE_GUID MAC APPROVED_ENDPOINT NEW_OUTPUT_DIRECTORY".into()),
+        _ => Err("usage: backstage-e11-audio-probe inventory GUEST MACHINE_GUID MAC\n       backstage-e11-audio-probe (levels|race|levels-causal|race-causal|levels-causal-process|race-causal-tap) GUEST MACHINE_GUID MAC APPROVED_ENDPOINT NEW_OUTPUT_DIRECTORY".into()),
     }
 }
 

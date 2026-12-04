@@ -1,4 +1,5 @@
 #define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
 #include <windows.h>
 #include <dwmapi.h>
 #include <initguid.h>
@@ -12,6 +13,8 @@
 #include <cmath>
 #include <cstdint>
 #include <string>
+
+#include "e11_render_tap.h"
 
 namespace {
 constexpr wchar_t mainClass[] = L"BackstageWin32Fixture";
@@ -40,6 +43,7 @@ struct Options {
     bool isChild = false;
     bool captureRefresh = false;
     bool measureAudio = false;
+    std::wstring tapEndpoint;
 };
 
 struct MainWindow {
@@ -53,6 +57,8 @@ struct MainWindow {
     bool captureRefresh = false;
     bool refreshLit = false;
     bool measureAudio = false;
+    std::wstring tapEndpoint;
+    E11RenderTap audioTap;
 };
 
 bool ParseOptions(Options& options) {
@@ -78,6 +84,8 @@ bool ParseOptions(Options& options) {
             options.captureRefresh = true;
         } else if (argument == L"--e11-audio" && argc == 2) {
             options.measureAudio = true;
+        } else if (argument == L"--e11-render-tap" && argc == 3 && argv[2][0]) {
+            options.tapEndpoint = argv[++i];
         } else {
             valid = false;
         }
@@ -321,6 +329,9 @@ LRESULT CALLBACK MainProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
                     state->second = OpenAuxiliaryWindow(state->second, L"Second Window", window, false);
                     return 0;
                 case PlayTone:
+                    if (!state->tapEndpoint.empty()) {
+                        return state->audioTap.play(state->tapEndpoint.c_str()) ? 1 : 0;
+                    }
                     if (state->measureAudio) {
                         return PlayFixtureTone(SND_SYNC) ? 1 : 0;
                     }
@@ -407,6 +418,7 @@ int RunFixture(HINSTANCE instance, int show, const Options& options, IAccPropSer
     state.accessibility = accessibility;
     state.captureRefresh = options.captureRefresh;
     state.measureAudio = options.measureAudio;
+    state.tapEndpoint = options.tapEndpoint;
     HMENU menu = CreateFixtureMenu();
     if (!menu) {
         return 1;
