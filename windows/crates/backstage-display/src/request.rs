@@ -1,7 +1,7 @@
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -60,6 +60,16 @@ impl Drop for WorkerPermit {
 
 type Job<R> = Box<dyn FnOnce(&R, &AtomicBool) + Send>;
 
+fn receive_completion<T>(response: Receiver<(Instant, Result<T>)>, deadline: Instant) -> Result<T> {
+    match response.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok((completed, result)) if completed < deadline => result,
+        Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => Err(RequestPending.into()),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            bail!("Backstage driver request worker disconnected")
+        }
+    }
+}
+
 /// Each handle gets at most one worker and one outstanding request. A stalled
 /// worker owns the handle and request until the OS completes the I/O. Dropping
 /// the public client disconnects the worker without joining it.
@@ -103,29 +113,59 @@ impl<R: 'static> Worker<R> {
             } else {
                 request(resource, deadline)
             };
+            let completed = Instant::now();
             busy.store(false, Ordering::Release);
-            let _ = reply.send(result);
+            let _ = reply.send((completed, result));
         });
         if self.queue.send(job).is_err() {
             self.busy.store(false, Ordering::Release);
             bail!("Backstage driver request worker is unavailable");
         }
-        match response.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(result) if Instant::now() < deadline => result,
-            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => Err(RequestPending.into()),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(anyhow::anyhow!(
-                "Backstage driver request worker disconnected"
-            )),
-        }
+        receive_completion(response, deadline)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{RequestPending, Worker, settle_pending};
+    use super::{RequestPending, Worker, receive_completion, settle_pending};
     use std::cell::RefCell;
     use std::sync::mpsc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn timely_completion_retains_its_result_for_a_late_observer() {
+        let deadline = Instant::now() - Duration::from_secs(1);
+        let completed = deadline - Duration::from_nanos(1);
+
+        let (reply, response) = mpsc::sync_channel(1);
+        reply.send((completed, Ok(42))).unwrap();
+        assert_eq!(receive_completion(response, deadline).unwrap(), 42);
+
+        let (reply, response) = mpsc::sync_channel(1);
+        reply
+            .send((completed, Err::<(), _>(anyhow::anyhow!("definitive error"))))
+            .unwrap();
+        assert_eq!(
+            receive_completion(response, deadline)
+                .unwrap_err()
+                .to_string(),
+            "definitive error"
+        );
+    }
+
+    #[test]
+    fn completion_at_or_after_the_deadline_is_pending() {
+        let deadline = Instant::now() - Duration::from_secs(1);
+        for completed in [deadline, deadline + Duration::from_nanos(1)] {
+            let (reply, response) = mpsc::sync_channel(1);
+            reply.send((completed, Ok(()))).unwrap();
+            assert!(
+                receive_completion(response, deadline)
+                    .unwrap_err()
+                    .is::<RequestPending>()
+            );
+        }
+    }
 
     #[test]
     fn late_completion_requests_cancellation_then_drains_without_using_the_result() {
