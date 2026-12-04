@@ -51,7 +51,7 @@ pub trait Platform: Send + Sync {
 pub struct Daemon {
     home: PathBuf,
     default_home: bool,
-    registry: Mutex<Registry>,
+    registry: Mutex<RegistryState>,
     backends: [Option<Arc<dyn Backend>>; 2],
     platform: Arc<dyn Platform>,
     lifecycle: RwLock<()>,
@@ -67,6 +67,11 @@ pub enum Output {
     Json(Value),
     Text(String),
     Log { path: PathBuf, lines: u64 },
+}
+
+struct RegistryState {
+    apps: Registry,
+    dirty: bool,
 }
 
 struct IdleClock {
@@ -87,7 +92,10 @@ impl Daemon {
         Ok(Self {
             home,
             default_home,
-            registry: Mutex::new(registry),
+            registry: Mutex::new(RegistryState {
+                apps: registry,
+                dirty: false,
+            }),
             backends: [display, isolated],
             platform,
             lifecycle: RwLock::new(()),
@@ -185,7 +193,7 @@ impl Daemon {
     }
 
     fn stop_if_idle(&self) -> BackendResult<()> {
-        let has_apps = self.registry()?.list("", true).next().is_some();
+        let has_apps = self.registry()?.apps.list("", true).next().is_some();
         let keep_tray = self.tray_enabled.load(Ordering::Acquire)
             && self.load_settings()?.keep_in_tray(self.default_home);
         {
@@ -205,7 +213,7 @@ impl Daemon {
         let idle = self.idle.lock().map_err(lock_error)?;
         // A command could have run between the preliminary check and the write lease.
         if idle.since.elapsed() < idle.timeout
-            || self.registry()?.list("", true).next().is_some()
+            || self.registry()?.apps.list("", true).next().is_some()
             || (self.tray_enabled.load(Ordering::Acquire)
                 && self.load_settings()?.keep_in_tray(self.default_home))
         {
@@ -241,7 +249,7 @@ impl Daemon {
         )
     }
 
-    fn registry(&self) -> BackendResult<MutexGuard<'_, Registry>> {
+    fn registry(&self) -> BackendResult<MutexGuard<'_, RegistryState>> {
         self.registry.lock().map_err(lock_error)
     }
 
@@ -251,16 +259,17 @@ impl Daemon {
 
     fn prune(&self) -> BackendResult<()> {
         let mut registry = self.registry()?;
-        let mut current = registry.clone();
+        let mut current = registry.apps.clone();
         current.retain(|app| {
             self.backend(app.mode)
                 .is_some_and(|backend| backend.is_live(&target(app)))
         });
-        if current != *registry {
+        if current != registry.apps {
             self.store_registry(&current)?;
-            *registry = current;
+            registry.apps = current;
+            registry.dirty = false;
         }
-        Ok(())
+        self.flush_registry(&mut registry)
     }
 
     fn select(&self, session: &str, args: &Args) -> BackendResult<ManagedApp> {
@@ -272,17 +281,41 @@ impl Daemon {
             RegistryTarget::Default
         };
         self.registry()?
+            .apps
             .select(session, selector)
             .cloned()
             .map_err(error)
     }
 
-    fn remove(&self, identity: ProcessIdentity) -> BackendResult<()> {
-        let mut registry = self.registry()?;
-        if registry.remove(identity).is_some() {
-            self.store_registry(&registry)?;
+    fn flush_registry(&self, registry: &mut RegistryState) -> BackendResult<()> {
+        if registry.dirty {
+            self.store_registry(&registry.apps)?;
+            registry.dirty = false;
         }
         Ok(())
+    }
+
+    fn reconcile_registry(
+        &self,
+        update: impl FnOnce(&mut Registry) -> BackendResult<()>,
+    ) -> BackendResult<Option<BackendError>> {
+        let mut registry = self.registry()?;
+        let mut current = registry.apps.clone();
+        update(&mut current)?;
+        if current != registry.apps {
+            // The backend already changed the app. Keep the live state even if the
+            // disk is unavailable, and retry the save before the next command.
+            registry.apps = current;
+            registry.dirty = true;
+        }
+        Ok(self.flush_registry(&mut registry).err())
+    }
+
+    fn remove(&self, identity: ProcessIdentity) -> BackendResult<Option<BackendError>> {
+        self.reconcile_registry(|registry| {
+            registry.remove(identity);
+            Ok(())
+        })
     }
 
     fn settings_path(&self) -> PathBuf {
@@ -308,6 +341,7 @@ impl TrayController for Daemon {
         self.prune()?;
         let apps = self
             .registry()?
+            .apps
             .list("", true)
             .map(|app| TrayApp {
                 target: target(app),
@@ -337,6 +371,7 @@ impl TrayController for Daemon {
     fn preview_windows(&self, pid: u32, birth: u64) -> BackendResult<Vec<TrayWindow>> {
         let app = self
             .registry()?
+            .apps
             .list("", true)
             .find(|app| app.identity == (ProcessIdentity { pid, birth }))
             .cloned()

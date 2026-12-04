@@ -1,5 +1,5 @@
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -14,7 +14,7 @@ use backstage_backend::{
     Cancellation, CommandRequest, Containment, LaunchCommit, LaunchOutcome, LaunchProfile,
     LaunchRequest, LaunchTier,
 };
-use backstage_core::settings::AutoSendTarget;
+use backstage_core::{registry::Registry, settings::AutoSendTarget};
 use backstage_ipc::{PROTOCOL_VERSION, Request};
 use serde_json::{Value, json};
 
@@ -76,6 +76,8 @@ struct Fixture {
     launches: AtomicUsize,
     commit: Mutex<Option<LaunchCommit>>,
     waiting: Option<mpsc::Sender<()>>,
+    registry_failure: Mutex<Option<(String, PathBuf)>>,
+    app_actions: Mutex<Vec<(String, u32)>>,
 }
 
 impl Fixture {
@@ -85,6 +87,8 @@ impl Fixture {
             launches: AtomicUsize::new(0),
             commit: Mutex::new(None),
             waiting,
+            registry_failure: Mutex::new(None),
+            app_actions: Mutex::new(Vec::new()),
         })
     }
 }
@@ -170,6 +174,21 @@ impl Backend for Fixture {
         }
         if request.command == "tree" && !request.argv.iter().any(|arg| arg == "--json") {
             return Ok(Value::String("[0] Window".into()));
+        }
+        if let Some((command, path)) = self.registry_failure.lock().unwrap().as_ref()
+            && request.command == *command
+        {
+            std::fs::rename(path, path.with_extension("previous")).unwrap();
+            std::fs::create_dir(path).unwrap();
+        }
+        if matches!(request.command.as_str(), "quit" | "show" | "move") {
+            self.app_actions
+                .lock()
+                .unwrap()
+                .push((request.command.clone(), request.targets[0].pid));
+        }
+        if request.command == "move" {
+            return Ok(json!({"ok": true, "display": 2}));
         }
         if request.command == "close-display" {
             let mut failure = BackendError::new("display unplugged but cleanup failed");
@@ -324,42 +343,200 @@ fn visible_launch_holds_the_shared_lease() {
 
 #[test]
 fn close_display_error_persists_completed_rehomes() {
+    for fail_save in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let fixture = Fixture::new(BackendMode::Display, None);
+        let daemon = Daemon::new(
+            home.path().into(),
+            false,
+            Some(fixture.clone()),
+            None,
+            Arc::new(TestPlatform::default()),
+            || {},
+        )
+        .unwrap();
+        dispatch(&daemon, home.path(), &["launch", "editor.exe"]).unwrap();
+        let id = {
+            let mut registry = daemon.registry().unwrap();
+            let id = registry
+                .apps
+                .list("agent-a", false)
+                .next()
+                .unwrap()
+                .identity;
+            registry.apps.set_display(id, Some(8)).unwrap();
+            daemon.store_registry(&registry.apps).unwrap();
+            id
+        };
+        let path = home.path().join("apps.json");
+        if fail_save {
+            *fixture.registry_failure.lock().unwrap() =
+                Some(("close-display".into(), path.clone()));
+        }
+
+        let failure = dispatch(&daemon, home.path(), &["close-display", "8"]).unwrap_err();
+        assert_eq!(failure.error, "display unplugged but cleanup failed");
+        assert_eq!(failure.details["moved"], json!([id.pid]));
+        assert_eq!(failure.details.contains_key("registryError"), fail_save);
+        if fail_save {
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::rename(path.with_extension("previous"), &path).unwrap();
+        }
+
+        let listed = dispatch(&daemon, home.path(), &["list"]).unwrap();
+        assert_eq!(listed["apps"][0]["display"], 1);
+        let saved = Registry::load(&path).unwrap();
+        assert_eq!(
+            saved.list("agent-a", false).next().unwrap().display,
+            Some(1)
+        );
+    }
+}
+
+#[test]
+fn completed_move_survives_a_failed_registry_save() {
     let home = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(BackendMode::Display, None);
     let daemon = Daemon::new(
         home.path().into(),
         false,
-        Some(Fixture::new(BackendMode::Display, None)),
+        Some(fixture.clone()),
         None,
         Arc::new(TestPlatform::default()),
         || {},
     )
     .unwrap();
     dispatch(&daemon, home.path(), &["launch", "editor.exe"]).unwrap();
-    let id = {
-        let mut registry = daemon.registry().unwrap();
-        let id = registry.list("agent-a", false).next().unwrap().identity;
-        registry.set_display(id, Some(8)).unwrap();
-        daemon.store_registry(&registry).unwrap();
-        id
-    };
+    let path = home.path().join("apps.json");
+    *fixture.registry_failure.lock().unwrap() = Some(("move".into(), path.clone()));
 
-    let failure = dispatch(&daemon, home.path(), &["close-display", "8"]).unwrap_err();
-    assert_eq!(failure.error, "display unplugged but cleanup failed");
-    assert_eq!(failure.details["moved"], json!([id.pid]));
-    assert_eq!(
-        daemon
-            .registry()
-            .unwrap()
-            .list("agent-a", false)
-            .next()
-            .unwrap()
-            .display,
-        Some(1)
-    );
-    let saved = backstage_core::registry::Registry::load(&home.path().join("apps.json")).unwrap();
+    let moved = dispatch(&daemon, home.path(), &["move", "--display", "new"]).unwrap();
+    assert_eq!(moved["ok"], true);
+    assert_eq!(moved["display"], 2);
+    assert!(moved["registryError"].is_string());
+
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(path.with_extension("previous"), &path).unwrap();
+
+    let listed = dispatch(&daemon, home.path(), &["list"]).unwrap();
+    assert_eq!(listed["apps"][0]["display"], 2);
+    let saved = Registry::load(&path).unwrap();
     assert_eq!(
         saved.list("agent-a", false).next().unwrap().display,
-        Some(1)
+        Some(2)
+    );
+    assert_eq!(*fixture.app_actions.lock().unwrap(), [("move".into(), 100)]);
+}
+
+#[test]
+fn stop_retries_the_registry_save_without_quitting_the_same_app_again() {
+    let home = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(BackendMode::Display, None);
+    let daemon = Daemon::new(
+        home.path().into(),
+        false,
+        Some(fixture.clone()),
+        None,
+        Arc::new(TestPlatform::default()),
+        || {},
+    )
+    .unwrap();
+    dispatch(&daemon, home.path(), &["launch", "first.exe"]).unwrap();
+    dispatch(&daemon, home.path(), &["launch", "second.exe"]).unwrap();
+    let path = home.path().join("apps.json");
+    *fixture.registry_failure.lock().unwrap() = Some(("quit".into(), path.clone()));
+
+    let failure = dispatch(&daemon, home.path(), &["stop", "--all"]).unwrap_err();
+    assert_eq!(failure.details["quit"], json!([100]));
+    assert_eq!(failure.details["daemon"], "running");
+    assert!(!daemon.stopping());
+    assert!(dispatch(&daemon, home.path(), &["stop", "--all"]).is_err());
+    assert_eq!(*fixture.app_actions.lock().unwrap(), [("quit".into(), 100)]);
+
+    *fixture.registry_failure.lock().unwrap() = None;
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(path.with_extension("previous"), &path).unwrap();
+
+    let stopped = dispatch(&daemon, home.path(), &["stop", "--all"]).unwrap();
+    assert_eq!(stopped["daemon"], "stopped");
+    assert_eq!(stopped["quit"], json!([101]));
+    assert_eq!(
+        *fixture.app_actions.lock().unwrap(),
+        [("quit".into(), 100), ("quit".into(), 101)],
+    );
+    assert!(
+        Registry::load(&path)
+            .unwrap()
+            .list("", true)
+            .next()
+            .is_none()
+    );
+}
+
+#[test]
+fn user_sent_apps_need_an_explicit_selector_and_can_be_returned_to_the_user() {
+    let home = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(BackendMode::Display, None);
+    let daemon = Daemon::new(
+        home.path().into(),
+        false,
+        Some(fixture.clone()),
+        None,
+        Arc::new(TestPlatform::default()),
+        || {},
+    )
+    .unwrap();
+    daemon
+        .record_adoption(
+            BackendMode::Display,
+            backstage_backend::Adoption {
+                app: AppTarget {
+                    pid: 42,
+                    birth: 17,
+                    name: "editor".into(),
+                    executable: home.path().join("editor.exe"),
+                    app_id: None,
+                    display: Some(1),
+                    user_owned: true,
+                },
+                audio: Audio::MutedAfterStart,
+            },
+        )
+        .unwrap();
+
+    let list = dispatch(&daemon, home.path(), &["list"]).unwrap();
+    assert_eq!(list["apps"], json!([]));
+    assert_eq!(list["sentByUser"], json!([{"pid": 42, "name": "editor"}]));
+    assert!(list["note"].as_str().unwrap().contains("--pid or --app"));
+    assert!(dispatch(&daemon, home.path(), &["windows"]).is_err());
+    assert!(dispatch(&daemon, home.path(), &["quit", "--pid", "42", "--force"]).is_err());
+    assert_eq!(
+        dispatch(&daemon, home.path(), &["stop"]).unwrap()["quit"],
+        json!([])
+    );
+
+    let path = home.path().join("apps.json");
+    *fixture.registry_failure.lock().unwrap() = Some(("show".into(), path.clone()));
+    let shown = dispatch(&daemon, home.path(), &["show", "--app", "editor"]).unwrap();
+    assert_eq!(shown["ok"], true);
+    assert!(shown["registryError"].is_string());
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(path.with_extension("previous"), &path).unwrap();
+
+    assert!(dispatch(&daemon, home.path(), &["show", "--pid", "42"]).is_err());
+    assert!(
+        dispatch(&daemon, home.path(), &["list"])
+            .unwrap()
+            .get("sentByUser")
+            .is_none()
+    );
+    assert_eq!(*fixture.app_actions.lock().unwrap(), [("show".into(), 42)]);
+    assert!(
+        Registry::load(&path)
+            .unwrap()
+            .list("", true)
+            .next()
+            .is_none()
     );
 }
 

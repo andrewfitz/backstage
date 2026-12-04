@@ -13,7 +13,7 @@ use backstage_backend::{
 };
 use backstage_core::{
     args::Args,
-    registry::{AppOwner, ManagedApp},
+    registry::{AppOwner, ManagedApp, Registry, RegistryError},
     session::ProcessIdentity,
 };
 use backstage_ipc::Request;
@@ -34,6 +34,15 @@ impl Daemon {
             settings: request.settings.clone(),
         };
         let session = &request.session;
+        let _mutation = if matches!(
+            args.command.as_str(),
+            "close-display" | "recover" | "launch" | "quit" | "move"
+        ) || (args.command == "show" && args.pos(0).is_none())
+        {
+            Some(self.mutation.lock().map_err(lock_error)?)
+        } else {
+            None
+        };
         self.prune()?;
         let result = match args.command.as_str() {
             "start" => json!({"ok": true, "pid": std::process::id()}),
@@ -51,13 +60,13 @@ impl Daemon {
                 json!({"ok": true, "shown": shown})
             }
             "close-display" | "recover" => {
-                let _mutation = self.mutation.lock().map_err(lock_error)?;
                 let mode = BackendMode::Display;
                 let display = (args.command == "close-display")
                     .then(|| args.pos(0).and_then(|slot| slot.parse().ok()))
                     .flatten();
                 let targets: Vec<_> = self
                     .registry()?
+                    .apps
                     .list(session, true)
                     .filter(|app| {
                         app.mode == mode && display.is_none_or(|slot| app.display == Some(slot))
@@ -77,9 +86,15 @@ impl Daemon {
                 );
                 if args.command == "close-display" {
                     match &mut result {
-                        Ok(result) if result_ok(result) => self.record_rehomes(&targets, result)?,
+                        Ok(result) if result_ok(result) => {
+                            if let Some(failure) = self.record_rehomes(&targets, result)? {
+                                result["registryError"] = json!(failure.error);
+                            }
+                        }
                         Err(failure) => {
-                            if let Err(registry) = self.record_rehomes(&targets, &failure.as_json())
+                            if let Some(registry) = self
+                                .record_rehomes(&targets, &failure.as_json())
+                                .unwrap_or_else(Some)
                             {
                                 failure
                                     .details
@@ -126,6 +141,7 @@ impl Daemon {
         let settings = self.load_settings()?;
         let managed = self
             .registry()?
+            .apps
             .list("", true)
             .map(summary)
             .collect::<Vec<_>>();
@@ -192,7 +208,7 @@ impl Daemon {
         context: OperationContext,
         cancellation: &dyn Cancellation,
     ) -> BackendResult<Value> {
-        let registry = self.registry()?.clone();
+        let registry = self.registry()?.apps.clone();
         let all = args.has("all");
         let mut apps = Vec::new();
         for app in registry.list(&context.session, all) {
@@ -238,7 +254,7 @@ impl Daemon {
             if !user.is_empty() {
                 result["sentByUser"] = json!(user);
                 result["note"] = json!(
-                    "use an app the user sent backstage only if they asked you to, with an explicit --pid"
+                    "use an app the user sent backstage only if they asked you to, with an explicit --pid or --app"
                 );
             }
         }
@@ -252,7 +268,6 @@ impl Daemon {
         context: OperationContext,
         cancellation: &dyn Cancellation,
     ) -> BackendResult<Value> {
-        let _mutation = self.mutation.lock().map_err(lock_error)?;
         let settings = self.load_settings()?;
         let mode = settings
             .mode
@@ -363,8 +378,11 @@ impl Daemon {
             );
             return match cleanup {
                 Ok(result) if result_ok(&result) => {
-                    if persisted {
-                        self.remove(id)?;
+                    let mut failure = failure;
+                    if persisted && let Some(registry) = self.remove(id)? {
+                        failure
+                            .details
+                            .insert("registryError".into(), json!(registry.error));
                     }
                     Err(failure)
                 }
@@ -402,38 +420,43 @@ impl Daemon {
 
     fn insert(&self, record: ManagedApp) -> BackendResult<()> {
         let mut registry = self.registry()?;
-        let mut next = registry.clone();
+        let mut next = registry.apps.clone();
         next.insert(record).map_err(error)?;
         self.store_registry(&next)?;
-        *registry = next;
+        registry.apps = next;
+        registry.dirty = false;
         Ok(())
     }
 
-    fn record_rehomes(&self, targets: &[AppTarget], result: &Value) -> BackendResult<()> {
+    fn record_rehomes(
+        &self,
+        targets: &[AppTarget],
+        result: &Value,
+    ) -> BackendResult<Option<BackendError>> {
         let Some(moved) = result["moved"].as_array().filter(|pids| !pids.is_empty()) else {
-            return Ok(());
+            return Ok(None);
         };
         let slot = result["movedTo"]
             .as_u64()
             .and_then(|slot| u32::try_from(slot).ok())
             .ok_or_else(|| BackendError::new("backend did not report the destination display"))?;
-        let mut registry = self.registry()?;
-        for app in targets.iter().filter(|target| {
-            moved
-                .iter()
-                .any(|pid| pid.as_u64() == Some(u64::from(target.pid)))
-        }) {
-            registry
-                .set_display(
+        self.reconcile_registry(|registry| {
+            for app in targets.iter().filter(|target| {
+                moved
+                    .iter()
+                    .any(|pid| pid.as_u64() == Some(u64::from(target.pid)))
+            }) {
+                set_live_display(
+                    registry,
                     ProcessIdentity {
                         pid: app.pid,
                         birth: app.birth,
                     },
-                    Some(slot),
-                )
-                .map_err(error)?;
-        }
-        self.store_registry(&registry)
+                    slot,
+                )?;
+            }
+            Ok(())
+        })
     }
 
     pub(crate) fn record_adoption(
@@ -493,17 +516,12 @@ impl Daemon {
         cancellation: &dyn Cancellation,
     ) -> BackendResult<Value> {
         let name = &args.command;
-        let _mutation = if matches!(name.as_str(), "quit" | "show" | "move") {
-            Some(self.mutation.lock().map_err(lock_error)?)
-        } else {
-            None
-        };
         if app.owner == AppOwner::User && args.has("force") {
             return Err(BackendError::new(
                 "cannot force-quit an app the user sent backstage",
             ));
         }
-        let result = self.execute(
+        let mut result = self.execute(
             app.mode,
             CommandRequest {
                 context,
@@ -515,7 +533,7 @@ impl Daemon {
             cancellation,
         )?;
         if result_ok(&result) {
-            match name.as_str() {
+            let pending = match name.as_str() {
                 "quit" => self.remove(app.identity)?,
                 "show" if app.mode == BackendMode::Display || args.has("relaunch") => {
                     self.remove(app.identity)?
@@ -527,13 +545,14 @@ impl Daemon {
                         .ok_or_else(|| {
                             BackendError::new("backend did not report the destination display")
                         })?;
-                    let mut registry = self.registry()?;
-                    registry
-                        .set_display(app.identity, Some(display))
-                        .map_err(error)?;
-                    self.store_registry(&registry)?;
+                    self.reconcile_registry(|registry| {
+                        set_live_display(registry, app.identity, display)
+                    })?
                 }
-                _ => {}
+                _ => None,
+            };
+            if let Some(failure) = pending {
+                result["registryError"] = json!(failure.error);
             }
         }
         Ok(result)
@@ -546,7 +565,7 @@ impl Daemon {
         context: OperationContext,
         cancellation: &dyn Cancellation,
     ) -> BackendResult<Value> {
-        let registry = self.registry()?.clone();
+        let registry = self.registry()?.apps.clone();
         let mut apps = registry.list(&request.session, false).collect::<Vec<_>>();
         let display = args
             .opt("display")
@@ -641,6 +660,7 @@ impl Daemon {
         self.prune()?;
         let apps = self
             .registry()?
+            .apps
             .list(session, all)
             .cloned()
             .collect::<Vec<_>>();
@@ -671,15 +691,19 @@ impl Daemon {
                 .is_ok_and(|result| result_ok(&result))
             };
             if attempt(false) || (app.owner != AppOwner::User && attempt(true)) {
-                self.remove(app.identity)?;
                 quit.push(app.identity.pid);
+                if let Some(mut failure) = self.remove(app.identity)? {
+                    failure.details.insert("quit".into(), json!(quit));
+                    failure.details.insert("daemon".into(), json!("running"));
+                    return Err(failure);
+                }
             } else if !all || app.owner != AppOwner::User {
                 failures.push(app.identity.pid);
             }
         }
         let keep = self.tray_enabled.load(Ordering::Acquire)
             && self.load_settings()?.keep_in_tray(self.default_home);
-        let idle = self.registry()?.list("", true).next().is_none();
+        let idle = self.registry()?.apps.list("", true).next().is_none();
         let mut stopped = false;
         if failures.is_empty() && (all || (idle && !keep)) {
             for backend in self.backends.iter().flatten() {
@@ -717,11 +741,20 @@ impl Daemon {
             session: "user".into(),
             ..Default::default()
         };
+        let _mutation = if matches!(
+            action,
+            TrayAction::Show { .. } | TrayAction::Quit { .. } | TrayAction::SendFront { .. }
+        ) {
+            Some(self.mutation.lock().map_err(lock_error)?)
+        } else {
+            None
+        };
         self.prune()?;
         match action {
             TrayAction::Show { pid, birth } | TrayAction::Quit { pid, birth, .. } => {
                 let app = self
                     .registry()?
+                    .apps
                     .list("", true)
                     .find(|app| app.identity == (ProcessIdentity { pid, birth }))
                     .cloned()
@@ -738,7 +771,6 @@ impl Daemon {
                 window: TrayWindow { hwnd, pid, birth },
                 confirmed,
             } => {
-                let _mutation = self.mutation.lock().map_err(lock_error)?;
                 let argv = vec![
                     hwnd.to_string(),
                     pid.to_string(),
@@ -816,4 +848,16 @@ fn str_enum(value: &impl serde::Serialize) -> String {
         .as_str()
         .expect("enum serializes as a string")
         .into()
+}
+
+fn set_live_display(
+    registry: &mut Registry,
+    identity: ProcessIdentity,
+    slot: u32,
+) -> BackendResult<()> {
+    match registry.set_display(identity, Some(slot)) {
+        // A liveness check may have already removed an app that exited after moving.
+        Ok(()) | Err(RegistryError::NotManaged(_)) => Ok(()),
+        Err(failure) => Err(error(failure)),
+    }
 }
