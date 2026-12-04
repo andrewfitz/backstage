@@ -7,7 +7,7 @@ mod guard;
 use std::{
     io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc::SyncSender},
 };
 
 use backstage_backend::{
@@ -37,8 +37,9 @@ pub(super) fn open(
     home: &Path,
     default_home: bool,
     stage: Option<StageParent>,
+    maintenance_wake: SyncSender<()>,
 ) -> io::Result<ConfiguredBackends> {
-    let display = open_with_qualification(home, default_home, None)?;
+    let display = open_with_qualification(home, default_home, None, maintenance_wake)?;
     let isolated = stage
         .map(IsolatedBackend::new)
         .map(|backend| Arc::new(backend) as Arc<dyn Backend>);
@@ -49,6 +50,7 @@ fn open_with_qualification(
     home: &Path,
     default_home: bool,
     qualification: Option<Qualification>,
+    maintenance_wake: SyncSender<()>,
 ) -> io::Result<DisplayBackend> {
     let host = NativeDisplayHost {
         home: home.to_path_buf(),
@@ -57,7 +59,7 @@ fn open_with_qualification(
         guard: Mutex::new(GuardState::default()),
         driver: Mutex::new(None),
         console: ConsoleObserver::start().map_err(error),
-        audio: AudioAdapter::open(&home.join("journal").join("audio.json")),
+        audio: AudioAdapter::open(&home.join("journal").join("audio.json"), maintenance_wake),
         senses: Senses::new(home.to_path_buf()),
     };
     let hook = Arc::new(CooperativeHook::pending(home));

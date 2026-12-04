@@ -5,7 +5,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use windows::Win32::Foundation::{FILETIME, HANDLE, S_FALSE, S_OK, WAIT_TIMEOUT};
 use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
@@ -194,6 +194,8 @@ impl Session for WasapiSession {
     }
 }
 
+type NotificationQueue = Arc<super::NotificationQueue<NotificationItem>>;
+
 struct NotificationItem {
     endpoint: String,
     creator: Arc<Process>,
@@ -206,14 +208,13 @@ struct NotificationItem {
 struct Notification {
     endpoint: String,
     creator: Arc<Process>,
-    sender: SyncSender<NotificationItem>,
-    lost: Arc<AtomicBool>,
+    sender: NotificationQueue,
 }
 
 impl IAudioSessionNotification_Impl for Notification_Impl {
     fn OnSessionCreated(&self, session: Ref<IAudioSessionControl>) -> windows::core::Result<()> {
         if self.creator.is_alive() && self.queue(session).is_err() {
-            self.lost.store(true, Ordering::Relaxed);
+            self.sender.lost.store(true, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -234,9 +235,7 @@ impl Notification {
             control: AgileReference::new(&control)?,
             shared,
         };
-        if self.sender.try_send(item).is_err() {
-            self.lost.store(true, Ordering::Relaxed);
-        }
+        self.sender.queue(item, !shared);
         Ok(())
     }
 }
@@ -272,8 +271,7 @@ impl Endpoint {
         &mut self,
         id: &str,
         process: ProcessIdentity,
-        sender: &SyncSender<NotificationItem>,
-        lost: &Arc<AtomicBool>,
+        sender: &NotificationQueue,
     ) -> Result<bool> {
         if let Some(registration) = self.registrations.get(&process.pid) {
             return Ok(registration.creator.identity == process && registration.creator.is_alive());
@@ -287,7 +285,6 @@ impl Endpoint {
             endpoint: id.to_owned(),
             creator: creator.clone(),
             sender: sender.clone(),
-            lost: lost.clone(),
         }
         .into();
         unsafe { self.manager.RegisterSessionNotification(&callback)? };
@@ -366,9 +363,8 @@ impl Endpoint {
 pub struct Audio {
     endpoints: HashMap<String, Endpoint>,
     enumerator: IMMDeviceEnumerator,
-    sender: SyncSender<NotificationItem>,
+    sender: NotificationQueue,
     receiver: Receiver<NotificationItem>,
-    lost: Arc<AtomicBool>,
     journal: Journal,
     // Drop COM interface fields before releasing the calling thread's apartment.
     _apartment: Apartment,
@@ -380,6 +376,16 @@ impl Audio {
     /// The caller should start replaying historical entries with
     /// `recover_pending` before running new guard passes.
     pub fn open(journal_path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_session_wake(journal_path, None)
+    }
+
+    /// Optionally signal a caller's maintenance loop after queueing a
+    /// notification for a single-process session. Use a capacity-one
+    /// channel to coalesce wakes. Keep periodic guard passes as a fallback.
+    pub fn open_with_session_wake(
+        journal_path: impl AsRef<Path>,
+        wake: Option<SyncSender<()>>,
+    ) -> Result<Self> {
         let journal = Journal::open(journal_path.as_ref())?;
         let apartment = Apartment::new()?;
         let enumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
@@ -387,9 +393,8 @@ impl Audio {
         let mut audio = Self {
             endpoints: HashMap::new(),
             enumerator,
-            sender,
+            sender: Arc::new(super::NotificationQueue::new(sender, wake)),
             receiver,
-            lost: Arc::new(AtomicBool::new(false)),
             journal,
             _apartment: apartment,
         };
@@ -440,9 +445,7 @@ impl Audio {
         let armed = (|| {
             self.refresh()?;
             for (id, endpoint) in &mut self.endpoints {
-                if !authority(process)
-                    || !endpoint.subscribe(id, process, &self.sender, &self.lost)?
-                {
+                if !authority(process) || !endpoint.subscribe(id, process, &self.sender)? {
                     return Ok(false);
                 }
             }
@@ -470,11 +473,11 @@ impl Audio {
         self.refresh()?;
         for (id, endpoint) in &mut self.endpoints {
             if authority(process) {
-                endpoint.subscribe(id, process, &self.sender, &self.lost)?;
+                endpoint.subscribe(id, process, &self.sender)?;
             }
         }
         self.drain_notifications();
-        report.notifications_lost = self.lost.load(Ordering::Relaxed);
+        report.notifications_lost = self.sender.lost.load(Ordering::Relaxed);
         for (id, endpoint) in &mut self.endpoints {
             for (instance, session) in &mut endpoint.sessions {
                 if session.creator.identity != process {
@@ -637,7 +640,7 @@ impl Audio {
             if let Some(endpoint) = self.endpoints.get_mut(&item.endpoint)
                 && endpoint.remember(item).is_err()
             {
-                self.lost.store(true, Ordering::Relaxed);
+                self.sender.lost.store(true, Ordering::Relaxed);
             }
         }
     }

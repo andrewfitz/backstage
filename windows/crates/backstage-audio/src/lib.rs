@@ -14,6 +14,37 @@ use backstage_launch::ProcessIdentity;
 use journal::{Entry, Journal, Key};
 use std::io;
 
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc::SyncSender,
+};
+
+struct NotificationQueue<T> {
+    items: SyncSender<T>,
+    wake: Option<SyncSender<()>>,
+    lost: AtomicBool,
+}
+
+impl<T> NotificationQueue<T> {
+    fn new(items: SyncSender<T>, wake: Option<SyncSender<()>>) -> Self {
+        Self {
+            items,
+            wake,
+            lost: AtomicBool::new(false),
+        }
+    }
+
+    fn queue(&self, item: T, single_process: bool) {
+        if self.items.try_send(item).is_err() {
+            self.lost.store(true, Ordering::Relaxed);
+            return;
+        }
+        if single_process && let Some(wake) = &self.wake {
+            let _ = wake.try_send(());
+        }
+    }
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug)]

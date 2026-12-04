@@ -359,3 +359,42 @@ fn unproven_journal_entries_remain_pending() {
     assert_eq!(restore(&mut journal, Some(&session), |_| true).pending, 1);
     assert!(session.writes.borrow().is_empty());
 }
+
+#[test]
+fn single_process_notifications_queue_before_waking_and_coalesce() {
+    let (items, pending) = std::sync::mpsc::sync_channel(3);
+    let (wake, signal) = std::sync::mpsc::sync_channel(1);
+    let queue = NotificationQueue::new(items, Some(wake));
+
+    queue.queue("shared", false);
+    assert_eq!(signal.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+    queue.queue("single", true);
+    queue.queue("second single", true);
+    assert_eq!(signal.try_recv(), Ok(()));
+    assert_eq!(
+        pending.try_iter().collect::<Vec<_>>(),
+        ["shared", "single", "second single"]
+    );
+    assert_eq!(signal.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+    queue.queue("later single", true);
+    assert_eq!(signal.try_recv(), Ok(()));
+    assert_eq!(pending.try_recv(), Ok("later single"));
+    assert!(!queue.lost.load(Ordering::Relaxed));
+}
+
+#[test]
+fn overflow_marks_loss_and_disconnected_wake_preserves_notifications() {
+    let (items, pending) = std::sync::mpsc::sync_channel(1);
+    let (wake, signal) = std::sync::mpsc::sync_channel(1);
+    let queue = NotificationQueue::new(items, Some(wake));
+
+    queue.queue(1, false);
+    queue.queue(2, true);
+    assert!(queue.lost.load(Ordering::Relaxed));
+    assert_eq!(signal.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+    assert_eq!(pending.try_recv(), Ok(1));
+
+    drop(signal);
+    queue.queue(3, true);
+    assert_eq!(pending.try_recv(), Ok(3));
+}

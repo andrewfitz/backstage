@@ -52,7 +52,10 @@ struct Attachment {
 }
 
 impl AudioAdapter {
-    pub(super) fn open(journal_path: &Path) -> BackendResult<Self> {
+    pub(super) fn open(
+        journal_path: &Path,
+        maintenance_wake: SyncSender<()>,
+    ) -> BackendResult<Self> {
         let journal_path = journal_path.to_path_buf();
         let (requests, pending) = mpsc::sync_channel::<Request>(QUEUE_CAPACITY);
         let (ready, startup) = mpsc::sync_channel(1);
@@ -67,13 +70,14 @@ impl AudioAdapter {
                     let _ = ready.send(Err(audio_error(error)));
                     return;
                 }
-                let mut audio = match Audio::open(journal_path) {
-                    Ok(audio) => audio,
-                    Err(error) => {
-                        let _ = ready.send(Err(audio_error(error)));
-                        return;
-                    }
-                };
+                let mut audio =
+                    match Audio::open_with_session_wake(journal_path, Some(maintenance_wake)) {
+                        Ok(audio) => audio,
+                        Err(error) => {
+                            let _ = ready.send(Err(audio_error(error)));
+                            return;
+                        }
+                    };
                 if ready.send(Ok(())).is_err() {
                     return;
                 }

@@ -11,7 +11,10 @@ use std::{
     env, fs,
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        mpsc::{self, SyncSender},
+    },
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -36,11 +39,11 @@ pub fn run() -> io::Result<()> {
 pub fn run_with_stage(
     connect: impl FnOnce() -> io::Result<Option<backstage_ipc::StageParent>>,
 ) -> io::Result<()> {
-    run_configured(
-        move |home, default_home| {
+    run_with_maintenance_wake(
+        move |home, default_home, wake| {
             let stage = if default_home { connect()? } else { None }
                 .filter(|stage| same_home(home, stage.home()));
-            providers::open(home, default_home, stage)
+            providers::open(home, default_home, stage, wake)
         },
         Some(backstage_trayui::run),
     )
@@ -62,6 +65,16 @@ pub type ConfiguredBackends = (Option<Arc<dyn Backend>>, Option<Arc<dyn Backend>
 /// verifies the desktop and wins the daemon lock.
 pub fn run_configured(
     create_backends: impl FnOnce(&Path, bool) -> io::Result<ConfiguredBackends>,
+    tray: Option<impl FnOnce(Arc<dyn TrayController>) -> io::Result<()>>,
+) -> io::Result<()> {
+    run_with_maintenance_wake(
+        move |home, default_home, _| create_backends(home, default_home),
+        tray,
+    )
+}
+
+fn run_with_maintenance_wake(
+    create_backends: impl FnOnce(&Path, bool, SyncSender<()>) -> io::Result<ConfiguredBackends>,
     tray: Option<impl FnOnce(Arc<dyn TrayController>) -> io::Result<()>>,
 ) -> io::Result<()> {
     let (home, default_home, scheduled) = home()?;
@@ -116,7 +129,9 @@ pub fn run_configured(
         Err(error) => return Err(error),
     };
     let _ = fs::remove_file(home.join("startup-error.json"));
-    let (display, isolated) = create_backends(&home, default_home)?;
+    // A single pending signal coalesces notifications received during maintenance.
+    let (wake, maintenance_wake) = mpsc::sync_channel(1);
+    let (display, isolated) = create_backends(&home, default_home, wake.clone())?;
     let shutdown = server.shutdown_handle();
     let daemon_shutdown = shutdown.clone();
     let platform = Arc::new(WindowsPlatform::new(executable, installed));
@@ -154,7 +169,7 @@ pub fn run_configured(
             } else {
                 last_error = None;
             }
-            thread::sleep(Duration::from_millis(50));
+            let _ = maintenance_wake.recv_timeout(Duration::from_millis(50));
         }
     });
     let task_home = home.clone();
@@ -182,6 +197,7 @@ pub fn run_configured(
     daemon
         .stopping
         .store(true, std::sync::atomic::Ordering::Release);
+    let _ = wake.try_send(());
     let _ = maintenance.join();
     let _ = task_registration.join();
     for backend in daemon.backends.iter().flatten() {
