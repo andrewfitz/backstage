@@ -125,11 +125,21 @@ pub fn read_frame<T: DeserializeOwned>(mut reader: impl Read) -> io::Result<T> {
 }
 
 pub fn write_frame<T: Serialize>(mut writer: impl Write, value: &T) -> io::Result<()> {
+    writer.write_all(&encode_frame(value)?)
+}
+
+/// Encode a complete frame before any transport I/O.
+pub fn encode_frame<T: Serialize>(value: &T) -> io::Result<Vec<u8>> {
     let mut frame = FrameBuffer(Vec::from([0; 4]));
     serde_json::to_writer(&mut frame, value).map_err(invalid_data)?;
     let length = (frame.0.len() - 4) as u32;
     frame.0[..4].copy_from_slice(&length.to_le_bytes());
-    writer.write_all(&frame.0)
+    Ok(frame.0)
+}
+
+#[cfg(any(windows, test))]
+fn encode_frame_or<T: Serialize>(value: &T, fallback: impl FnOnce() -> T) -> io::Result<Vec<u8>> {
+    encode_frame(value).or_else(|_| encode_frame(&fallback()))
 }
 
 struct FrameBuffer(Vec<u8>);
@@ -206,6 +216,34 @@ mod tests {
         assert_eq!(read_frame::<String>(&wire[..]).unwrap(), max);
         wire.clear();
         assert!(write_frame(&mut wire, &(max + "x")).is_err());
+        assert!(wire.is_empty());
+    }
+
+    #[test]
+    fn oversized_reply_uses_a_complete_fallback_frame() {
+        type QueryReply = Result<String, String>;
+
+        let overhead = serde_json::to_vec(&QueryReply::Ok(String::new()))
+            .unwrap()
+            .len();
+        let max = "x".repeat(MAX_FRAME_BYTES - overhead);
+        let exact =
+            encode_frame_or(&QueryReply::Ok(max.clone()), || panic!("at the limit")).unwrap();
+        assert_eq!(exact.len(), MAX_FRAME_BYTES + 4);
+        assert_eq!(
+            read_frame::<QueryReply>(&exact[..]).unwrap(),
+            Ok(max.clone())
+        );
+
+        let fallback = || QueryReply::Err("query reply exceeds 1 MiB".into());
+        let mut wire = encode_frame_or(&QueryReply::Ok(max + "x"), fallback).unwrap();
+        write_frame(&mut wire, &QueryReply::Ok("next reply".into())).unwrap();
+        let mut wire = &wire[..];
+        assert_eq!(read_frame::<QueryReply>(&mut wire).unwrap(), fallback());
+        assert_eq!(
+            read_frame::<QueryReply>(&mut wire).unwrap(),
+            Ok("next reply".into())
+        );
         assert!(wire.is_empty());
     }
 

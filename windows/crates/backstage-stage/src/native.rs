@@ -151,9 +151,21 @@ impl Stage {
         let exchange = |stage: &mut Self| -> std::io::Result<()> {
             stage.verify(cancellation).map_err(std::io::Error::other)?;
             let request = channel.receive_request(custody_cancelled)?;
+            let query = matches!(&request, Request::Query { .. });
             let result = stage.execute(request, &custody_cancelled);
             stage.verify(cancellation).map_err(std::io::Error::other)?;
-            channel.send(&result)
+            if query {
+                channel.send_or_fallback(&result, || {
+                    let mut error =
+                        BackendError::new("isolated query reply exceeds the 1 MiB limit");
+                    error
+                        .details
+                        .insert("maxBytes".into(), json!(backstage_ipc::MAX_FRAME_BYTES));
+                    Err(error)
+                })
+            } else {
+                channel.send(&result)
+            }
         };
         loop {
             if let Err(error) = exchange(&mut self) {

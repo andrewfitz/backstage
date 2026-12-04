@@ -4,11 +4,11 @@ use super::{
     pipe_descriptor, random_nonce, wide,
 };
 use crate::stage_grant::{Grant, STARTUP_MS, valid_run};
-use crate::{read_frame, write_frame};
+use crate::{encode_frame_or, read_frame, write_frame};
 use backstage_win::{known_folder, pin_installed_image};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::fs::File;
-use std::io;
+use std::io::{self, Write};
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
@@ -352,6 +352,21 @@ impl StagePipe {
     pub fn send<T: Serialize>(&self, value: &T) -> io::Result<()> {
         self.require_current()?;
         write_frame(PipeIo::new(&self.0.pipe).with_timeout(FRAME_TIMEOUT), value)?;
+        self.require_current()
+    }
+
+    /// Send the fallback only if the original value cannot be encoded.
+    pub fn send_or_fallback<T: Serialize>(
+        &self,
+        value: &T,
+        fallback: impl FnOnce() -> T,
+    ) -> io::Result<()> {
+        self.require_current()?;
+        let frame = encode_frame_or(value, fallback)?;
+        self.require_current()?;
+        PipeIo::new(&self.0.pipe)
+            .with_timeout(FRAME_TIMEOUT)
+            .write_all(&frame)?;
         self.require_current()
     }
 
