@@ -5,12 +5,14 @@ use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
+#[cfg(any(windows, test))]
+mod stage_grant;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
 pub use windows::{
-    Cancellation, Client, Responder, Server, Shutdown, current_user_sid, daemon_task_name,
-    process_is_elevated,
+    Cancellation, Client, Responder, Server, Shutdown, StageActivation, StageListener, StagePipe,
+    current_user_sid, daemon_task_name, process_is_elevated,
 };
 
 pub const PROTOCOL_VERSION: u32 = 1;

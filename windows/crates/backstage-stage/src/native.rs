@@ -85,22 +85,37 @@ impl Stage {
         })
     }
 
-    /// Serve one already-authenticated connection using Backstage's bounded
-    /// framing. The caller owns native I/O deadlines and cancellation. When the
-    /// channel closes or the proof expires, dropping the stage terminates all
-    /// apps still in its jobs.
-    pub fn serve(
-        mut self,
-        channel: &mut (impl std::io::Read + std::io::Write),
+    /// Build the local stage and acknowledge its verified activation only
+    /// after the interactive desktop check passes. Dropping the connection on
+    /// either side revokes custody and terminates this stage's managed jobs.
+    pub fn run(
+        activation: backstage_ipc::StageActivation,
         cancellation: &dyn Cancellation,
     ) -> std::io::Result<()> {
+        let (child_session, child_logon) = activation.child_identity();
+        let stage = Self::new(
+            activation.home().to_owned(),
+            child_session,
+            child_logon,
+            activation.peer_check(),
+        )
+        .map_err(std::io::Error::other)?;
+        let channel = activation.acknowledge()?;
+        stage.serve(channel, cancellation)
+    }
+
+    fn serve(
+        mut self,
+        channel: backstage_ipc::StagePipe,
+        cancellation: &dyn Cancellation,
+    ) -> std::io::Result<()> {
+        let custody_cancelled = || cancellation.is_cancelled() || !channel.is_current();
         loop {
             self.verify(cancellation).map_err(std::io::Error::other)?;
-            let request = backstage_ipc::read_frame(&mut *channel)?;
-            let result = self.execute(request, cancellation);
+            let request = channel.receive_request(custody_cancelled)?;
+            let result = self.execute(request, &custody_cancelled);
             self.verify(cancellation).map_err(std::io::Error::other)?;
-            backstage_ipc::write_frame(&mut *channel, &result)?;
-            channel.flush()?;
+            channel.send(&result)?;
         }
     }
 

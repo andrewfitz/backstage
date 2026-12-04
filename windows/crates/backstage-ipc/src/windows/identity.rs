@@ -41,13 +41,13 @@ pub(super) fn current_start_time() -> io::Result<u64> {
     start_time(unsafe { GetCurrentProcess() })
 }
 
-fn process_token(process: HANDLE) -> io::Result<OwnedHandle> {
+pub(super) fn process_token(process: HANDLE) -> io::Result<OwnedHandle> {
     let mut token = null_mut();
     check(unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) })?;
     owned(token)
 }
 
-fn start_time(process: HANDLE) -> io::Result<u64> {
+pub(super) fn start_time(process: HANDLE) -> io::Result<u64> {
     let mut creation = FILETIME::default();
     let mut exit = FILETIME::default();
     let mut kernel = FILETIME::default();
@@ -56,7 +56,7 @@ fn start_time(process: HANDLE) -> io::Result<u64> {
     Ok(u64::from(creation.dwHighDateTime) << 32 | u64::from(creation.dwLowDateTime))
 }
 
-fn token_u32(
+pub(super) fn token_u32(
     token: &OwnedHandle,
     class: windows_sys::Win32::Security::TOKEN_INFORMATION_CLASS,
 ) -> io::Result<u32> {
@@ -74,7 +74,7 @@ fn token_u32(
     Ok(value)
 }
 
-fn user_sid(token: &OwnedHandle) -> io::Result<String> {
+pub(super) fn user_sid(token: &OwnedHandle) -> io::Result<String> {
     // Word alignment accommodates TOKEN_USER. The buffer also holds its variable-length SID.
     let mut data = [0usize; 32];
     let mut written = 0;
@@ -91,7 +91,7 @@ fn user_sid(token: &OwnedHandle) -> io::Result<String> {
     sid_string(user.User.Sid)
 }
 
-fn sid_string(sid: PSID) -> io::Result<String> {
+pub(super) fn sid_string(sid: PSID) -> io::Result<String> {
     if sid.is_null() {
         return Err(denied("missing user SID"));
     }
@@ -233,7 +233,7 @@ pub(super) fn authenticate_server(
     Ok(())
 }
 
-fn process_image(process: &OwnedHandle) -> io::Result<PathBuf> {
+pub(super) fn process_image(process: &OwnedHandle) -> io::Result<PathBuf> {
     let mut image = vec![0u16; 32_768];
     let mut length = image.len() as u32;
     check(unsafe {

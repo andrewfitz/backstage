@@ -1,4 +1,6 @@
 mod identity;
+mod stage;
+pub use stage::{StageActivation, StageListener, StagePipe};
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -453,6 +455,15 @@ fn pipe_prefix(sid: &str) -> String {
 }
 
 fn create_pipe(name: &[u16], descriptor: &LocalAllocation, first: bool) -> io::Result<OwnedHandle> {
+    create_local_pipe(name, descriptor, first, MAX_CONNECTIONS as u32 + 1)
+}
+
+fn create_local_pipe(
+    name: &[u16],
+    descriptor: &LocalAllocation,
+    first: bool,
+    max_instances: u32,
+) -> io::Result<OwnedHandle> {
     let attributes = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: descriptor.0,
@@ -467,7 +478,7 @@ fn create_pipe(name: &[u16], descriptor: &LocalAllocation, first: bool) -> io::R
             name.as_ptr(),
             flags,
             PIPE_REJECT_REMOTE_CLIENTS,
-            MAX_CONNECTIONS as u32 + 1,
+            max_instances,
             PIPE_BUFFER_BYTES,
             PIPE_BUFFER_BYTES,
             0,
