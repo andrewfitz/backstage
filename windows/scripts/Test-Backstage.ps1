@@ -60,8 +60,6 @@ if ($BuildDriver) {
     $output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DriverOutputDirectory)
     $build = Join-Path $windowsRoot 'driver\Build-BackstageDisplay.ps1'
     & $build -Architecture $Architecture -OutputDirectory $output
-    $package = Join-Path $output "$Architecture\package"
-    Assert-BackstageTestImage -Path (Join-Path $package 'BackstageDisplay.dll') -Machine $platform.Machine -Dll
 }
 
 if ($Conformance) {

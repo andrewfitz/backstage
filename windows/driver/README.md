@@ -11,7 +11,11 @@ Run the following from the repository root inside the EWDK environment for the s
 .\windows\driver\Build-BackstageDisplay.ps1 -Architecture x64
 ```
 
-Each run compiles the C++ driver with code analysis, validates its imports and builds a Windows 11 24H2 catalog. The unsigned DLL, INF, catalog and Microsoft sample license are under `windows\target\driver\<architecture>\package`. The build log is beside that directory. [Microsoft Inf2Cat reference](https://learn.microsoft.com/en-us/windows-hardware/drivers/devtest/inf2cat)
+Each run compiles the C++ driver with code analysis, validates the DLL architecture and builds a Windows 11 24H2 catalog. A successful build publishes the unsigned DLL, INF, catalog and Microsoft sample license under `windows\target\driver\<architecture>\package`. Catalog generation uses only the current INF and DLL. If a rebuild fails before publication, that path can still hold the previous successful package. Use a fresh output directory when sealing one build's bytes. The build log is beside the package directory. [Microsoft Inf2Cat reference](https://learn.microsoft.com/en-us/windows-hardware/drivers/devtest/inf2cat)
+
+## Native x64 evidence
+
+The x64 E1 result covers the pinned Microsoft IddCx sample's INF, DLL and catalog on Windows 11 build 26300.9974. The same signed bytes passed with test signing enabled and with Secure Boot enabled and test signing inactive. Both runs used a valid signer with memory integrity inactive. The first-party E1 experiment uses a separate ARM64 runner. The Rust setup library binds an already staged INF. The first-party x64 signer lifecycle, installer experience, memory-integrity enforcement and expired-signer load and reinstall still need native evidence. [E0 outcomes](../docs/spikes/E0.md) · [Sample signing trial](../tests/spikes/iddcx-x64-signing/README.md) · [First-party experiment](../tests/spikes/display/README.md)
 
 ## Device and ownership
 
