@@ -75,6 +75,12 @@ runs the executable against short-lived, locally generated signing keys and
 fixture bundles. Windows tests select the host's native architecture. On macOS
 and Linux the successful staging test covers both choices.
 
+On native x64 and ARM64 Windows, the 0.1.0 verifier staged the complete
+0.1.1 app-files installer under an ephemeral test key. Both production-key
+checks rejected the same manifest and left staging empty. The x64 upgrade
+ran from the native staged path. The ARM64 upgrade used an independently
+verified copy with the same SHA-256 as the staged file. [Native test log](../../docs/vm-log.md)
+
 ## Manual WinSparkle staging
 
 Windows also exposes a manual WinSparkle command.
