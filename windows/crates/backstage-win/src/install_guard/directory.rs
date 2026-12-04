@@ -95,7 +95,7 @@ pub(super) fn validate_plain(path: &Path, directory: bool) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn provision(path: &Path) -> io::Result<()> {
+fn create(path: &Path, allow_existing: bool) -> io::Result<()> {
     let expected = Descriptor::expected()?;
     let attributes = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -105,11 +105,19 @@ pub(super) fn provision(path: &Path) -> io::Result<()> {
     let name = wide(path.as_os_str());
     if unsafe { CreateDirectoryW(name.as_ptr(), &attributes) } == 0 {
         let error = io::Error::last_os_error();
-        if error.raw_os_error() != Some(ERROR_ALREADY_EXISTS as i32) {
+        if !allow_existing || error.raw_os_error() != Some(ERROR_ALREADY_EXISTS as i32) {
             return Err(error);
         }
     }
     validate(path)
+}
+
+pub(super) fn provision(path: &Path) -> io::Result<()> {
+    create(path, true)
+}
+
+pub(super) fn create_new(path: &Path) -> io::Result<()> {
+    create(path, false)
 }
 
 pub(super) fn validate(path: &Path) -> io::Result<()> {

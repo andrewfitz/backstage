@@ -19,6 +19,12 @@ const OWNER_LOCK: &str = "installer-owner.lock";
 const PRODUCT_DIRECTORY: &str = "Backstage";
 const DAEMON_EXECUTABLE: &str = "backstage-tray.exe";
 
+/// Create a fresh installer scratch directory with the machine guard's ACL.
+pub fn create_setup_directory(path: &Path) -> io::Result<()> {
+    process::require_elevated()?;
+    directory::create_new(path)
+}
+
 /// Resolves the installation from the kernel's executable path and the system
 /// Program Files known folder. An installed daemon must acquire the gate even
 /// when its user selects a non-default Backstage home.

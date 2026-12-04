@@ -163,6 +163,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "backstage-installer"
+version = "0.1.0"
+dependencies = [
+ "backstage-win",
+ "sha2",
+ "windows-sys",
+]
+
+[[package]]
 name = "backstage-ipc"
 version = "0.1.0"
 dependencies = [

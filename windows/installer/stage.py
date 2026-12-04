@@ -78,8 +78,8 @@ def stage(args):
     return script_path
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def package_arguments(description):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--arch", required=True, choices=ARCHITECTURES)
     parser.add_argument("--version", required=True, help="version of the pinned payload build")
     parser.add_argument("--product", required=True, type=Path, help="directory with the app executables")
@@ -87,6 +87,11 @@ def main():
     parser.add_argument("--tray-sha256", required=True, help="trusted build digest for backstage-tray.exe")
     parser.add_argument("--guard-sha256", required=True, help="trusted build digest for backstage-install-guard.exe")
     parser.add_argument("--stage", required=True, type=Path, help="new staging directory")
+    return parser
+
+
+def main():
+    parser = package_arguments(__doc__)
     try:
         print(stage(parser.parse_args()))
     except (ValueError, OSError) as error:
