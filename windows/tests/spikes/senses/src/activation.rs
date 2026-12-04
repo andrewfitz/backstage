@@ -37,6 +37,8 @@ const FLUTTER_DELEGATE_KIT: &str = r"C:\Program Files\BackstageSensesFlutterDele
 const FLUTTER_DELEGATE_RESULTS: &str = r"C:\BackstageE0\senses-flutter-delegate-results";
 const FLUTTER_DELEGATE_V2_KIT: &str = r"C:\Program Files\BackstageSensesFlutterDelegateV2";
 const FLUTTER_DELEGATE_V2_RESULTS: &str = r"C:\BackstageE0\senses-flutter-delegate-v2-results";
+const FLUTTER_DELEGATE_V3_KIT: &str = r"C:\Program Files\BackstageSensesFlutterDelegateV3";
+const FLUTTER_DELEGATE_V3_RESULTS: &str = r"C:\BackstageE0\senses-flutter-delegate-v3-results";
 const ELECTRON_DELEGATE_KIT: &str = r"C:\Program Files\BackstageSensesElectronDelegate";
 const ELECTRON_DELEGATE_RESULTS: &str = r"C:\BackstageE0\senses-electron-delegate-results";
 const ELECTRON_DELEGATE_V2_KIT: &str = r"C:\Program Files\BackstageSensesElectronDelegateV2";
@@ -160,6 +162,7 @@ pub(crate) struct WarmPermit {
     delegate: bool,
     extended_startup: bool,
     flutter_child_diagnostic: bool,
+    flutter_msaa_diagnostic: bool,
 }
 
 impl WarmPermit {
@@ -180,6 +183,10 @@ impl WarmPermit {
             &running,
             &Path::new(FLUTTER_DELEGATE_V2_KIT).join("senses-probe.exe"),
         );
+        let flutter_v3 = same_path(
+            &running,
+            &Path::new(FLUTTER_DELEGATE_V3_KIT).join("senses-probe.exe"),
+        );
         let electron_v2 = same_path(
             &running,
             &Path::new(ELECTRON_DELEGATE_V2_KIT).join("senses-probe.exe"),
@@ -191,6 +198,9 @@ impl WarmPermit {
                 &Path::new(ELECTRON_STARTUP_KIT).join("senses-probe.exe"),
             );
         let (kit, results) = match (delegate, fixture_yield, profile) {
+            (true, _, "flutter") if flutter_v3 => {
+                (FLUTTER_DELEGATE_V3_KIT, FLUTTER_DELEGATE_V3_RESULTS)
+            }
             (true, _, "flutter") if flutter_v2 => {
                 (FLUTTER_DELEGATE_V2_KIT, FLUTTER_DELEGATE_V2_RESULTS)
             }
@@ -280,7 +290,10 @@ impl WarmPermit {
             yield_request,
             delegate,
             extended_startup,
-            flutter_child_diagnostic: delegate && profile == "flutter" && flutter_v2,
+            flutter_child_diagnostic: delegate
+                && profile == "flutter"
+                && (flutter_v2 || flutter_v3),
+            flutter_msaa_diagnostic: delegate && profile == "flutter" && flutter_v3,
         })
     }
 
@@ -290,6 +303,10 @@ impl WarmPermit {
 
     pub fn flutter_child_diagnostic(&self) -> bool {
         self.flutter_child_diagnostic
+    }
+
+    pub fn flutter_msaa_read(&self) -> bool {
+        self.flutter_msaa_diagnostic
     }
 
     pub fn fixture_argument(&self) -> Option<OsString> {

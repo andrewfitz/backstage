@@ -14,7 +14,7 @@ constexpr UINT_PTR kYieldTimer = 0x42594c44;
 inline std::wstring yield_request;
 inline ULONGLONG yield_deadline;
 inline bool delegate_foreground;
-inline bool delegate_v2;
+inline unsigned delegate_version = 1;
 
 inline void ArmYield(HWND hwnd) {
   int count = 0;
@@ -26,7 +26,7 @@ inline void ArmYield(HWND hwnd) {
       LR"(C:\\BackstageE0\\senses-framework-flutter-yield-results\\run-[a-f0-9]{32}\\flutter-(uia-invoke|posted-click)\\fixture-yield\.json)",
       std::regex::icase);
   const std::wregex delegate_path(
-      LR"(C:\\BackstageE0\\senses-flutter-delegate(-v2)?-results\\run-[a-f0-9]{32}\\flutter-(uia-invoke|posted-click)\\fixture-delegate\.json)",
+      LR"(C:\\BackstageE0\\senses-flutter-delegate(?:-v([23]))?-results\\run-[a-f0-9]{32}\\flutter-(uia-invoke|posted-click)\\fixture-delegate\.json)",
       std::regex::icase);
   for (int index = 1; index < count; ++index) {
     const std::wstring argument(args[index]);
@@ -36,7 +36,7 @@ inline void ArmYield(HWND hwnd) {
       if (std::regex_match(candidate, scope, delegate_path)) {
         yield_request = candidate;
         delegate_foreground = true;
-        delegate_v2 = scope[1].matched;
+        delegate_version = scope[1].matched ? static_cast<unsigned>(*scope[1].first - L'0') : 1;
       }
     } else if (argument.compare(0, prefix.size(), prefix) == 0) {
       const auto candidate = argument.substr(prefix.size());
@@ -80,9 +80,12 @@ inline bool HandleYield(HWND hwnd, UINT message, WPARAM timer) {
                             "\",\"nonce\":\"[a-f0-9]{32}\",\"pid\":" +
                             std::to_string(GetCurrentProcessId()) + "\\}");
   if (delegate_foreground) {
-    const auto* probe = delegate_v2
-        ? LR"(C:\Program Files\BackstageSensesFlutterDelegateV2\senses-probe.exe)"
-        : LR"(C:\Program Files\BackstageSensesFlutterDelegate\senses-probe.exe)";
+    constexpr const wchar_t* probes[] = {
+        LR"(C:\Program Files\BackstageSensesFlutterDelegate\senses-probe.exe)",
+        LR"(C:\Program Files\BackstageSensesFlutterDelegateV2\senses-probe.exe)",
+        LR"(C:\Program Files\BackstageSensesFlutterDelegateV3\senses-probe.exe)",
+    };
+    const auto* probe = probes[delegate_version - 1];
     if (!DelegateForeground(hwnd, proof, probe)) return true;
   } else {
     if (!std::regex_match(proof, expected) || GetForegroundWindow() != hwnd) return true;
