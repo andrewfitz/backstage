@@ -1,8 +1,9 @@
-use crate::activation_policy::{Receipt, parse_mac, scoped_case};
+use crate::activation_policy::{Receipt, parse_mac, scoped_case, warm_fixture_entry};
 use crate::desktop::{self, emit, ordinary_path, same_path, wait};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::cell::Cell;
+use std::ffi::OsString;
 use std::path::Path;
 use std::time::Duration;
 use windows::Win32::Foundation::*;
@@ -24,6 +25,9 @@ use windows::core::{GUID, PWSTR, w};
 const KIT: &str = r"C:\Program Files\BackstageSensesNativeNicProof";
 const IDENTITY: &str = r"C:\Program Files\BackstageNative266ea5d\identity.json";
 const RESULTS: &str = r"C:\BackstageE0\senses-native-nic-proof-results";
+const WARM_KIT: &str = r"C:\Program Files\BackstageSensesFrameworksWarm";
+const WARM_RESULTS: &str = r"C:\BackstageE0\senses-framework-warm-results";
+const FRAMEWORK_FIXTURES: &str = r"C:\Program Files\BackstageSensesFrameworks\fixtures";
 
 pub(crate) struct Permit(());
 type ControlProof = (RECT, POINT, u32);
@@ -133,6 +137,109 @@ impl Permit {
         .context("owned control did not receive both tagged activation messages")?;
         verify_target(hwnd, target, &probe)?;
         report("owned-click", hwnd, 2)
+    }
+}
+
+pub(crate) struct WarmPermit(());
+
+impl WarmPermit {
+    pub fn prove(
+        profile: &str,
+        operation: &str,
+        fixture: &Path,
+        go: &Path,
+        done: &Path,
+        arguments: &[OsString],
+    ) -> Result<Self> {
+        let entry =
+            warm_fixture_entry(profile, operation).context("unknown owned warm input case")?;
+        let running = std::env::current_exe()?;
+        let expected_fixture = Path::new(FRAMEWORK_FIXTURES).join(profile).join(entry);
+        let case_name = format!("{profile}-{operation}");
+        ensure!(
+            same_path(&running, &Path::new(WARM_KIT).join("senses-probe.exe"))
+                && same_path(fixture, &expected_fixture),
+            "warm input requires the fixed protected probe and fixture paths"
+        );
+        let case = go.parent().context("warm input case directory is absent")?;
+        let run = case
+            .parent()
+            .context("warm input run directory is absent")?;
+        let run_name = run
+            .file_name()
+            .and_then(|part| part.to_str())
+            .unwrap_or_default();
+        ensure!(
+            run.parent()
+                .is_some_and(|parent| same_path(parent, Path::new(WARM_RESULTS)))
+                && scoped_case(run_name, operation, operation)
+                && case
+                    .file_name()
+                    .is_some_and(|part| part == case_name.as_str())
+                && go.file_name().is_some_and(|part| part == "go")
+                && done == case.join("done"),
+            "warm input requires both gates in the exact matching case"
+        );
+        let expected_args = if profile == "electron" {
+            let mut profile_dir = OsString::from("--user-data-dir=");
+            profile_dir.push(run.join("runner-temp").join("electron-profile"));
+            vec![
+                OsString::from("--force-renderer-accessibility"),
+                OsString::from("--disable-background-networking"),
+                OsString::from("--disable-component-update"),
+                OsString::from("--no-first-run"),
+                profile_dir,
+                expected_fixture.with_file_name("fixture").into_os_string(),
+            ]
+        } else {
+            Vec::new()
+        };
+        ensure!(
+            arguments == expected_args,
+            "unexpected protected warm fixture arguments"
+        );
+        for path in [&running, fixture, Path::new(IDENTITY), case] {
+            ordinary_path(path)?;
+        }
+        verify_guest()?;
+        require_medium_console()?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(case.join("warm-activation.claim"))
+            .context("this case already has a warm activation claim")?;
+        Ok(Self(()))
+    }
+
+    pub fn restore_control(
+        self,
+        fixture: HWND,
+        control: HWND,
+        verify_fixture: impl FnOnce() -> Result<bool>,
+    ) -> Result<()> {
+        desktop::require_console()?;
+        ensure!(
+            verify_fixture()?
+                && unsafe { GetWindowThreadProcessId(control, None) }
+                    == unsafe { GetCurrentThreadId() }
+                && unsafe { GetForegroundWindow() } == fixture,
+            "warm setup lost the verified fixture or its owned foreground control"
+        );
+        // Request only the probe's own window. A foreground-lock refusal ends the case.
+        let requested = unsafe { SetForegroundWindow(control) }.as_bool();
+        let restored = wait(Duration::from_millis(400), || {
+            Ok((unsafe { GetForegroundWindow() } == control).then_some(()))
+        })?
+        .is_some();
+        emit(json!({
+            "event": "warm-control-restore", "fixtureHwnd": fixture.0.addr(),
+            "controlHwnd": control.0.addr(), "requestReported": requested, "restored": restored
+        }))?;
+        ensure!(
+            restored,
+            "Windows did not grant foreground to the owned warm control"
+        );
+        Ok(())
     }
 }
 

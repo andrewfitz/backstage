@@ -10,6 +10,14 @@ pub fn scoped_case(run: &str, case: &str, operation: &str) -> bool {
         && case == operation
 }
 
+pub fn warm_fixture_entry(profile: &str, operation: &str) -> Option<&'static str> {
+    match (profile, operation) {
+        ("flutter", "uia-invoke" | "posted-click") => Some("backstage_flutter.exe"),
+        ("electron", "uia-invoke") => Some("electron.exe"),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Receipt {
     #[default]
@@ -34,6 +42,25 @@ mod tests {
     use super::*;
 
     const RUN: &str = "run-0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn warm_profiles_only_cover_the_three_observed_cold_startup_failures() {
+        assert_eq!(
+            warm_fixture_entry("flutter", "uia-invoke"),
+            Some("backstage_flutter.exe")
+        );
+        assert_eq!(
+            warm_fixture_entry("flutter", "posted-click"),
+            Some("backstage_flutter.exe")
+        );
+        assert_eq!(
+            warm_fixture_entry("electron", "uia-invoke"),
+            Some("electron.exe")
+        );
+        assert_eq!(warm_fixture_entry("electron", "posted-click"), None);
+        assert_eq!(warm_fixture_entry("flutter", "uia-select"), None);
+        assert_eq!(warm_fixture_entry("win32", "uia-invoke"), None);
+    }
 
     #[test]
     fn permits_only_a_new_run_shape_with_the_matching_input_case() {

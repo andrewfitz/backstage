@@ -12,6 +12,7 @@ const USAGE: &str = "\
 senses-probe capture <wgc|printwindow> <uncovered|covered|locked|uac> <fixture> <absolute.exe> [fixture args...]
 senses-probe input <operation> <plain|pretend> <cold|warm> <fixture> <absolute.exe> [fixture args...]
 senses-probe input-guided <uia-invoke|posted-click> plain cold win32 <absolute.exe> [--activate-owned-control]
+senses-probe input-warm-owned <uia-invoke|posted-click> plain warm <flutter|electron> <absolute.exe> [fixture args...]
 senses-probe list";
 
 pub fn run(arguments: Vec<OsString>) -> Result<u8> {
@@ -142,8 +143,9 @@ pub fn run(arguments: Vec<OsString>) -> Result<u8> {
                 covered,
             )
         }
-        "input" | "input-guided" => {
+        "input" | "input-guided" | "input-warm-owned" => {
             let guided = command == "input-guided";
+            let warm_owned = command == "input-warm-owned";
             let requested_native =
                 guided && arguments.len() == 7 && arg(6)? == "--activate-owned-control";
             let done = evidence_gate("BACKSTAGE_SENSES_DONE")?;
@@ -187,6 +189,21 @@ pub fn run(arguments: Vec<OsString>) -> Result<u8> {
             } else {
                 None
             };
+            let warm_permit = if warm_owned {
+                ensure!(activation == "plain" && history == "warm", "{USAGE}");
+                Some(activation::WarmPermit::prove(
+                    profile,
+                    operation,
+                    executable,
+                    gate.as_deref()
+                        .context("owned warm input needs the action gate")?,
+                    done.as_deref()
+                        .context("owned warm input needs the completion gate")?,
+                    &arguments[6..],
+                )?)
+            } else {
+                None
+            };
             let control = desktop::TestWindow::create(
                 RECT {
                     left: 10,
@@ -196,7 +213,10 @@ pub fn run(arguments: Vec<OsString>) -> Result<u8> {
                 },
                 false,
             )?;
-            control.acquire_control(Duration::from_secs(if guided { 90 } else { 15 }), native)?;
+            if !warm_owned {
+                control
+                    .acquire_control(Duration::from_secs(if guided { 90 } else { 15 }), native)?;
+            }
             let cold_watch = if history == "cold" {
                 Some(desktop::ForegroundWatch::start(control.0)?)
             } else {
@@ -222,7 +242,18 @@ pub fn run(arguments: Vec<OsString>) -> Result<u8> {
                 .context("expected fixture window did not appear in the launched process")
             })?;
             input::phase("fixture-window-ready", window)?;
-            if history == "warm" {
+            if let Some(permit) = warm_permit {
+                input::trace("warm-fixture-foreground", window, || {
+                    desktop::wait(Duration::from_secs(3), || {
+                        Ok((unsafe { GetForegroundWindow() } == window).then_some(()))
+                    })?
+                    .context("fixture startup did not foreground the exact owned window")
+                })?;
+                permit.restore_control(window, control.0, || {
+                    Ok(fixture.find_window(true)? == Some(window))
+                })?;
+                control.acquire_control(Duration::from_secs(2), None)?;
+            } else if history == "warm" {
                 desktop::emit(json!({
                     "event":"await-fixture",
                     "instruction":"focus the fixture Text field if the fixture is in the background"
