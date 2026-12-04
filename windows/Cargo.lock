@@ -201,6 +201,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "backstage-stage"
+version = "0.1.0"
+dependencies = [
+ "backstage-backend",
+ "backstage-core",
+ "backstage-ipc",
+ "backstage-launch",
+ "backstage-senses",
+ "serde",
+ "serde_json",
+ "windows-sys",
+]
+
+[[package]]
 name = "backstage-trayui"
 version = "0.1.0"
 dependencies = [

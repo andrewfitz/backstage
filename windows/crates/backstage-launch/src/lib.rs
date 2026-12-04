@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 mod native;
 #[cfg(windows)]
 pub use native::{
-    AdoptedWindow, AppOwnership, CooperativeHook, ManagedProcess, WindowRestore, foreground_window,
-    launch_display, launch_display_guarded, order_windows, process_image, process_is_elevated,
+    AdoptedWindow, AppOwnership, CooperativeHook, IsolatedProcess, ManagedProcess, WindowRestore,
+    foreground_window, launch_display, launch_display_guarded, launch_isolated_guarded,
+    order_windows, process_image, process_is_elevated, user_environment,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]

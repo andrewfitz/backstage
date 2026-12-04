@@ -1,0 +1,388 @@
+use super::*;
+use backstage_backend::{
+    AppTarget, Cancellation, CommandRequest, LaunchOutcome, OperationContext, RequestedMode,
+    Strictness,
+};
+use backstage_core::args::Args;
+use backstage_launch::{
+    Eligibility, IsolatedProcess, LaunchError, LaunchOptions, Monitor, Target, Window,
+    launch_isolated_guarded, process_is_elevated, resolve, user_environment,
+};
+use backstage_senses::{Scene, Senses};
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, ffi::OsStr, path::PathBuf, ptr, sync::Arc};
+use windows_sys::Win32::System::{
+    RemoteDesktop::*,
+    StationsAndDesktops::{
+        GetProcessWindowStation, GetThreadDesktop, GetUserObjectInformationW, UOI_NAME,
+    },
+    Threading::{GetCurrentProcessId, GetCurrentThreadId},
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, SM_CMONITORS, SM_CXSCREEN, SM_CYSCREEN,
+};
+
+struct App {
+    owner: String,
+    target: AppTarget,
+    process: IsolatedProcess,
+}
+
+struct Child {
+    session: u32,
+    logon: i64,
+    peer_is_current: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl Child {
+    fn verify(&self) -> BackendResult<()> {
+        let mut session = 0;
+        let pid = unsafe { GetCurrentProcessId() };
+        let console = unsafe { WTSGetActiveConsoleSessionId() };
+        if self.session == 0
+            || console == u32::MAX
+            || console == self.session
+            || unsafe { ProcessIdToSessionId(pid, &mut session) } == 0
+            || session != self.session
+            || process_is_elevated(pid).unwrap_or(true)
+            || !desktop_object_name(unsafe { GetProcessWindowStation() }, "WinSta0")
+            || !desktop_object_name(unsafe { GetThreadDesktop(GetCurrentThreadId()) }, "Default")
+            || !child_logon_matches(session, self.logon)
+            || !(self.peer_is_current)()
+        {
+            return Err(BackendError::new("verified isolated child is unavailable"));
+        }
+        Ok(())
+    }
+}
+
+pub struct Stage {
+    child: Arc<Child>,
+    apps: BTreeMap<u32, App>,
+    senses: Senses,
+}
+
+impl Stage {
+    /// The caller must authenticate the same-user protected parent peer and
+    /// verify that it owns this WTS child. The callback must check live peer
+    /// custody and return false when the transport or parent proof is revoked.
+    pub fn new(
+        home: PathBuf,
+        child_session: u32,
+        child_logon: i64,
+        peer_is_current: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> BackendResult<Self> {
+        let child = Arc::new(Child {
+            session: child_session,
+            logon: child_logon,
+            peer_is_current: Arc::new(peer_is_current),
+        });
+        child.verify()?;
+        Ok(Self {
+            child,
+            apps: BTreeMap::new(),
+            senses: Senses::new(home),
+        })
+    }
+
+    /// Serve one already-authenticated connection using Backstage's bounded
+    /// framing. The caller owns native I/O deadlines and cancellation. When the
+    /// channel closes or the proof expires, dropping the stage terminates all
+    /// apps still in its jobs.
+    pub fn serve(
+        mut self,
+        channel: &mut (impl std::io::Read + std::io::Write),
+        cancellation: &dyn Cancellation,
+    ) -> std::io::Result<()> {
+        loop {
+            self.verify(cancellation).map_err(std::io::Error::other)?;
+            let request = backstage_ipc::read_frame(&mut *channel)?;
+            let result = self.execute(request, cancellation);
+            self.verify(cancellation).map_err(std::io::Error::other)?;
+            backstage_ipc::write_frame(&mut *channel, &result)?;
+            channel.flush()?;
+        }
+    }
+
+    pub fn execute(
+        &mut self,
+        request: Request,
+        cancellation: &dyn Cancellation,
+    ) -> BackendResult<Value> {
+        self.verify(cancellation)?;
+        self.apps
+            .retain(|_, app| app.process.is_running().unwrap_or(true));
+        let reply = match request {
+            Request::Launch { request } => return self.launch(*request, cancellation),
+            Request::List { owner } => {
+                let apps: Vec<_> = self
+                    .apps
+                    .values()
+                    .filter(|app| app.owner == owner)
+                    .map(|app| &app.target)
+                    .collect();
+                json!({"ok": true, "apps": apps})
+            }
+            Request::Windows { owner, app } => {
+                let app = self.app(&owner, app)?;
+                json!({"ok": true, "windows": window_rows(&app.process.windows().map_err(launch_error)?)})
+            }
+            Request::Quit { owner, app, force } => {
+                let app = self.app(&owner, app)?;
+                app.process
+                    .quit(force, &|| self.verify_launch(cancellation))
+                    .map_err(launch_error)?;
+                json!({"ok": true, "pid": app.target.pid})
+            }
+            Request::Query { owner, app, argv } => self.query(&owner, app, argv, cancellation)?,
+        };
+        self.verify(cancellation)?;
+        Ok(reply)
+    }
+
+    fn verify(&self, cancellation: &dyn Cancellation) -> BackendResult<()> {
+        cancellation.check()?;
+        self.child.verify()
+    }
+
+    fn verify_launch(&self, cancellation: &dyn Cancellation) -> Result<(), LaunchError> {
+        self.verify(cancellation)
+            .map_err(|err| LaunchError::Invalid(err.error))
+    }
+
+    fn app(&self, owner: &str, identity: ProcessIdentity) -> BackendResult<&App> {
+        let app = self.apps.get(&identity.pid).ok_or_else(|| {
+            BackendError::new(
+                "no managed app in this isolated stage session matches the requested identity",
+            )
+        })?;
+        owned(&app.owner, app.process.identity(), owner, identity, app)
+    }
+
+    fn launch(
+        &mut self,
+        request: LaunchRequest,
+        cancellation: &dyn Cancellation,
+    ) -> BackendResult<Value> {
+        let owner = request.context.session;
+        if owner.is_empty() || owner == "user" {
+            return Err(BackendError::new(
+                "isolated launch requires an agent session",
+            ));
+        }
+        if request.mode == RequestedMode::Display {
+            return Err(BackendError::new(
+                "a display-only launch cannot run in the isolated stage",
+            ));
+        }
+        if request.display.is_some()
+            || request.inaudible
+            || request.measure_audio
+            || request.strictness != Strictness::BestEffort
+        {
+            return Err(BackendError::new(
+                "isolated stage has no qualified display, strictness or audio route for this launch",
+            ));
+        }
+        let env = user_environment(
+            request
+                .environment
+                .into_iter()
+                .chain(request.explicit_environment)
+                .map(|(key, value)| (key.into(), value.into())),
+        )
+        .map_err(launch_error)?;
+        let cwd = request.context.cwd;
+        if !cwd.is_absolute() {
+            return Err(BackendError::new(
+                "isolated launch requires an absolute working directory",
+            ));
+        }
+        let path = env
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+            .map(|(_, value)| value.as_os_str());
+        let resolved = resolve(OsStr::new(&request.target), &cwd, path).map_err(launch_error)?;
+        let Target::Executable(executable) = &resolved else {
+            return Err(BackendError::new(
+                "isolated stage currently requires a native executable",
+            ));
+        };
+        let options = LaunchOptions {
+            args: request.args.into_iter().map(Into::into).collect(),
+            open: request.open.into_iter().map(Into::into).collect(),
+            cwd,
+            eligibility: Eligibility::BestEffort,
+            env,
+            log: None,
+            taskbar: request.taskbar,
+            project_root: None,
+        };
+        let process =
+            launch_isolated_guarded(&resolved, &options, &|| self.verify_launch(cancellation))
+                .map_err(launch_error)?;
+        let identity = process.identity();
+        let target = AppTarget {
+            pid: identity.pid,
+            birth: identity.created_at,
+            name: executable
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            executable: executable.clone(),
+            app_id: None,
+            display: None,
+            user_owned: false,
+        };
+        let windows = window_rows(&process.windows().map_err(launch_error)?);
+        self.verify(cancellation)?;
+        self.apps.insert(
+            identity.pid,
+            App {
+                owner,
+                target: target.clone(),
+                process,
+            },
+        );
+        Ok(json!(LaunchOutcome {
+            app: target,
+            result: json!({"windows": windows, "capabilities": {"realInput": false, "audioMeasurement": false}})
+        }))
+    }
+
+    fn query(
+        &self,
+        owner: &str,
+        identity: ProcessIdentity,
+        argv: Vec<String>,
+        cancellation: &dyn Cancellation,
+    ) -> BackendResult<Value> {
+        let args = Args::parse(&argv).map_err(|err| BackendError::new(err.to_string()))?;
+        validate_query(&args.command, args.has("sound"))?;
+        let app = self.app(owner, identity)?;
+        let child = self.child.clone();
+        let ownership = app.process.ownership();
+        let monitor = desktop_bounds()?;
+        let windows = app.process.windows().map_err(launch_error)?;
+        let scene = Scene {
+            monitor,
+            windows,
+            in_scope: Arc::new({
+                let ownership = ownership.clone();
+                move |window| {
+                    ownership
+                        .owns_window(
+                            window.hwnd,
+                            ProcessIdentity {
+                                pid: window.pid,
+                                created_at: window.birth,
+                            },
+                        )
+                        .unwrap_or(false)
+                }
+            }),
+            snapshot_valid: Arc::new(move || {
+                child.verify().is_ok() && desktop_bounds().ok() == Some(monitor)
+            }),
+            refresh: Arc::new(move || ownership.windows().map_err(launch_error)),
+        };
+        self.senses.execute(
+            &CommandRequest {
+                context: OperationContext {
+                    session: owner.to_owned(),
+                    ..Default::default()
+                },
+                command: args.command,
+                argv,
+                targets: vec![app.target.clone()],
+                display: None,
+            },
+            &scene,
+            cancellation,
+        )
+    }
+}
+
+fn desktop_object_name(handle: *mut std::ffi::c_void, expected: &str) -> bool {
+    let mut name = [0u16; 32];
+    let mut needed = 0;
+    let success = unsafe {
+        GetUserObjectInformationW(
+            handle,
+            UOI_NAME,
+            name.as_mut_ptr().cast(),
+            size_of_val(&name) as u32,
+            &mut needed,
+        )
+    };
+    success != 0
+        && name
+            .split(|&unit| unit == 0)
+            .next()
+            .is_some_and(|actual| actual.iter().copied().eq(expected.encode_utf16()))
+}
+
+fn child_logon_matches(session: u32, logon: i64) -> bool {
+    let mut buffer = ptr::null_mut();
+    let mut bytes = 0;
+    let success = unsafe {
+        WTSQuerySessionInformationW(
+            ptr::null_mut(),
+            session,
+            WTSSessionInfoEx,
+            &mut buffer,
+            &mut bytes,
+        )
+    };
+    let mut matches = false;
+    if success != 0 && !buffer.is_null() && bytes as usize >= size_of::<WTSINFOEXW>() {
+        let info = unsafe { buffer.cast::<WTSINFOEXW>().read_unaligned() };
+        if info.Level == 1 {
+            let info = unsafe { info.Data.WTSInfoExLevel1 };
+            matches = logon > 0
+                && info.LogonTime == logon
+                && info.SessionId == session
+                && info.SessionState == WTSActive
+                && info.SessionFlags == WTS_SESSIONSTATE_UNLOCK as i32;
+        }
+    }
+    if !buffer.is_null() {
+        unsafe { WTSFreeMemory(buffer.cast()) };
+    }
+    matches
+}
+
+fn desktop_bounds() -> BackendResult<Monitor> {
+    let count = unsafe { GetSystemMetrics(SM_CMONITORS) };
+    let right = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    let bottom = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    if count != 1 || right <= 0 || bottom <= 0 {
+        return Err(BackendError::new(
+            "isolated child requires one desktop display",
+        ));
+    }
+    Ok(Monitor {
+        left: 0,
+        top: 0,
+        right,
+        bottom,
+    })
+}
+
+fn launch_error(err: LaunchError) -> BackendError {
+    let message = BackendError::new(err.to_string());
+    if matches!(err, LaunchError::Forwarded) {
+        message.forwarded()
+    } else {
+        message
+    }
+}
+
+fn window_rows(windows: &[Window]) -> Vec<Value> {
+    windows.iter().enumerate().map(|(index, w)| json!({
+        "ref": format!("w{}", w.hwnd), "index": index, "windowID": w.hwnd,
+        "title": w.title, "role": "Window", "minimized": w.minimized,
+        "frame": {"x": w.bounds.left, "y": w.bounds.top, "w": w.bounds.right.saturating_sub(w.bounds.left), "h": w.bounds.bottom.saturating_sub(w.bounds.top)},
+    })).collect()
+}

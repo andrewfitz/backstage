@@ -1,0 +1,25 @@
+[package]
+name = "backstage-stage"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+backstage-backend = { path = "../backstage-backend" }
+backstage-launch = { path = "../backstage-launch" }
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+backstage-core = { path = "../backstage-core" }
+backstage-ipc = { path = "../backstage-ipc" }
+backstage-senses = { path = "../backstage-senses" }
+serde_json = "1"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }

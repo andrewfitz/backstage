@@ -1,4 +1,6 @@
 mod cooperative;
+mod isolated;
+pub use isolated::{IsolatedProcess, launch_isolated_guarded, user_environment};
 mod target;
 mod windows;
 
@@ -341,9 +343,6 @@ pub fn launch_display_guarded(
         ));
     }
     let monitor_identity = windows::validate_monitor(monitor, false)?;
-    let image = wide(executable.as_os_str())?;
-    let cwd = wide(options.cwd.as_os_str())?;
-    let mut command = command_line(&executable, options)?;
     let prepared = if eligible == Eligibility::Hooked {
         Some(prepare_hook(
             hook.ok_or(LaunchError::Refused("the launch hook is unavailable"))?,
@@ -359,121 +358,16 @@ pub fn launch_display_guarded(
         None
     };
     let hook_ends = prepared.as_deref().map(PreparedHook::inherited_handles);
-    let env = environment(&options.env, hook_ends)?;
-    let job = Arc::new(Handle::new(
-        unsafe { CreateJobObjectW(null(), null()) },
-        "create launch job",
-    )?);
-    kill_on_close(&job, true)?;
+    let SuspendedProcess {
+        identity,
+        process,
+        thread,
+        job,
+    } = create_managed_suspended(&executable, options, Some(monitor), hook_ends, verify)?;
     let mut unpublished = UnpublishedJob {
         job: &job,
         committed: false,
     };
-
-    let redirected = options.log.as_deref().map(RedirectedIo::open).transpose()?;
-    let standard_handles = redirected.as_ref().map(|io| [io.stdin.raw(), io.log.raw()]);
-    let mut inherited = Vec::new();
-    inherited.extend(standard_handles.into_iter().flatten());
-    if let Some(ends) = hook_ends {
-        for end in ends.map(|handle| handle as HANDLE) {
-            use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
-            let mut flags = 0;
-            if end.is_null()
-                || end == INVALID_HANDLE_VALUE
-                || inherited.contains(&end)
-                || unsafe { GetHandleInformation(end, &mut flags) } == 0
-                || flags & HANDLE_FLAG_INHERIT == 0
-                || unsafe { GetFileType(end) } != FILE_TYPE_PIPE
-            {
-                return Err(LaunchError::Refused(
-                    "invalid inherited cooperative hook endpoint",
-                ));
-            }
-            inherited.push(end);
-        }
-    }
-    let inherit = !inherited.is_empty();
-    let job_handles = [job.raw()];
-    let attributes = StartupAttributes::new(1 + u32::from(inherit))?;
-    attributes.set_handles(
-        PROC_THREAD_ATTRIBUTE_JOB_LIST,
-        &job_handles,
-        "assign launch job at creation",
-    )?;
-    let mut startup = STARTUPINFOEXW {
-        StartupInfo: STARTUPINFOW {
-            cb: size_of::<STARTUPINFOEXW>() as u32,
-            dwX: monitor.left as u32,
-            dwY: monitor.top as u32,
-            dwFlags: STARTF_USESHOWWINDOW | STARTF_USEPOSITION | STARTF_UNTRUSTEDSOURCE,
-            wShowWindow: SW_HIDE as u16,
-            ..Default::default()
-        },
-        lpAttributeList: attributes.raw,
-    };
-    if inherit {
-        attributes.set_handles(
-            PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-            &inherited,
-            "limit inherited launch handles",
-        )?;
-    }
-    if let Some(handles) = standard_handles {
-        startup.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
-        startup.StartupInfo.hStdInput = handles[0];
-        startup.StartupInfo.hStdOutput = handles[1];
-        startup.StartupInfo.hStdError = handles[1];
-    }
-    let mut information = PROCESS_INFORMATION::default();
-    verify()?;
-    let created = unsafe {
-        CreateProcessW(
-            image.as_ptr(),
-            command.as_mut_ptr(),
-            null(),
-            null(),
-            i32::from(inherit),
-            CREATE_SUSPENDED
-                | CREATE_NO_WINDOW
-                | CREATE_UNICODE_ENVIRONMENT
-                | EXTENDED_STARTUPINFO_PRESENT,
-            env.as_ptr().cast(),
-            cwd.as_ptr(),
-            &startup.StartupInfo,
-            &mut information,
-        )
-    };
-    if created == 0 {
-        let error = system("create suspended process");
-        return match &error {
-            LaunchError::System { source, .. }
-                if source.raw_os_error() == Some(ERROR_ELEVATION_REQUIRED as i32) =>
-            {
-                Err(LaunchError::Refused(
-                    "elevated applications require isolated mode",
-                ))
-            }
-            _ => Err(error),
-        };
-    }
-    drop(attributes);
-    drop(redirected);
-    let process = Handle::new(information.hProcess, "claim launch process")?;
-    let thread = Handle::new(information.hThread, "claim launch thread")?;
-    let identity = process_identity(process.raw(), information.dwProcessId)?;
-    if privileged(process.raw())? {
-        return Err(LaunchError::Refused(
-            "elevated or UIAccess applications require isolated mode",
-        ));
-    }
-    let mut package_size = 0;
-    let package = unsafe { GetPackageFullName(process.raw(), &mut package_size, null_mut()) };
-    if package != APPMODEL_ERROR_NO_PACKAGE {
-        return Err(LaunchError::Refused(
-            "packaged or unverified processes require isolated mode",
-        ));
-    }
-    verify()?;
     let mut hooked = prepared
         .map(|hook| hook.bind(identity, process.raw() as usize))
         .transpose()?;
@@ -556,6 +450,153 @@ pub fn launch_display_guarded(
         tracker,
         hooked,
         hook_ready,
+    })
+}
+
+struct SuspendedProcess {
+    identity: ProcessIdentity,
+    process: Handle,
+    thread: Handle,
+    job: Arc<Handle>,
+}
+
+// CreateProcess assigns the job before application code runs. Any failed check
+// during this function drops its last job handle while the app is suspended.
+fn create_managed_suspended(
+    executable: &Path,
+    options: &LaunchOptions,
+    monitor: Option<Monitor>,
+    hook_ends: Option<[usize; 2]>,
+    verify: &dyn Fn() -> Result<(), LaunchError>,
+) -> Result<SuspendedProcess, LaunchError> {
+    let image = wide(executable.as_os_str())?;
+    let cwd = wide(options.cwd.as_os_str())?;
+    let mut command = command_line(executable, options)?;
+    let env = environment(&options.env, hook_ends)?;
+    let job = Arc::new(Handle::new(
+        unsafe { CreateJobObjectW(null(), null()) },
+        "create launch job",
+    )?);
+    kill_on_close(&job, true)?;
+
+    let redirected = options.log.as_deref().map(RedirectedIo::open).transpose()?;
+    let standard_handles = redirected.as_ref().map(|io| [io.stdin.raw(), io.log.raw()]);
+    let mut inherited = Vec::new();
+    inherited.extend(standard_handles.into_iter().flatten());
+    if let Some(ends) = hook_ends {
+        for end in ends.map(|handle| handle as HANDLE) {
+            use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
+            let mut flags = 0;
+            if end.is_null()
+                || end == INVALID_HANDLE_VALUE
+                || inherited.contains(&end)
+                || unsafe { GetHandleInformation(end, &mut flags) } == 0
+                || flags & HANDLE_FLAG_INHERIT == 0
+                || unsafe { GetFileType(end) } != FILE_TYPE_PIPE
+            {
+                return Err(LaunchError::Refused(
+                    "invalid inherited cooperative hook endpoint",
+                ));
+            }
+            inherited.push(end);
+        }
+    }
+    let inherit = !inherited.is_empty();
+    let job_handles = [job.raw()];
+    let attributes = StartupAttributes::new(1 + u32::from(inherit))?;
+    attributes.set_handles(
+        PROC_THREAD_ATTRIBUTE_JOB_LIST,
+        &job_handles,
+        "assign launch job at creation",
+    )?;
+    let mut startup = STARTUPINFOEXW {
+        StartupInfo: STARTUPINFOW {
+            cb: size_of::<STARTUPINFOEXW>() as u32,
+            dwFlags: STARTF_UNTRUSTEDSOURCE,
+            ..Default::default()
+        },
+        lpAttributeList: attributes.raw,
+    };
+    if let Some(monitor) = monitor {
+        startup.StartupInfo.dwX = monitor.left as u32;
+        startup.StartupInfo.dwY = monitor.top as u32;
+        startup.StartupInfo.dwFlags |= STARTF_USESHOWWINDOW | STARTF_USEPOSITION;
+        startup.StartupInfo.wShowWindow = SW_HIDE as u16;
+    }
+    if inherit {
+        attributes.set_handles(
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+            &inherited,
+            "limit inherited launch handles",
+        )?;
+    }
+    if let Some(handles) = standard_handles {
+        startup.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = handles[0];
+        startup.StartupInfo.hStdOutput = handles[1];
+        startup.StartupInfo.hStdError = handles[1];
+    }
+    let mut information = PROCESS_INFORMATION::default();
+    verify()?;
+    let created = unsafe {
+        CreateProcessW(
+            image.as_ptr(),
+            command.as_mut_ptr(),
+            null(),
+            null(),
+            i32::from(inherit),
+            CREATE_SUSPENDED
+                | CREATE_NO_WINDOW
+                | CREATE_UNICODE_ENVIRONMENT
+                | EXTENDED_STARTUPINFO_PRESENT,
+            env.as_ptr().cast(),
+            cwd.as_ptr(),
+            &startup.StartupInfo,
+            &mut information,
+        )
+    };
+    if created == 0 {
+        let error = system("create suspended process");
+        return match &error {
+            LaunchError::System { source, .. }
+                if source.raw_os_error() == Some(ERROR_ELEVATION_REQUIRED as i32) =>
+            {
+                Err(LaunchError::Refused(if monitor.is_some() {
+                    "elevated applications require isolated mode"
+                } else {
+                    "elevated applications cannot be started as managed apps"
+                }))
+            }
+            _ => Err(error),
+        };
+    }
+    drop(attributes);
+    drop(redirected);
+    let process = Handle::new(information.hProcess, "claim launch process")?;
+    let thread = Handle::new(information.hThread, "claim launch thread")?;
+    let identity = process_identity(process.raw(), information.dwProcessId)?;
+    if privileged(process.raw())? {
+        return Err(LaunchError::Refused(if monitor.is_some() {
+            "elevated or UIAccess applications require isolated mode"
+        } else {
+            "elevated or UIAccess applications cannot be started as managed apps"
+        }));
+    }
+    let mut package_size = 0;
+    let package = unsafe { GetPackageFullName(process.raw(), &mut package_size, null_mut()) };
+    if package != APPMODEL_ERROR_NO_PACKAGE {
+        return Err(LaunchError::Refused(if monitor.is_some() {
+            "packaged or unverified processes require isolated mode"
+        } else {
+            "packaged or unverified processes cannot be started as managed executables"
+        }));
+    }
+    verify()?;
+    Ok(SuspendedProcess {
+        identity,
+        process,
+        thread,
+        job,
     })
 }
 

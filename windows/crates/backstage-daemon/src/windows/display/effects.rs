@@ -1,10 +1,8 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::{OsStr, OsString, c_void},
+    ffi::{OsStr, OsString},
     fs, io,
-    os::windows::ffi::OsStringExt,
     path::{Path, PathBuf},
-    ptr::null_mut,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -19,21 +17,15 @@ use backstage_core::{
     state::{read_json, write_json},
 };
 use backstage_launch::{
-    AdoptedWindow, AppOwnership, Monitor, ReleaseEffects, Target, Window, WindowRestore,
-    process_image, process_is_elevated, resolve,
+    AdoptedWindow, AppOwnership, LaunchError, Monitor, ReleaseEffects, Target, Window,
+    WindowRestore, process_image, process_is_elevated, resolve, user_environment,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, HWND, LPARAM},
-    Security::{TOKEN_DUPLICATE, TOKEN_QUERY},
     Storage::Packaging::Appx::GetApplicationUserModelId,
-    System::{
-        Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock},
-        Threading::{
-            GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
-        },
-    },
+    System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
     UI::{
         HiDpi::{GetProcessDpiAwareness, PROCESS_DPI_AWARENESS},
         Input::KeyboardAndMouse::IsWindowEnabled,
@@ -424,69 +416,20 @@ impl Drop for Handle {
     }
 }
 
-struct Environment(*mut c_void);
-
-impl Drop for Environment {
-    fn drop(&mut self) {
-        unsafe { DestroyEnvironmentBlock(self.0) };
-    }
-}
-
 pub(super) fn launch_environment(
     request: &LaunchRequest,
 ) -> BackendResult<BTreeMap<OsString, OsString>> {
-    let mut token = Handle(null_mut());
-    if unsafe {
-        OpenProcessToken(
-            GetCurrentProcess(),
-            TOKEN_QUERY | TOKEN_DUPLICATE,
-            &mut token.0,
-        )
-    } == 0
-    {
-        return Err(error(io::Error::last_os_error()));
-    }
-    let mut raw = null_mut();
-    if unsafe { CreateEnvironmentBlock(&mut raw, token.0, 0) } == 0 {
-        return Err(error(io::Error::last_os_error()));
-    }
-    let environment = Environment(raw);
-    let mut values = BTreeMap::new();
-    let mut entry = environment.0.cast::<u16>();
-    // CreateEnvironmentBlock returns double-null-terminated UTF-16.
-    while unsafe { *entry != 0 } {
-        let length = (0..)
-            .find(|&index| unsafe { *entry.add(index) == 0 })
-            .expect("environment entry ends in NUL");
-        let units = unsafe { std::slice::from_raw_parts(entry, length) };
-        if let Some(eq) = units
+    user_environment(
+        request
+            .environment
             .iter()
-            .position(|&unit| unit == u16::from(b'='))
-            .filter(|&eq| eq > 0)
-        {
-            values.insert(
-                OsString::from_wide(&units[..eq]),
-                OsString::from_wide(&units[eq + 1..]),
-            );
-        }
-        entry = unsafe { entry.add(length + 1) };
-    }
-    for (key, value) in request
-        .environment
-        .iter()
-        .chain(&request.explicit_environment)
-    {
-        let key = OsStr::new(key);
-        if let Some(previous) = values
-            .keys()
-            .find(|entry| entry.eq_ignore_ascii_case(key))
-            .cloned()
-        {
-            values.remove(&previous);
-        }
-        values.insert(key.to_owned(), OsString::from(value));
-    }
-    Ok(values)
+            .chain(&request.explicit_environment)
+            .map(|(key, value)| (key.into(), value.into())),
+    )
+    .map_err(|err| match err {
+        LaunchError::System { source, .. } => error(source),
+        err => launch_error(err),
+    })
 }
 
 pub(super) fn dpi_awareness(pid: u32) -> &'static str {
