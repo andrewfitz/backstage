@@ -250,59 +250,69 @@ e5_invitation::ReadResult read_invitation(const std::array<std::wstring, 5>& dir
     return parsed ? ReadResult::verified : ReadResult::refused;
 }
 
-bool accept_invitation(const char* runId, const char* nonce, limited_viewer::Handle& pipe,
+// Task Scheduler preserves this fixed exit code for the protected controller.
+enum class InvitationExit {
+    granted = 0, outside_child = 20, invalid_arguments, image, protected_directory,
+    pending_record, expired, child_desktop, pipe_open, parent_open,
+    parent_identity, grant_missing, grant_recheck
+};
+
+InvitationExit accept_invitation(const char* runId, const char* nonce, limited_viewer::Handle& pipe,
                        DWORD& session, LONGLONG& logon, std::string& challengeText) {
-    if (!non_console() || !e5_paint::valid_nonce(runId) || (nonce && !e5_paint::valid_nonce(nonce))) return false;
+    if (!non_console()) return InvitationExit::outside_child;
+    if (!e5_paint::valid_nonce(runId) || (nonce && !e5_paint::valid_nonce(nonce)))
+        return InvitationExit::invalid_arguments;
     wchar_t self[MAX_PATH]{};
     const DWORD length = GetModuleFileNameW(nullptr, self, static_cast<DWORD>(std::size(self)));
-    if (length == 0 || length >= std::size(self)) return false;
+    if (length == 0 || length >= std::size(self)) return InvitationExit::image;
     wchar_t* basename = std::wcsrchr(self, L'\\');
-    if (!basename || _wcsicmp(basename + 1, L"E5ChildPaintFixture.exe") != 0) return false;
+    if (!basename || _wcsicmp(basename + 1, L"E5ChildPaintFixture.exe") != 0) return InvitationExit::image;
     const std::wstring kit(self, basename);
     PWSTR folder = nullptr;
     if (FAILED(SHGetKnownFolderPath(FOLDERID_ProgramFiles, 0, nullptr, &folder)) || !folder) {
         CoTaskMemFree(folder);
-        return false;
+        return InvitationExit::protected_directory;
     }
     const std::wstring program(folder);
     CoTaskMemFree(folder);
     if (program.size() < 3 || program[1] != L':' || program[2] != L'\\' ||
         GetDriveTypeW(program.substr(0, 3).c_str()) != DRIVE_FIXED)
-        return false;
+        return InvitationExit::protected_directory;
     const std::wstring testsRoot = program + L"\\BackstageTests";
     const std::wstring expectedKit = testsRoot + L"\\E0ChildSession";
-    if (_wcsicmp(kit.c_str(), expectedKit.c_str()) != 0) return false;
+    if (_wcsicmp(kit.c_str(), expectedKit.c_str()) != 0) return InvitationExit::image;
     const std::wstring run(runId, runId + 32);
     const std::wstring recovery = expectedKit + L"\\Recovery";
     const std::array<std::wstring, 5> directories{program, testsRoot, expectedKit, recovery, recovery + L"\\" + run};
     e5_invitation::Invitation record{};
     const auto startupDeadline = GetTickCount64() + e5_invitation::awaitBudgetMs;
     if (nonce) {
-        if (read_invitation(directories, runId, nonce, record) != e5_invitation::ReadResult::verified) return false;
+        if (read_invitation(directories, runId, nonce, record) != e5_invitation::ReadResult::verified) return InvitationExit::pending_record;
     } else if (!e5_invitation::await_record(startupDeadline, GetTickCount64,
         [&] { return non_console() ? read_invitation(directories, runId, nullptr, record) : e5_invitation::ReadResult::refused; },
-        [](std::uint64_t milliseconds) { Sleep(static_cast<DWORD>(milliseconds)); })) return false;
+        [](std::uint64_t milliseconds) { Sleep(static_cast<DWORD>(milliseconds)); })) return InvitationExit::pending_record;
 
     const std::wstring challenge(record.nonce.begin(), record.nonce.end());
     session = record.childSession;
     logon = static_cast<LONGLONG>(record.childLogon);
     const auto now = utc_ticks();
-    if (!e5_invitation::live(record, now) || !at_child_desktop(session, logon)) return false;
+    if (!e5_invitation::live(record, now)) return InvitationExit::expired;
+    if (!at_child_desktop(session, logon)) return InvitationExit::child_desktop;
     const auto recordDeadline = GetTickCount64() + (record.expires - now) / 10000;
     const auto deadline = startupDeadline < recordDeadline ? startupDeadline : recordDeadline;
     const std::wstring pipeName = L"\\\\.\\pipe\\Backstage.E5.ChildPaint." + run + L"." + challenge;
     pipe.value = CreateFileW(pipeName.c_str(), GENERIC_READ | FILE_WRITE_DATA, 0, nullptr, OPEN_EXISTING,
                              SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
-    if (pipe.value == INVALID_HANDLE_VALUE) return false;
+    if (pipe.value == INVALID_HANDLE_VALUE) return InvitationExit::pipe_open;
     limited_viewer::Handle parent;
     parent.value = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, record.parentPid);
-    if (!parent.value || !authenticated_parent(pipe.value, parent.value, kit, record) ||
-        !receive(pipe.value, deadline, 'G'))
-        return false;
+    if (!parent.value) return InvitationExit::parent_open;
+    if (!authenticated_parent(pipe.value, parent.value, kit, record)) return InvitationExit::parent_identity;
+    if (!receive(pipe.value, deadline, 'G')) return InvitationExit::grant_missing;
     if (!at_child_desktop(session, logon) || !authenticated_parent(pipe.value, parent.value, kit, record) ||
-        GetTickCount64() >= deadline || !e5_invitation::live(record, utc_ticks())) return false;
+        GetTickCount64() >= deadline || !e5_invitation::live(record, utc_ticks())) return InvitationExit::grant_recheck;
     challengeText.assign(record.nonce.begin(), record.nonce.end());
-    return true;
+    return InvitationExit::granted;
 }
 #endif
 
@@ -324,8 +334,9 @@ int main(int argc, char** argv) {
     std::string challenge;
     const bool enrolled = awaiting || std::strcmp(argv[1], "--rendezvous") == 0;
     if (enrolled) {
-        if (!accept_invitation(argv[2], awaiting ? nullptr : argv[3], rendezvous, expectedSession, expectedLogon, challenge))
-            return EXIT_FAILURE;
+        const auto result = accept_invitation(argv[2], awaiting ? nullptr : argv[3], rendezvous,
+                                              expectedSession, expectedLogon, challenge);
+        if (result != InvitationExit::granted) return static_cast<int>(result);
         rendezvousOutput = rendezvous.value;
         if (awaiting) deadline = GetTickCount64() + e5_paint::lifetimeMs;
     } else

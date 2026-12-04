@@ -103,14 +103,21 @@ internal sealed partial class LimitedNativeViewer
         // Pending returns false. A failed/expired peer permanently burns this
         // endpoint and closes it. A successful poll transfers no handles by
         // itself; the caller can access the borrowed handles on this lease.
+        private static ScheduledWorkerStageException RendezvousRefused(string stage)
+        {
+            return new ScheduledWorkerStageException(stage, new InvalidOperationException());
+        }
+
         public bool Poll()
         {
             if (disposed || delivered)
                 throw new InvalidOperationException("The child rendezvous is no longer pending.");
             try
             {
-                if (!Live() || !ChildSessionProbe.E5ChildStillOwned(child, journal))
-                    throw new InvalidOperationException("The child rendezvous expired or lost ownership.");
+                if (!Live())
+                    throw RendezvousRefused(waiting == null ? "e5_child_grant_expired" : "e5_child_connect_expired");
+                if (!ChildSessionProbe.E5ChildStillOwned(child, journal))
+                    throw RendezvousRefused("e5_child_rendezvous_wts_changed");
                 if (waiting != null)
                 {
                     if (!waiting.IsCompleted) return false;
@@ -125,7 +132,7 @@ internal sealed partial class LimitedNativeViewer
                     peerCreated = CreationTime(process);
                     VerifyPeer();
                     if (!invitation.TryClaim(DateTime.UtcNow.ToFileTimeUtc(), peerPid, peerCreated, child.SessionId, child.LogonTime))
-                        throw new InvalidOperationException("The connected child could not claim the invitation.");
+                        throw RendezvousRefused("e5_child_invitation_claim_refused");
                     File.Move(pendingPath, claimedPath);
                     published = false;
                     VerifyPeer();
@@ -190,18 +197,22 @@ internal sealed partial class LimitedNativeViewer
         {
             VerifyPipeSession();
             uint currentPeer;
-            if (!Live() || !ChildSessionProbe.E5ChildStillOwned(child, journal) ||
-                !GetNamedPipeClientProcessId(channel.SafePipeHandle, out currentPeer) || currentPeer != peerPid ||
+            if (!Live()) throw RendezvousRefused("e5_child_peer_expired");
+            if (!ChildSessionProbe.E5ChildStillOwned(child, journal))
+                throw RendezvousRefused("e5_child_rendezvous_wts_changed");
+            if (!GetNamedPipeClientProcessId(channel.SafePipeHandle, out currentPeer))
+                throw LastCallFailure("e5_child_rendezvous_peer_recheck");
+            if (currentPeer != peerPid ||
                 GetProcessId(process) != peerPid || WaitForSingleObject(process, 0) != WaitTimeout ||
                 peerCreated != CreationTime(process) ||
                 !string.Equals(QueryImage(process), fixturePath, StringComparison.OrdinalIgnoreCase))
-                throw new InvalidOperationException("The child rendezvous peer identity changed.");
+                throw RendezvousRefused("e5_child_peer_identity_changed");
             using (SafeAccessTokenHandle token = OpenQueryToken(process))
             {
                 if (TokenNumber(token, TokenType) != PrimaryToken || TokenNumber(token, TokenSessionId) != child.SessionId ||
                     TokenNumber(token, TokenElevation) != 0 || IntegrityLevel(token) != MediumIntegrity ||
                     !string.Equals(TokenUserSid(token), sid, StringComparison.Ordinal))
-                    throw new InvalidOperationException("The child rendezvous peer is not the same unelevated user in the owned child.");
+                    throw RendezvousRefused("e5_child_peer_token_refused");
             }
         }
 
@@ -211,7 +222,7 @@ internal sealed partial class LimitedNativeViewer
             if (!GetNamedPipeClientSessionId(channel.SafePipeHandle, out peerSession))
                 throw LastCallFailure("e5_child_rendezvous_session");
             if (peerSession != child.SessionId)
-                throw new InvalidOperationException("The local pipe peer is outside the owned child session.");
+                throw RendezvousRefused("e5_child_peer_session_mismatch");
         }
 
         [DllImport("kernel32.dll", SetLastError = true)]

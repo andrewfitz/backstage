@@ -54,8 +54,6 @@ internal sealed partial class LimitedNativeViewer
             {
                 VerifyProtected(runnerPath, false);
                 runnerLock = OpenVerifiedFile(runnerPath, request.RunnerSha256);
-                // The rendezvous locks the digest-pinned fixture before dispatch.
-                child = request.OpenChildRendezvous();
                 StartFixtureTask();
             }
             catch
@@ -96,6 +94,9 @@ internal sealed partial class LimitedNativeViewer
             owner.Record("paint-registered.txt", taskName);
             if (!ChildSessionProbe.E5ChildStillOwned(request.Child, owner.journal))
                 throw new InvalidOperationException("The child changed before paint dispatch.");
+            // Spend the short invitation lifetime on dispatch and authentication.
+            // Opening it also locks the digest-pinned fixture before the task can run.
+            child = request.OpenChildRendezvous();
             dynamic running = task.RunEx(null, 4, checked((int)request.Child.SessionId), null);
             if (!Guid.TryParse((string)running.InstanceGuid, out instance) || instance == Guid.Empty)
                 throw new InvalidOperationException("The scheduled paint instance identity is unavailable.");
@@ -142,7 +143,13 @@ internal sealed partial class LimitedNativeViewer
             if (stopped) return true;
             if (runner == null)
             {
-                if (!child.Poll()) return false;
+                try
+                {
+                    if (!child.Poll()) return false;
+                }
+                catch (ScheduledWorkerStageException) { throw; }
+                catch (LimitedViewerCallException) { throw; }
+                catch (Exception cause) { throw new ScheduledWorkerStageException("e5_child_pipe_exchange", cause); }
                 fixture = child.ProcessHandle;
                 owner.VerifyFrameTarget(request.Viewer);
                 ChildSessionProbe.Trace("e5_paint_rendezvous_verified", "\"child_session_id\":" + request.Child.SessionId);
@@ -334,6 +341,20 @@ internal sealed partial class LimitedNativeViewer
                 Thread.Sleep(50);
             }
             VerifyTask(task);
+            if (!stopSent && instance != Guid.Empty)
+            {
+                try
+                {
+                    int lastResult = task.LastTaskResult;
+                    ChildSessionProbe.Trace("e5_paint_task_last_result",
+                        "\"code\":" + unchecked((uint)lastResult).ToString(CultureInfo.InvariantCulture));
+                }
+                catch (Exception error)
+                {
+                    ChildSessionProbe.Trace("e5_paint_task_result_unavailable",
+                        "\"hresult\":\"0x" + error.HResult.ToString("X8") + "\"");
+                }
+            }
             dynamic root = folder;
             taskCustody.BeginDelete();
             root.DeleteTask(taskName, 0);
