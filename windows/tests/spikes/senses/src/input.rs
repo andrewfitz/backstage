@@ -16,6 +16,8 @@ use windows::core::{BSTR, HRESULT, Interface, w};
 
 use crate::desktop::{Fixture, ForegroundWatch, emit, wait, window_pid};
 
+mod msaa;
+
 pub struct Trial<'a> {
     fixture_pid: u32,
     fixture_birth: u64,
@@ -199,9 +201,7 @@ fn is_owned_flutter_view(window: HWND, view: HWND, pid: u32) -> bool {
     }
 }
 
-fn flutter_uia_boundary(window: HWND, uia: &Automation, watch: &ForegroundWatch) -> Result<Value> {
-    // Flutter's stock runner hosts its accessibility bridge in the view HWND.
-    // Query exactly that direct child, because native UIA and the MSAA proxy can differ.
+fn owned_flutter_view(window: HWND, pid: u32) -> Result<Option<HWND>> {
     const MAX_DIRECT_CHILDREN: usize = 16;
     let mut view = None;
     let mut child = unsafe { GetWindow(window, GW_CHILD) }.unwrap_or_default();
@@ -209,7 +209,7 @@ fn flutter_uia_boundary(window: HWND, uia: &Automation, watch: &ForegroundWatch)
         if child.is_invalid() {
             break;
         }
-        if is_owned_flutter_view(window, child, uia.pid) {
+        if is_owned_flutter_view(window, child, pid) {
             ensure!(
                 view.replace(child).is_none(),
                 "ambiguous owned FLUTTERVIEW children"
@@ -221,17 +221,29 @@ fn flutter_uia_boundary(window: HWND, uia: &Automation, watch: &ForegroundWatch)
         child.is_invalid(),
         "owned Flutter window exceeds direct child scan bound"
     );
-    let Some(view) = view else {
+    Ok(view)
+}
+
+fn check_owned_flutter_view(
+    window: HWND,
+    view: HWND,
+    pid: u32,
+    watch: &ForegroundWatch,
+) -> Result<()> {
+    watch.unchanged()?;
+    ensure!(
+        window_pid(window) == pid && is_owned_flutter_view(window, view, pid),
+        "owned FLUTTERVIEW changed during query"
+    );
+    Ok(())
+}
+
+fn flutter_uia_boundary(window: HWND, uia: &Automation, watch: &ForegroundWatch) -> Result<Value> {
+    // Flutter's stock runner hosts its accessibility bridge in the view HWND.
+    let Some(view) = owned_flutter_view(window, uia.pid)? else {
         return Ok(json!({"status": "owned-view-absent"}));
     };
-    let check_view = || {
-        watch.unchanged()?;
-        ensure!(
-            window_pid(window) == uia.pid && is_owned_flutter_view(window, view, uia.pid),
-            "owned FLUTTERVIEW changed during query"
-        );
-        Ok(())
-    };
+    let check_view = || check_owned_flutter_view(window, view, uia.pid, watch);
     check_view()?;
     let root = trace("flutter-uia-child-root", view, || {
         unsafe { uia.client.ElementFromHandle(view) }.context("FLUTTERVIEW UIA root")
@@ -501,6 +513,7 @@ fn run_operation(
     uia: &Automation,
     watch: &ForegroundWatch,
     diagnose_flutter_uia: bool,
+    diagnose_flutter_msaa: bool,
 ) -> Result<Value> {
     let operation = trial.operation;
     let name = match operation {
@@ -523,6 +536,21 @@ fn run_operation(
         );
         reading["outerTargetPresent"] = json!(element.is_some());
         emit(trial.annotate("flutter-uia-boundary", reading))?;
+        if diagnose_flutter_msaa {
+            let reading = trace("flutter-msaa-boundary", window, || {
+                let Some(view) = owned_flutter_view(window, uia.pid)? else {
+                    return Ok(json!({"status": "owned-view-absent"}));
+                };
+                msaa::inspect_flutter_view(view, || {
+                    check_owned_flutter_view(window, view, uia.pid, watch)
+                })
+            });
+            let reading = reading.unwrap_or_else(
+                |error| json!({"status": "query-failed", "detail": format!("{error:#}")}),
+            );
+            emit(trial.annotate("flutter-msaa-boundary", reading))?;
+            return Ok(result("read-only", "Flutter MSAA diagnostic completed"));
+        }
         return Ok(result(
             "read-only",
             "Flutter child-root diagnostic completed",
@@ -700,6 +728,7 @@ pub fn run(
     window: HWND,
     watch: &ForegroundWatch,
     diagnose_flutter_uia: bool,
+    diagnose_flutter_msaa: bool,
 ) -> Result<u8> {
     // Keep setup, routing and actual fixture effect separate in the output.
     watch.unchanged()?;
@@ -715,7 +744,14 @@ pub fn run(
             Automation::connect(window, trial.fixture_pid)
         })?;
         watch.unchanged()?;
-        run_operation(trial, window, &uia, watch, diagnose_flutter_uia)
+        run_operation(
+            trial,
+            window,
+            &uia,
+            watch,
+            diagnose_flutter_uia,
+            diagnose_flutter_msaa,
+        )
     })();
     let mut outcome = match outcome {
         Ok(reading) => reading,

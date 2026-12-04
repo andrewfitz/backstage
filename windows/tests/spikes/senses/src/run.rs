@@ -257,6 +257,10 @@ pub fn run(arguments: Vec<OsString>) -> Result<u8> {
             let flutter_child_diagnostic = warm_permit
                 .as_ref()
                 .is_some_and(activation::WarmPermit::flutter_child_diagnostic);
+            let flutter_msaa_diagnostic = operation == "uia-invoke"
+                && warm_permit
+                    .as_ref()
+                    .is_some_and(activation::WarmPermit::flutter_msaa_read);
             let discovery_seconds = crate::activation_policy::window_discovery_seconds(
                 profile,
                 operation,
@@ -319,7 +323,13 @@ pub fn run(arguments: Vec<OsString>) -> Result<u8> {
             input::trace("start-gate", window, || {
                 desktop::wait_for_evidence(gate.as_deref())
             })?;
-            let result = input::run(&trial, window, &watch, flutter_child_diagnostic);
+            let result = input::run(
+                &trial,
+                window,
+                &watch,
+                flutter_child_diagnostic,
+                flutter_msaa_diagnostic,
+            );
             input::trace("completion-gate", window, || {
                 desktop::wait_for_evidence(done.as_deref())
             })?;
