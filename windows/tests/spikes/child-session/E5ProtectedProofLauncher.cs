@@ -28,7 +28,7 @@ internal sealed partial class LimitedNativeViewer
     private sealed class ProtectedProofRun : IE5VisibleProofRun
     {
         private const string TaskLimit = "PT1M";
-        private const string CapturedLine = "{\"event\":\"visible_frame_proof\",\"result\":\"captured\"}";
+        private const string CapturedLine = E5VisibleProofProvider.Captured;
         private readonly LimitedNativeViewer owner;
         private readonly E5VisibleProofRequest request;
         private readonly string taskName, fixturePath, fixtureArgs, runnerPath;
@@ -178,6 +178,16 @@ internal sealed partial class LimitedNativeViewer
             switch (result)
             {
                 case CapturedLine: ChildSessionProbe.Trace("e5_paint_capture_completed", null); break;
+#if BACKSTAGE_E5_CLOAK_PROOF
+                case "{\"event\":\"cloaked_frame_proof\",\"result\":\"cloaked_wgc_unavailable\"}":
+                    ChildSessionProbe.Trace("e5_cloaked_wgc_unavailable", null); break;
+                case "{\"event\":\"cloaked_frame_proof\",\"result\":\"cloaked_wgc_no_readable_pixels\"}":
+                    ChildSessionProbe.Trace("e5_cloaked_wgc_no_readable_pixels", null); break;
+                case "{\"event\":\"cloaked_frame_proof\",\"result\":\"cloaked_wgc_target_unverified\"}":
+                    ChildSessionProbe.Trace("e5_cloaked_wgc_target_unverified", null); break;
+                case "{\"event\":\"cloaked_frame_proof\",\"result\":\"cloaked_wgc_pixels_unverified\"}":
+                    ChildSessionProbe.Trace("e5_cloaked_wgc_pixels_unverified", null); break;
+#endif
                 case "{\"event\":\"visible_frame_proof\",\"result\":\"startup_refused\"}":
                     ChildSessionProbe.Trace("e5_paint_capture_startup_refused", null); break;
                 case "{\"event\":\"visible_frame_proof\",\"result\":\"transport_failed\"}":
@@ -211,11 +221,17 @@ internal sealed partial class LimitedNativeViewer
                 ",\"client_height\":" + target.Height + ",\"left\":" + roi.Left + ",\"top\":" + roi.Top +
                 ",\"width\":" + roi.Width + ",\"height\":" + roi.Height);
                 string command = string.Format(CultureInfo.InvariantCulture,
-                    "\"{0}\" {1} {2} {3} {4} {5} {6} {7} {8} {9} {10} {11} {12} {13} {14} {15} {16} {17} --verified-duplex {18}",
+                    "\"{0}\" {1} {2} {3} {4} {5} {6} {7} {8} {9} {10} {11} {12} {13} {14} {15} {16} {17} {18} {19}",
                     runnerPath, handles[0].ToInt64(), target.Pid, target.Created, target.Window.ToInt64(),
                     target.WindowThread, target.Width, target.Height, roi.Left, roi.Top, roi.Width, roi.Height,
                     handles[1].ToInt64(), child.Pid, child.Created, request.Child.SessionId, request.Child.LogonTime,
-                    handles[2].ToInt64(), request.Nonce);
+                    handles[2].ToInt64(),
+#if BACKSTAGE_E5_CLOAK_PROOF
+                    "--verified-duplex-cloaked",
+#else
+                    "--verified-duplex",
+#endif
+                    request.Nonce);
                 using (SafeWaitHandle thread = CreateProofRunner(runnerPath, command, job, handles, stdout, out runner))
                 {
                     output.DisposeLocalCopyOfClientHandle();

@@ -73,7 +73,11 @@ internal interface IE5VisibleProofRun
 
 internal sealed class E5VisibleProofProvider : IE5FrameProof
 {
-    private const string Captured = "{\"event\":\"visible_frame_proof\",\"result\":\"captured\"}";
+#if BACKSTAGE_E5_CLOAK_PROOF
+    internal const string Captured = "{\"event\":\"cloaked_frame_proof\",\"result\":\"captured\"}";
+#else
+    internal const string Captured = "{\"event\":\"visible_frame_proof\",\"result\":\"captured\"}";
+#endif
     private readonly IE5VisibleProofLauncher launcher;
     private readonly E5PaintRegion region;
     private readonly string fixtureSha256, runnerSha256;

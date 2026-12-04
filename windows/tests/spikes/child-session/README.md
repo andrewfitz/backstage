@@ -336,6 +336,21 @@ be confirmed during its bounded drain.
 [Overlapped completion events](https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-getqueuedcompletionstatus),
 [Cancelling overlapped I/O](https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-cancelioex)
 
+After an exact visible frame trial qualifies, the separate cloaked experiment
+uses `BACKSTAGE_E5_CLOAK_PROOF` in the managed entry, native runner and viewer.
+Combine it with `BACKSTAGE_E5_FRAME_HOLD` and the native viewer's
+`BACKSTAGE_E5_DIAGNOSTIC_CLOAKED`. Statically link the locked
+`wgc-proof` crate into the runner. The launcher adds `-UseCloakedFrameProof`
+and the same proven physical region. The native runner accepts only the
+cloaked pipe option and the supervisor accepts only the cloaked result feed.
+The WGC adapter checks that the fixed protected viewer image, held process,
+root class, child control and app cloak agree before and after each capture.
+The scoped capture source refuses a changed window or foreign descendants.
+Its only output to the runner is the 16 requested in-memory pixel samples.
+The runner still requires both matching fresh patterns in order and a joined
+fixture. `e5_cloaked_wgc_no_readable_pixels` and the other unverified outcomes
+are failed frame trials. They provide no positive rendering evidence.
+
 Install `Invoke-LinkedChildSessionProbe.ps1` and the same-architecture prebuilt `ChildSessionProbe.exe` and `RdpNativeHost.exe` under `%ProgramFiles%\BackstageTests\E0ChildSession` in the dedicated guest. Use administrators or system ownership and write access for the kit, with read and execute access for the console account. Run the protected launcher from an existing elevated console for the signed-in user. Supply separate SHA-256 digests from the external trusted build. The launcher checks ownership, checks both digests, and holds both binaries open without write or delete sharing before invoking the supervisor. The supervisor independently repeats the checks before launching the viewer.
 
 ```powershell

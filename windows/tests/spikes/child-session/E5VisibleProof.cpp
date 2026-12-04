@@ -10,6 +10,18 @@
 #include <memory>
 #include <new>
 
+#ifdef BACKSTAGE_E5_CLOAK_PROOF
+struct WgcRequest {
+    std::uintptr_t process, control;
+    std::uint64_t birth;
+    std::uint32_t pid, thread;
+    int clientWidth, clientHeight, left, top, width, height;
+};
+static_assert(sizeof(WgcRequest) == 56);
+extern "C" std::uint32_t backstage_e5_wgc_target_ready(const WgcRequest* request);
+extern "C" std::uint32_t backstage_e5_wgc_sample(const WgcRequest* request, std::array<std::uint8_t, 48>* samples);
+#endif
+
 namespace {
 
 struct Fixture {
@@ -114,6 +126,11 @@ public:
     void pause() override { Sleep(20); }
 
     bool startup_verified() override {
+#ifdef BACKSTAGE_E5_CLOAK_PROOF
+        const auto request = wgc_request();
+        return duplex_ && duplex_peer() && GetFileType(commands_) == FILE_TYPE_PIPE &&
+               exact_fixture_process(fixture_) && backstage_e5_wgc_target_ready(&request) == 1;
+#else
         RECT bounds{};
         DWORD thread = 0;
         return (duplex_ ? duplex_peer() : commands_ != replies_) && GetFileType(commands_) == FILE_TYPE_PIPE &&
@@ -121,6 +138,7 @@ public:
                e5_capture::within(target_.width, target_.height, region_) &&
                e5_capture::verify_process(target_) &&
                e5_capture::visible_region(target_, region_, bounds, thread);
+#endif
     }
 
     bool send(char command) override {
@@ -155,6 +173,18 @@ public:
     }
 
     bool sample(std::uint64_t& capturedAt, e5_paint::Samples& colors) override {
+#ifdef BACKSTAGE_E5_CLOAK_PROOF
+        if (!duplex_peer() || WaitForSingleObject(fixture_.process, 0) != WAIT_TIMEOUT)
+            return false;
+        const auto request = wgc_request();
+        std::array<std::uint8_t, 48> samples{};
+        capturedAt = GetTickCount64();
+        wgcResult_ = backstage_e5_wgc_sample(&request, &samples);
+        if (wgcResult_ != 1) return false;
+        for (std::size_t i = 0; i < colors.size(); ++i)
+            colors[i] = {samples[i * 3], samples[i * 3 + 1], samples[i * 3 + 2]};
+        return true;
+#else
         e5_capture::Frame frame{};
         if (WaitForSingleObject(fixture_.process, 0) != WAIT_TIMEOUT ||
             !e5_capture::capture_visible(target_, region_, frame))
@@ -162,6 +192,7 @@ public:
         capturedAt = frame.capturedAt;
         colors = frame.samples;
         return true;
+#endif
     }
 
     e5_proof::Progress join() override {
@@ -179,7 +210,27 @@ public:
 
     void close_commands() override { CloseHandle(commands_); }
 
+#ifdef BACKSTAGE_E5_CLOAK_PROOF
+    const char* wgc_error() const {
+        switch (wgcResult_) {
+        case 2: return "cloaked_wgc_target_unverified";
+        case 3: return "cloaked_wgc_unavailable";
+        case 4: return "cloaked_wgc_pixels_unverified";
+        case 5: return "cloaked_wgc_no_readable_pixels";
+        default: return "capture_unverified";
+        }
+    }
+#endif
+
 private:
+#ifdef BACKSTAGE_E5_CLOAK_PROOF
+    std::uint32_t wgcResult_ = 0;
+    WgcRequest wgc_request() const {
+        return {reinterpret_cast<std::uintptr_t>(target_.process), reinterpret_cast<std::uintptr_t>(target_.window),
+                target_.created, target_.pid, target_.windowThread, target_.width, target_.height,
+                region_.left, region_.top, region_.width, region_.height};
+    }
+#endif
     bool duplex_peer() const {
         ULONG pid = 0, session = 0;
         return commands_ == replies_ && GetNamedPipeClientProcessId(commands_, &pid) && pid == fixture_.pid &&
@@ -222,7 +273,12 @@ int main(int argc, char** argv) {
     e5_capture::Region region{};
     Fixture fixture{};
     std::uintptr_t viewerProcess = 0, viewerWindow = 0, fixtureProcess = 0, commands = 0, replies = 0;
+#ifdef BACKSTAGE_E5_CLOAK_PROOF
+    if (argc != 20 || std::string_view(argv[18]) != "--verified-duplex-cloaked") return EXIT_FAILURE;
+    const bool duplex = true;
+#else
     const bool duplex = argc == 20 && std::string_view(argv[18]) == "--verified-duplex";
+#endif
     if (argc != 20 || !parse(argv[1], viewerProcess) || !parse(argv[2], target.pid) ||
         !parse(argv[3], target.created) || !parse(argv[4], viewerWindow) || !parse(argv[5], target.windowThread) ||
         !parse(argv[6], target.width) || !parse(argv[7], target.height) ||
@@ -241,6 +297,11 @@ int main(int argc, char** argv) {
                               reinterpret_cast<HANDLE>(duplex ? commands : replies), duplex);
     e5_proof::Runner runner;
     const auto result = runner.run(transport, argv[19]);
+#ifdef BACKSTAGE_E5_CLOAK_PROOF
+    const char* outcome = result == e5_proof::Result::capture_failed ? transport.wgc_error() : result_name(result);
+    std::printf("{\"event\":\"cloaked_frame_proof\",\"result\":\"%s\"}\n", outcome);
+#else
     std::printf("{\"event\":\"visible_frame_proof\",\"result\":\"%s\"}\n", result_name(result));
+#endif
     return result == e5_proof::Result::captured ? EXIT_SUCCESS : EXIT_FAILURE;
 }

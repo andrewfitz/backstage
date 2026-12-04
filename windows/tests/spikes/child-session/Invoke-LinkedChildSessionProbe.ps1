@@ -12,14 +12,15 @@ param(
     [switch]$UseScheduledMediumWorker,
     [string]$ExpectedFrameFixtureSha256,
     [string]$ExpectedFrameRunnerSha256,
-    [string]$VisibleFrameRegion
+    [string]$VisibleFrameRegion,
+    [switch]$UseCloakedFrameProof
 )
 
 $ErrorActionPreference = 'Stop'
 $kit = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'BackstageTests\E0ChildSession'
 $supervisor = Join-Path $kit 'ChildSessionProbe.exe'
 $viewer = Join-Path $kit 'RdpNativeHost.exe'
-$frameRequested = $ExpectedFrameFixtureSha256 -or $ExpectedFrameRunnerSha256 -or $VisibleFrameRegion
+$frameRequested = $ExpectedFrameFixtureSha256 -or $ExpectedFrameRunnerSha256 -or $VisibleFrameRegion -or $UseCloakedFrameProof
 $trustedOwners = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
 $modifyMask = [Security.AccessControl.FileSystemRights]'Write, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
 
@@ -109,7 +110,10 @@ try {
                    else { '--native-host-limited' }
     $options = @("$tokenOption=$ExpectedSupervisorSha256,$ExpectedViewerSha256")
     if ($ExplicitDesktopSize) { $options += '--desktop-1024x768' }
-    if ($frameRequested) { $options += "--visible-frame-proof=$ExpectedFrameFixtureSha256,$ExpectedFrameRunnerSha256,$VisibleFrameRegion" }
+    if ($frameRequested) {
+        $proofOption = if ($UseCloakedFrameProof) { '--cloaked-frame-proof' } else { '--visible-frame-proof' }
+        $options += "$proofOption=$ExpectedFrameFixtureSha256,$ExpectedFrameRunnerSha256,$VisibleFrameRegion"
+    }
     Push-Location -LiteralPath $kit
     try {
         & $supervisor $Mode $ExpectedComputerName $ExpectedMachineGuid $ExpectedMacAddress @options

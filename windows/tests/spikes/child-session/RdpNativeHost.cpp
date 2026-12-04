@@ -19,8 +19,11 @@
 #include "RdpDispatchDiagnostics.h"
 #include "RdpLogonEvent.h"
 
-#if defined(BACKSTAGE_E5_FRAME_HOLD) && defined(BACKSTAGE_E5_DIAGNOSTIC_CLOAKED)
-#error The E5 frame hold currently has a visible viewer capture adapter only.
+#if defined(BACKSTAGE_E5_FRAME_HOLD) && defined(BACKSTAGE_E5_DIAGNOSTIC_CLOAKED) && !defined(BACKSTAGE_E5_CLOAK_PROOF)
+#error The cloaked frame hold requires the independent WGC proof build.
+#endif
+#if defined(BACKSTAGE_E5_CLOAK_PROOF) && (!defined(BACKSTAGE_E5_FRAME_HOLD) || !defined(BACKSTAGE_E5_DIAGNOSTIC_CLOAKED))
+#error The independent WGC proof requires an app-cloaked frame hold.
 #endif
 
 #ifdef __MINGW32__
@@ -663,8 +666,14 @@ bool wait_for_connection(HWND window, IDispatch* client, const RdpEvents& events
             continue;
         }
         if (holding && !supervisor_present()) return false;
-        if (holding && command != 0)
+        if (holding && command != 0) {
+#ifdef BACKSTAGE_E5_CLOAK_PROOF
+            if (command == 'F' &&
+                FAILED(step("native_cloak_at_frame_release", [&] { return verify_cloak(window, true, true); })))
+                return false;
+#endif
             return command == 'F' && connected && events.loggedOn && !events.failed;
+        }
 #endif
 #ifdef BACKSTAGE_E5_DIAGNOSTIC_CLOAKED
         if (command == 'D' &&

@@ -4,7 +4,11 @@ using System.Globalization;
 
 internal static class E5VisibleProofEntry
 {
+#if BACKSTAGE_E5_CLOAK_PROOF
+    private const string Option = "--cloaked-frame-proof=";
+#else
     private const string Option = "--visible-frame-proof=";
+#endif
 
     [STAThread]
     public static int Main(string[] args)

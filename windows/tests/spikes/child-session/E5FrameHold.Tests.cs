@@ -91,11 +91,15 @@ internal static class E5FrameHoldTests
             Require(Refused(() => proof.Begin(target, owner)) && launcher.Starts == 1);
             Require(proof.Poll() == E5FrameResult.Pending);
             launcher.Run.Exited = true;
-            launcher.Run.Line = "{\"event\":\"visible_frame_proof\",\"result\":\"captured\"}";
+            launcher.Run.Line = E5VisibleProofProvider.Captured;
             launcher.Run.ExitCode = 1;
             Require(proof.Poll() == E5FrameResult.Failed);
             launcher.Run.ExitCode = 0;
             Require(proof.Poll() == E5FrameResult.Captured);
+            string otherMode = launcher.Run.Line.Contains("cloaked") ? "visible" : "cloaked";
+            launcher.Run.Line = "{\"event\":\"" + otherMode + "_frame_proof\",\"result\":\"captured\"}";
+            Require(proof.Poll() == E5FrameResult.Failed);
+            launcher.Run.Line = E5VisibleProofProvider.Captured;
             launcher.Run.Line += "\nextra";
             Require(proof.Poll() == E5FrameResult.Failed);
             launcher.Run.FailFirstStop = true;
