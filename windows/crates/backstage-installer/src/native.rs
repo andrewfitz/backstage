@@ -51,6 +51,8 @@ const INNER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/installer.exe"));
 const LOG_LIMIT: u64 = 8 * 1024 * 1024;
 const QUALIFY: &str = "/APPFILES=1";
 const SILENT: &str = "/VERYSILENT";
+const MACHINE_PATH: &str = "/MACHINEPATH=1";
+const SCRATCH_CLEANUP_FAILED: u8 = 25;
 
 fn wide(value: &OsStr) -> Vec<u16> {
     value.encode_wide().chain([0]).collect()
@@ -150,6 +152,8 @@ pub fn run() -> u8 {
         Ok(20) => (20, "Backstage is in use. Close it in every signed-in session and retry.".into()),
         Ok(22) => (22, "Backstage Setup requires Windows 11 24H2 or later and a package for this PC's native architecture.".into()),
         Ok(23) => (23, "Another Backstage setup operation is running.".into()),
+        Ok(24) => (24, "Backstage applied the app files. Run setup again with /MACHINEPATH=1 to finish machine PATH registration.".into()),
+        Ok(SCRATCH_CLEANUP_FAILED) => (SCRATCH_CLEANUP_FAILED, "Backstage Setup could not remove its protected temporary files. See the elevated setup diagnostic before retrying.".into()),
         Ok(_) => (1, "Backstage Setup did not confirm that the operation completed.".into()),
         Err(error) if error.raw_os_error() == Some(ERROR_CANCELLED as i32) => return 2,
         Err(error) => (1, error.to_string()),
@@ -170,7 +174,7 @@ pub fn run() -> u8 {
 
 fn dispatch(action: Option<Action>) -> io::Result<u8> {
     let action = action.ok_or_else(|| {
-        io::Error::other("For app-file qualification, run Backstage Setup with /APPFILES=1 and optionally /VERYSILENT. Use --cleanup-user for invoking-user profile cleanup.")
+        io::Error::other("For app-file qualification, run Backstage Setup with /APPFILES=1 and optionally /VERYSILENT and /MACHINEPATH=1. Use --cleanup-user for invoking-user profile cleanup.")
     })?;
     if INNER.is_empty() {
         return Err(io::Error::other(
@@ -181,16 +185,27 @@ fn dispatch(action: Option<Action>) -> io::Result<u8> {
         return Ok(22);
     }
     match action {
-        Action::Install { elevated, silent } => {
+        Action::Install {
+            elevated,
+            silent,
+            machine_path,
+        } => {
             if elevated != is_elevated()? {
                 return Err(io::Error::other(
                     "Start Backstage Setup from an unelevated Windows session.",
                 ));
             }
             if elevated {
-                install(silent)
+                with_scratch(|scratch| install(scratch, silent, machine_path))
             } else {
-                elevate(silent)
+                let mut parameters = format!("__machine-install {QUALIFY}");
+                if silent {
+                    parameters.push_str(&format!(" {SILENT}"));
+                }
+                if machine_path {
+                    parameters.push_str(&format!(" {MACHINE_PATH}"));
+                }
+                elevate(&parameters)
             }
         }
         Action::CleanupUser => cleanup_user(),
@@ -233,17 +248,12 @@ fn lock_path(path: &Path) -> io::Result<Vec<File>> {
     Ok(locks)
 }
 
-fn elevate(silent: bool) -> io::Result<u8> {
+fn elevate(parameters: &str) -> io::Result<u8> {
     let path = env::current_exe()?;
     let _locks = lock_path(&path)?;
     let _com = Apartment::enter()?;
     let verb = wide(OsStr::new("runas"));
     let executable = wide(path.as_os_str());
-    let parameters = if silent {
-        "__machine-install /APPFILES=1 /VERYSILENT"
-    } else {
-        "__machine-install /APPFILES=1"
-    };
     let parameters = wide(OsStr::new(parameters));
     let directory = known_folder(&FOLDERID_ProgramFiles)?;
     let directory = wide(directory.as_os_str());
@@ -274,7 +284,8 @@ fn elevate(silent: bool) -> io::Result<u8> {
         return Err(io::Error::last_os_error());
     }
     Ok(match exit {
-        0 | 20 | 22 | 23 => exit as u8,
+        0 | 20 | 22 | 23 | 24 => exit as u8,
+        value if value == u32::from(SCRATCH_CLEANUP_FAILED) => SCRATCH_CLEANUP_FAILED,
         _ => 1,
     })
 }
@@ -302,21 +313,22 @@ impl Scratch {
     }
 }
 
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        if let Err(error) = fs::remove_dir_all(&self.0) {
-            eprintln!(
-                "Could not remove setup scratch directory {}: {error}",
-                self.0.display()
-            );
-        }
+fn with_scratch(operation: impl FnOnce(&Path) -> io::Result<u8>) -> io::Result<u8> {
+    let scratch = Scratch::create()?;
+    let result = operation(&scratch.0);
+    if let Err(error) = fs::remove_dir_all(&scratch.0) {
+        eprintln!(
+            "Setup result {result:?}. Could not remove protected directory {}: {error}",
+            scratch.0.display()
+        );
+        return Ok(SCRATCH_CLEANUP_FAILED);
     }
+    result
 }
 
-fn install(silent: bool) -> io::Result<u8> {
-    let scratch = Scratch::create()?;
-    let executable = scratch.0.join("setup.exe");
-    let log = scratch.0.join("setup.log");
+fn install(scratch: &Path, silent: bool, machine_path: bool) -> io::Result<u8> {
+    let executable = scratch.join("setup.exe");
+    let log = scratch.join("setup.log");
     {
         let mut file = File::create_new(&executable)?;
         file.write_all(INNER)?;
@@ -328,11 +340,14 @@ fn install(silent: bool) -> io::Result<u8> {
         .open(&executable)?;
     let mut command = Command::new(&executable);
     command
-        .current_dir(&scratch.0)
+        .current_dir(scratch)
         .env("PATH", known_folder(&FOLDERID_System)?)
-        .env("TEMP", &scratch.0)
-        .env("TMP", &scratch.0)
+        .env("TEMP", scratch)
+        .env("TMP", scratch)
         .arg(QUALIFY);
+    if machine_path {
+        command.arg(MACHINE_PATH);
+    }
     // Inno requires quotes around the value, rather than around the whole switch.
     let mut log_argument = OsString::from("/LOG=\"");
     log_argument.push(log.as_os_str());
@@ -356,7 +371,7 @@ fn install(silent: bool) -> io::Result<u8> {
         Err(error) if error.kind() == io::ErrorKind::NotFound && !status.success() => {}
         Err(error) => return Err(error),
     }
-    let exit = installation_exit(status.code().unwrap_or(1) as u32, &contents);
+    let exit = installation_exit(status.code().unwrap_or(1) as u32, &contents, machine_path);
     if exit == 1 {
         eprintln!(
             "The bundled installer returned {status} without a successful Backstage receipt."

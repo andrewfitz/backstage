@@ -2,22 +2,35 @@ use std::ffi::OsStr;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
-    Install { elevated: bool, silent: bool },
+    Install {
+        elevated: bool,
+        silent: bool,
+        machine_path: bool,
+    },
     CleanupUser,
 }
 
 pub fn action(args: &[&OsStr]) -> Option<Action> {
     let elevated = args.first() == Some(&OsStr::new("__machine-install"));
     let args = if elevated { &args[1..] } else { args };
-    if args == [OsStr::new("/APPFILES=1")] {
+    if let [operation, flags @ ..] = args
+        && *operation == OsStr::new("/APPFILES=1")
+    {
+        let mut silent = false;
+        let mut machine_path = false;
+        for &flag in flags {
+            if flag == "/VERYSILENT" && !silent {
+                silent = true;
+            } else if flag == "/MACHINEPATH=1" && !machine_path {
+                machine_path = true;
+            } else {
+                return None;
+            }
+        }
         Some(Action::Install {
             elevated,
-            silent: false,
-        })
-    } else if args == [OsStr::new("/APPFILES=1"), OsStr::new("/VERYSILENT")] {
-        Some(Action::Install {
-            elevated,
-            silent: true,
+            silent,
+            machine_path,
         })
     } else if !elevated && args == [OsStr::new("--cleanup-user")] {
         Some(Action::CleanupUser)
@@ -43,7 +56,7 @@ fn log_message(line: &[u8]) -> Option<&[u8]> {
         .then_some(message)
 }
 
-pub fn installation_exit(process_exit: u32, log: &[u8]) -> u8 {
+pub fn installation_exit(process_exit: u32, log: &[u8], machine_path: bool) -> u8 {
     let mut guard = None;
     let mut applied = false;
     for line in log.split(|b| *b == b'\n') {
@@ -64,6 +77,7 @@ pub fn installation_exit(process_exit: u32, log: &[u8]) -> u8 {
     }
     match (process_exit, guard, applied) {
         (0, Some(0), true) => 0,
+        (24, Some(0), false) if machine_path => 24,
         (2..=8, Some(20 | 23), false) => guard.unwrap(),
         _ => 1,
     }
@@ -80,7 +94,8 @@ mod tests {
             parse(&["/APPFILES=1", "/VERYSILENT"]),
             Some(Action::Install {
                 elevated: false,
-                silent: true
+                silent: true,
+                machine_path: false,
             })
         );
         assert_eq!(parse(&["--cleanup-user"]), Some(Action::CleanupUser));
@@ -88,7 +103,21 @@ mod tests {
             parse(&["__machine-install", "/APPFILES=1"]),
             Some(Action::Install {
                 elevated: true,
-                silent: false
+                silent: false,
+                machine_path: false,
+            })
+        );
+        assert_eq!(
+            parse(&[
+                "__machine-install",
+                "/APPFILES=1",
+                "/MACHINEPATH=1",
+                "/VERYSILENT"
+            ]),
+            Some(Action::Install {
+                elevated: true,
+                silent: true,
+                machine_path: true,
             })
         );
         for args in [
@@ -96,7 +125,9 @@ mod tests {
             vec!["/APPFILES=1", "/LOG=elsewhere"],
             vec!["/APPFILES=1", "/DIR=elsewhere"],
             vec!["/APPFILES=1", "/APPFILES=1"],
-            vec!["/APPFILES=1", "/MACHINEPATH=1"],
+            vec!["/APPFILES=1", "/MACHINEPATH=0"],
+            vec!["/APPFILES=1", "/MACHINEPATH=1", "/MACHINEPATH=1"],
+            vec!["/APPFILES=1", "/VERYSILENT", "/VERYSILENT"],
             vec!["__machine-install", "--cleanup-user"],
         ] {
             assert_eq!(parse(&args), None);
@@ -113,29 +144,31 @@ mod tests {
 
     #[test]
     fn completion_requires_both_the_process_result_and_the_expected_markers() {
+        let exit = |code, log: &[u8]| installation_exit(code, log, false);
         let success = setup_log(&["BACKSTAGE_SETUP_RESULT 0", "BACKSTAGE_SETUP_APPLIED"]);
-        assert_eq!(installation_exit(0, &success), 0);
-        assert_eq!(installation_exit(1, &success), 1);
-        assert_eq!(installation_exit(24, &success), 1);
-        assert_eq!(installation_exit(0, b"BACKSTAGE_SETUP_APPLIED"), 1);
+        assert_eq!(exit(0, &success), 0);
+        assert_eq!(exit(1, &success), 1);
+        assert_eq!(exit(24, &success), 1);
+        assert_eq!(exit(0, b"BACKSTAGE_SETUP_APPLIED"), 1);
         assert_eq!(
-            installation_exit(
+            exit(
                 0,
                 &setup_log(&["BACKSTAGE_SETUP_APPLIED", "BACKSTAGE_SETUP_RESULT 0"])
             ),
             1
         );
-        for (marker, exit) in [
+        for (marker, expected) in [
             ("BACKSTAGE_SETUP_RESULT 20", 20),
             ("BACKSTAGE_SETUP_RESULT 23", 23),
         ] {
             let log = setup_log(&[marker]);
-            assert_eq!(installation_exit(7, &log), exit);
-            assert_eq!(installation_exit(0, &log), 1);
-            assert_eq!(installation_exit(24, &log), 1);
+            assert_eq!(exit(7, &log), expected);
+            assert_eq!(exit(0, &log), 1);
+            assert_eq!(exit(24, &log), 1);
         }
         let partial = setup_log(&["BACKSTAGE_SETUP_RESULT 0"]);
-        assert_eq!(installation_exit(24, &partial), 1);
-        assert_eq!(installation_exit(0, &partial), 1);
+        assert_eq!(exit(24, &partial), 1);
+        assert_eq!(exit(0, &partial), 1);
+        assert_eq!(installation_exit(24, &partial, true), 24);
     }
 }
