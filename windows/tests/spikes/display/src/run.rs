@@ -25,6 +25,22 @@ const DRIVER_LINGER: u32 = 15;
 const EXPIRY_LINGER: u32 = 3;
 const DISPLAY_WAIT: Duration = Duration::from_secs(10);
 
+#[cfg(feature = "e1-frames")]
+fn read_q35_console_proof(proof: &str) -> Result<crate::topology::Q35ConsoleProof> {
+    ensure!(
+        cfg!(target_arch = "x86_64"),
+        "Q35 E1 proof requires native x64"
+    );
+    let proof = std::path::Path::new(proof);
+    ensure!(
+        proof.is_absolute() && proof.metadata()?.len() <= 4096,
+        "Invalid Q35 proof path or length"
+    );
+    let bytes = std::fs::read(proof)?;
+    let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
+    serde_json::from_slice(bytes).context("Read the Q35 console proof")
+}
+
 pub(crate) fn emit(event: &str, data: Value) -> Result<()> {
     let elapsed_ms = unsafe { GetTickCount64() };
     let mut output = io::stdout().lock();
@@ -612,24 +628,10 @@ pub fn execute() -> Result<()> {
             extra @ ..,
         ] if mode == "e1-firstparty" || mode == "e1-firstparty-q35" => {
             let (q35, extra) = if mode == "e1-firstparty-q35" {
-                ensure!(
-                    cfg!(target_arch = "x86_64"),
-                    "Q35 E1 proof requires native x64"
-                );
                 let [proof] = extra else {
                     bail!("Expected the independently pinned Q35 proof file");
                 };
-                let proof = std::path::Path::new(proof);
-                ensure!(
-                    proof.is_absolute() && proof.metadata()?.len() <= 4096,
-                    "Invalid Q35 proof path or length"
-                );
-                let bytes = std::fs::read(proof)?;
-                let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
-                (
-                    Some(serde_json::from_slice(bytes).context("Read the Q35 console proof")?),
-                    &[][..],
-                )
+                (Some(read_q35_console_proof(proof)?), &[][..])
             } else {
                 (None, extra)
             };
@@ -675,6 +677,28 @@ pub fn execute() -> Result<()> {
             #[cfg(not(feature = "e1-doctor"))]
             ensure!(extra.is_empty(), "The E1 doctor feature is not compiled in");
             crate::production::e1_firstparty(&guest, &device, home.as_ref(), &capture, q35.as_ref())
+        }
+        #[cfg(feature = "e1-frames")]
+        [mode, name, guid, mac, path, instance, class, home, proof]
+            if mode == "e1-q35-default-lease" =>
+        {
+            ensure!(
+                instance.eq_ignore_ascii_case(backstage_driver_setup::INSTANCE_ID),
+                "E1 requires the exact Backstage trial devnode"
+            );
+            let proof = read_q35_console_proof(proof)?;
+            let _lock = ExperimentLock::acquire()?;
+            let guest = GuestPin {
+                name: name.clone(),
+                machine_guid: guid.clone(),
+                mac: mac.clone(),
+            };
+            let device = DevicePin {
+                path: path.clone(),
+                instance: instance.clone(),
+                class: class.clone(),
+            };
+            crate::production::q35_default_lease(&guest, &device, home.as_ref(), &proof)
         }
         #[cfg(feature = "e4-signals")]
         [mode, name, guid, mac, adapter, nonce, seconds] if mode == "e4-signals" => {

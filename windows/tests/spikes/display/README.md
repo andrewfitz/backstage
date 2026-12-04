@@ -183,6 +183,14 @@ finish cold startup and report readiness. Paint and frame replies retain the
 log records worker start and readiness separately, and its stderr records
 the worker's startup steps and any early process exit.
 
+For a separate default-home lease smoke, add `-X64Q35LeaseOnly` alongside
+`-X64FirstPartyE1` and the same independently pinned Q35 proof. This mode
+opens slot 1 with the normal daemon lease client and its existing request
+deadlines. It records acquisition start and result, verifies owned mode,
+closes the handle, observes the positive 15-second linger window, and checks
+natural expiry, all slots free, and exact active and saved topology restoration.
+It performs no paint, input, or IddCx capture and does not attempt a reclaim.
+
 ### First-party E1 with Windows doctor
 
 Pass both `-FirstPartyE1` and `-FirstPartyE1Doctor`. Add the ARM64 `backstage.exe`

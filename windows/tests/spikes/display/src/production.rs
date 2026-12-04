@@ -62,10 +62,10 @@ mod tests {
     }
 }
 
-#[cfg(all(windows, feature = "e1-frames"))]
-pub(crate) use native::e1_firstparty;
 #[cfg(windows)]
 pub(crate) use native::execute;
+#[cfg(all(windows, feature = "e1-frames"))]
+pub(crate) use native::{e1_firstparty, q35_default_lease};
 #[cfg(all(windows, feature = "e3-probe"))]
 pub(crate) use native::{e3_owned, e8_pre_show};
 
@@ -632,6 +632,112 @@ mod native {
                     "slot":trial.slot,
                     "path":path,
                     "frames":frames,
+                }),
+            )
+        })?;
+        emit("complete", json!({"ok":true}))
+    }
+
+    #[cfg(feature = "e1-frames")]
+    pub(crate) fn q35_default_lease(
+        guest: &GuestPin,
+        pin: &ProbePin,
+        private_home_root: &Path,
+        proof: &crate::topology::Q35ConsoleProof,
+    ) -> Result<()> {
+        let plug = Plug {
+            slot: 1,
+            width: 1920,
+            height: 1080,
+            scale_percent: 100,
+        };
+        execute_trial(guest, pin, private_home_root, plug, |trial| {
+            trial.check_restored()?;
+            let original = Config::active()?;
+            original.verify_e1_q35_console(
+                &original.snapshot()?,
+                trial.driver().instance_id(),
+                proof,
+            )?;
+            let console = Session::read()?.console;
+            require_console(trial.inspector)?;
+            let owner = trial
+                .primary
+                .as_mut()
+                .context("Missing default-home lease handle")?;
+            let acquire = Instant::now();
+            emit("q35-default-lease-acquiring", json!({"slot":1}))?;
+            let result = owner.ensure(1, trial.mode);
+            emit(
+                "q35-default-lease-acquire-result",
+                json!({
+                    "slot":1, "elapsedMs":acquire.elapsed().as_millis(), "ok":result.is_ok(),
+                }),
+            )?;
+            result?;
+            ensure!(
+                owner.owned_mode(1)? == Some(trial.mode),
+                "Default-home lease readback differs from the requested slot or mode"
+            );
+            trial.check_originals()?;
+            require_console(trial.inspector)?;
+            let closed_at = Instant::now();
+            drop(trial.primary.take());
+            emit("q35-default-lease-owner-closed", json!({"slot":1}))?;
+            let linger = wait_until(Duration::from_secs(2), || {
+                Session::read()?.require_console()?;
+                let state = trial.inspector.state()?;
+                let slot = state.slot(1)?;
+                ensure!(
+                    state.active_console_session_id == console
+                        && slot.owner_session_id == console
+                        && slot.is_lingering()
+                        && slot.mode() == Some(trial.mode)
+                        && (1..=15_000).contains(&slot.linger_remaining_ms),
+                    "Default-home slot did not enter its 15-second handoff window"
+                );
+                Ok(slot.linger_remaining_ms)
+            })?;
+            let observed_ms = closed_at.elapsed().as_millis();
+            ensure!(
+                observed_ms + u128::from(linger) >= 14_000,
+                "The observed handoff window was shorter than the configured 15 seconds"
+            );
+            emit(
+                "q35-default-lease-lingering",
+                json!({
+                    "slot":1, "remainingMs":linger, "afterCloseMs":observed_ms,
+                }),
+            )?;
+            wait_until(
+                Duration::from_secs(18).saturating_sub(closed_at.elapsed()),
+                || {
+                    Session::read()?.require_console()?;
+                    let state = trial.inspector.state()?;
+                    ensure!(
+                        state.active_console_session_id == console
+                            && state.slots.iter().all(|slot| slot.is_free()),
+                        "Default-home slot did not naturally expire and return all slots to free"
+                    );
+                    Ok(())
+                },
+            )?;
+            let expired_ms = closed_at.elapsed().as_millis();
+            ensure!(
+                (14_000..=18_000).contains(&expired_ms),
+                "Default-home slot expired outside the 15-second observation window"
+            );
+            wait_until(DISPLAY_WAIT, || trial.check_restored())?;
+            let restored = Config::active()?;
+            restored.verify_e1_q35_console(
+                &restored.snapshot()?,
+                trial.driver().instance_id(),
+                proof,
+            )?;
+            emit(
+                "q35-default-lease-expired",
+                json!({
+                    "slot":1, "afterCloseMs":expired_ms, "naturalExpiry":true,
                 }),
             )
         })?;

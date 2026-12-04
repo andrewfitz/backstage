@@ -16,6 +16,7 @@ param(
     [ValidateRange(45, 1200)][int]$TaskWaitSeconds = 420,
     [switch]$FirstPartyE1,
     [switch]$X64FirstPartyE1,
+    [switch]$X64Q35LeaseOnly,
     [ValidatePattern('^[0-9a-f]{64}$')][string]$X64ToolManifestSha256,
     [ValidatePattern('^[0-9a-f]{64}$')][string]$X64Q35ProofSha256,
     [switch]$FirstPartyE1Doctor,
@@ -26,6 +27,10 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+if ($X64Q35LeaseOnly -and (-not $X64FirstPartyE1 -or -not $X64Q35ProofSha256)) {
+    throw 'The lease-only trial requires stock-policy x64 E1 and the independent Q35 proof.'
+}
+$frameCaptureEnabled = $FirstPartyE1 -and -not $X64Q35LeaseOnly
 if ((($X64ToolManifestSha256 -or $X64Q35ProofSha256) -and -not $X64FirstPartyE1) -or
     ($X64FirstPartyE1 -and (-not $FirstPartyE1 -or $FirstPartyE1Doctor -or $E8PreShow -or $E3CursorPin -or $E3FocusPin))) {
     throw 'The stock-policy x64 route requires the first-party E1 frame exercise.'
@@ -305,6 +310,7 @@ function Save-ConsoleConfig {
     $topology = if ($report.console.Contains('Baseline')) { $report.console.Baseline.topology }
     $exerciseMode = if ($E8PreShow.IsPresent) { 'e8-pre-show' }
         elseif ($FirstPartyE1Doctor.IsPresent) { 'e1-firstparty-doctor' }
+        elseif ($X64Q35LeaseOnly.IsPresent) { 'e1-q35-default-lease' }
         elseif ($FirstPartyE1.IsPresent) { 'e1-firstparty' }
         elseif ($null -ne $E3CursorPin) { 'e3-cursor' }
         elseif ($null -ne $E3FocusPin) { 'e3-focus' }
@@ -509,7 +515,7 @@ function Invoke-ConsolePhase([string]$Phase) {
     $resultPath = Join-Path $consoleOutput "$Phase.json"
     $triggerError = $null
     while ($elapsed.Elapsed.TotalSeconds -lt $phaseWaitSeconds) {
-        if ($FirstPartyE1 -and $Phase -eq 'Exercise' -and -not $triggerError) {
+        if ($frameCaptureEnabled -and $Phase -eq 'Exercise' -and -not $triggerError) {
             try { Read-FrameRequests }
             catch { $triggerError = $_.ToString() }
         }
@@ -555,7 +561,7 @@ function Invoke-ConsolePhase([string]$Phase) {
             Save-Report
             if ($triggerError) { throw "First-party frame trigger failed. $triggerError" }
             if (-not $result.ok) { throw "Console phase $Phase failed. $($result.error)" }
-            if ($FirstPartyE1 -and $Phase -eq 'Exercise' -and $report.frameCapture.applied.Count -ne 2) {
+            if ($frameCaptureEnabled -and $Phase -eq 'Exercise' -and $report.frameCapture.applied.Count -ne 2) {
                 throw 'The first-party frame run did not acknowledge both capture triggers.'
             }
             return $result
@@ -795,7 +801,7 @@ $expectedFrameRequests = ''
 $useQ35Proof = $false
 $captureMutex = $null
 $ownsCaptureMutex = $false
-if ($FirstPartyE1) {
+if ($frameCaptureEnabled) {
     $firstTrigger = [int](1 + ([BitConverter]::ToUInt32([guid]::NewGuid().ToByteArray(), 0) % 2147483646))
     $frameTriggers = @($firstTrigger, ($firstTrigger + 1))
     $expectedFrameRequests = "$($frameTriggers[0])`n$($frameTriggers[1])`n"
@@ -808,7 +814,11 @@ $instance = 'ROOT\BACKSTAGEDISPLAY\0000'
 $powerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $pnputil = Join-Path $env:SystemRoot 'System32\pnputil.exe'
 $reportPath = Join-Path $protected 'result.json'
-$trialName = if ($E8PreShow) { 'e8-pre-show' } elseif ($FirstPartyE1Doctor) { 'e1-firstparty-doctor' } elseif ($FirstPartyE1) { 'e1-firstparty' } else { 'e2' }
+$trialName = if ($X64Q35LeaseOnly) { 'e1-q35-default-lease' }
+    elseif ($E8PreShow) { 'e8-pre-show' }
+    elseif ($FirstPartyE1Doctor) { 'e1-firstparty-doctor' }
+    elseif ($FirstPartyE1) { 'e1-firstparty' }
+    else { 'e2' }
 $report = [ordered]@{
     ok = $false; phase = 'preflight'; runId = $runId; platform = $platform; kitVersion = $KitVersion; bootPolicy = $bootPolicy
     trial = $trialName
@@ -915,8 +925,10 @@ try {
     }
 
     if ($X64FirstPartyE1) {
-        Set-Phase 'frame-capture-setup'
-        Initialize-FrameCapture
+        if ($frameCaptureEnabled) {
+            Set-Phase 'frame-capture-setup'
+            Initialize-FrameCapture
+        }
         Set-Phase 'x64-install'
         New-X64InstallerLayout
         $stageAttempted = $true

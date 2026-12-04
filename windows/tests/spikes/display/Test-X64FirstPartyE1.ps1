@@ -167,3 +167,41 @@ foreach ($operation in 'Verify console topology baseline', 'Verify PnP baseline'
     }
 }
 Write-Output 'Failed x64 restoration keeps the final disposition recovery-required.'
+
+$workerPath = Join-Path $PSScriptRoot 'Run-ArmE2Console.ps1'
+$workerAst = [System.Management.Automation.Language.Parser]::ParseFile($workerPath, [ref]$tokens, [ref]$errors)
+$leaseEvidenceDefinition = $workerAst.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -eq 'Read-Q35DefaultLeaseEvidence'
+}, $false)
+if (-not $leaseEvidenceDefinition) { throw 'Missing Q35 lease-only evidence verifier.' }
+. ([scriptblock]::Create($leaseEvidenceDefinition.Extent.Text))
+$leaseEvents = @(
+    [pscustomobject]@{ event = 'q35-default-lease-acquiring'; data = @{ slot = 1 } }
+    [pscustomobject]@{ event = 'q35-default-lease-acquire-result'; data = @{ slot = 1; ok = $true } }
+    [pscustomobject]@{ event = 'q35-default-lease-owner-closed'; data = @{ slot = 1 } }
+    [pscustomobject]@{ event = 'q35-default-lease-lingering'; data = @{ slot = 1; remainingMs = 14900; afterCloseMs = 100 } }
+    [pscustomobject]@{ event = 'q35-default-lease-expired'; data = @{ slot = 1; naturalExpiry = $true; afterCloseMs = 15100 } }
+    [pscustomobject]@{ event = 'production-cleanup'; data = @{
+        allSlotsFree = $true; originalTopologyRestored = $true
+        originalSavedTopologyRestored = $true; releaseErrors = @()
+    } }
+    [pscustomobject]@{ event = 'complete'; data = @{ ok = $true } }
+)
+$null = Read-Q35DefaultLeaseEvidence $leaseEvents
+foreach ($invalid in @(
+    @{ data = $leaseEvents[3].data; key = 'remainingMs'; value = 15001 },
+    @{ data = $leaseEvents[3].data; key = 'remainingMs'; value = 2000 },
+    @{ data = $leaseEvents[4].data; key = 'afterCloseMs'; value = 18001 },
+    @{ data = $leaseEvents[5].data; key = 'originalSavedTopologyRestored'; value = $false }
+)) {
+    $saved = $invalid.data[$invalid.key]
+    $invalid.data[$invalid.key] = $invalid.value
+    $rejected = $false
+    try { $null = Read-Q35DefaultLeaseEvidence $leaseEvents }
+    catch { $rejected = $true }
+    $invalid.data[$invalid.key] = $saved
+    if (-not $rejected) { throw "The lease-only verifier accepted altered $($invalid.key)." }
+}
+Write-Output 'Q35 default-home lease evidence checks passed.'

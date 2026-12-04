@@ -397,10 +397,31 @@ function Get-E3PilotResult([string]$Mode, [ref]$EvidenceSha256) {
     return $measurement
 }
 
+function Read-Q35DefaultLeaseEvidence([object[]]$Records) {
+    $expected = 'q35-default-lease-acquiring', 'q35-default-lease-acquire-result',
+        'q35-default-lease-owner-closed', 'q35-default-lease-lingering',
+        'q35-default-lease-expired', 'production-cleanup', 'complete'
+    if (($Records.event -join ',') -cne ($expected -join ',') -or
+        @($Records[0..4] | Where-Object { $_.data.slot -ne 1 }).Count -or
+        $Records[1].data.ok -ne $true -or
+        $Records[3].data.remainingMs -lt 1 -or $Records[3].data.remainingMs -gt 15000 -or
+        ($Records[3].data.remainingMs + $Records[3].data.afterCloseMs) -lt 14000 -or
+        $Records[4].data.naturalExpiry -ne $true -or
+        $Records[4].data.afterCloseMs -lt 14000 -or $Records[4].data.afterCloseMs -gt 18000 -or
+        $Records[5].data.allSlotsFree -ne $true -or
+        $Records[5].data.originalTopologyRestored -ne $true -or
+        $Records[5].data.originalSavedTopologyRestored -ne $true -or
+        $Records[5].data.releaseErrors.Count -or $Records[6].data.ok -ne $true) {
+        throw 'The Q35 lease-only run lacks ordered default-home acquisition, natural expiry, or restoration evidence.'
+    }
+    return $Records
+}
+
 function Invoke-Exercise {
     $exerciseMode = $config.exerciseMode
     if ($exerciseMode -isnot [string] -or
-        $exerciseMode -cnotin @('e2', 'e1-firstparty', 'e1-firstparty-doctor', 'e3-cursor', 'e3-focus', 'e8-pre-show')) {
+        $exerciseMode -cnotin @('e2', 'e1-firstparty', 'e1-firstparty-doctor', 'e1-q35-default-lease',
+            'e3-cursor', 'e3-focus', 'e8-pre-show')) {
         throw 'Expected one exact protected console exercise mode.'
     }
     $result.exerciseMode = $exerciseMode
@@ -434,6 +455,19 @@ function Invoke-Exercise {
     }
     $result.device = $device
     $pinnedInterface = $pins + @($device.devicePath, $device.instanceId, $device.interfaceGuid)
+    if ($exerciseMode -ceq 'e1-q35-default-lease') {
+        if ($config.platform -cne 'x64' -or $config.q35Proof -ne $true) {
+            throw 'The default-home lease-only exercise requires the pinned native Q35 console.'
+        }
+        $privateHome = Join-Path $out 'lease-only-home'
+        New-Item -Path $privateHome -ItemType Directory | Out-Null
+        Invoke-LoggedProbe $exerciseMode $probe (@($exerciseMode) + $pinnedInterface + @(
+            $privateHome, (Join-Path $PSScriptRoot 'q35-console-proof.json')))
+        $records = @(Get-Content -LiteralPath (Join-Path $out "$exerciseMode.stdout.txt") | ConvertFrom-Json)
+        $result.leaseEvidence = @(Read-Q35DefaultLeaseEvidence $records)
+        Assert-Baseline $exerciseMode
+        return
+    }
     if ($exerciseMode -ceq 'e8-pre-show') {
         $name = 'e8-pre-show'
         $privateHome = Join-Path $out 'e8-home'

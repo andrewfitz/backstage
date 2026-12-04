@@ -20,6 +20,7 @@ param(
     [ValidateRange(45, 1200)][int]$TaskWaitSeconds = 420,
     [switch]$FirstPartyE1,
     [switch]$X64FirstPartyE1,
+    [switch]$X64Q35LeaseOnly,
     [ValidatePattern('^[0-9a-f]{64}$')][string]$X64ToolManifestSha256,
     [ValidatePattern('^[0-9a-f]{64}$')][string]$X64Q35ProofSha256,
     [switch]$FirstPartyE1Doctor,
@@ -46,6 +47,9 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+if ($X64Q35LeaseOnly -and (-not $X64FirstPartyE1 -or -not $X64Q35ProofSha256)) {
+    throw 'The lease-only trial requires stock-policy x64 E1 and the independent Q35 proof.'
+}
 if (($X64ToolManifestSha256 -or $X64Q35ProofSha256) -and -not $X64FirstPartyE1) {
     throw 'Sealed x64 tools and the independent Q35 proof require the stock-policy x64 trial.'
 }
@@ -520,7 +524,7 @@ $entryArgs = @{
     ExpectedComputerName = $ExpectedComputerName; ExpectedMachineGuid = $ExpectedMachineGuid
     ExpectedMacAddress = $ExpectedMacAddress; TaskWaitSeconds = $TaskWaitSeconds
     FirstPartyE1 = $FirstPartyE1; FirstPartyE1Doctor = $FirstPartyE1Doctor
-    E8PreShow = $E8PreShow; X64FirstPartyE1 = $X64FirstPartyE1
+    E8PreShow = $E8PreShow; X64FirstPartyE1 = $X64FirstPartyE1; X64Q35LeaseOnly = $X64Q35LeaseOnly
 }
 if ($E3Cursor) { $entryArgs.E3CursorPin = $e3Pin }
 if ($E3FocusArchive) { $entryArgs.E3FocusPin = $e3FocusPin }
