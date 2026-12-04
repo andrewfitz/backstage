@@ -15,6 +15,58 @@ use windows::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_DELETE_ON_CLOSE};
 use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
 use windows::core::{BOOL, PCWSTR, w};
 
+pub fn stage_fresh_package(inf: &Path) -> Result<PublishedInf> {
+    ensure!(inf.is_absolute(), "the driver INF path must be absolute");
+    let source: Vec<u16> = inf.as_os_str().encode_wide().chain([0]).collect();
+    let mut destination = [0u16; 1024];
+    unsafe {
+        SetupCopyOEMInfW(
+            PCWSTR(source.as_ptr()),
+            PCWSTR::null(),
+            SPOST_PATH,
+            SP_COPY_NOOVERWRITE,
+            Some(&mut destination),
+            None,
+            None,
+        )
+    }
+    .context("stage a fresh Backstage Display driver package")?;
+    let end = destination
+        .iter()
+        .position(|unit| *unit == 0)
+        .context("published INF has no terminator")?;
+    let path = PathBuf::from(OsString::from_wide(&destination[..end]));
+    PublishedInf::new(
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .context("published INF has no file name")?,
+    )
+}
+
+pub fn published_store_inf(inf: &PublishedInf) -> Result<PathBuf> {
+    let path: Vec<u16> = inf_path(inf)?
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect();
+    let mut stored = [0u16; 1024];
+    unsafe {
+        SetupGetInfDriverStoreLocationW(
+            PCWSTR(path.as_ptr()),
+            None,
+            PCWSTR::null(),
+            &mut stored,
+            None,
+        )
+    }
+    .context("find the pinned package in the Windows driver store")?;
+    let end = stored
+        .iter()
+        .position(|unit| *unit == 0)
+        .context("driver store INF has no terminator")?;
+    Ok(PathBuf::from(OsString::from_wide(&stored[..end])))
+}
+
 /// A transaction against the product's one machine-wide device. Keep the lock
 /// while writing the result into machine.json. The caller supplies the same
 /// installer-owned, administrator-writable machine directory on every run.

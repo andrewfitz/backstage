@@ -29,6 +29,32 @@ Before a first-party x64 staging trial, verify the signed package in the disposa
 
 The verifier checks the sealed bytes, AMD64 package identity, current validity and exact signer of both signatures, the signer's presence in LocalMachine Root and TrustedPublisher, and explicit INF and DLL membership in the named catalog. It uses Windows Authenticode trust and performs no enrollment or installation. Collect the active boot-policy readback, exact device binding, frame exercise and cleanup separately for a stock-policy native receipt. [Microsoft catalog verification procedure](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/verifying-the-test-signature)
 
+### Local x64 setup validation
+
+Build the bridge from the same checkout using the Windows toolchain.
+
+```powershell
+cargo build --locked --manifest-path windows/Cargo.toml -p backstage-driver-setup --bin backstage-driver-setup-local --release --target x86_64-pc-windows-msvc
+```
+
+Run `Install-BackstageDisplayX64.ps1` from elevated native Windows PowerShell in the disposable x64 guest with Secure Boot on and TESTSIGN inactive. Use a fixed, installer-owned protected machine directory and a new operation UUID. Provide the unsigned EWDK-built first-party INF and DLL and independently pinned hashes, and supply the trusted local EWDK SignTool and Inf2Cat paths and hashes. The source kit also needs the shared PowerShell context and the x64 E1 certificate-store helper. Keep all inputs and their ancestors protected.
+
+```powershell
+$operation = @{
+    MachineDirectory = $protectedMachineDirectory; OperationId = $operationId
+    Bridge = $bridge; BridgeSha256 = $bridgeHash
+}
+$inputs = @{
+    PackageDirectory = $unsignedPackage; InfSha256 = $unsignedInfHash; DllSha256 = $unsignedDllHash
+    SignTool = $signTool; SignToolSha256 = $signToolHash; Inf2Cat = $inf2Cat; Inf2CatSha256 = $inf2CatHash
+}
+.\windows\driver\Install-BackstageDisplayX64.ps1 -Mode Install @operation @inputs
+```
+
+The script signs the DLL with a fresh non-exportable key, regenerates and signs the catalog, exports the public signer and deletes the private key before public trust or staging. The installer records signing and staging evidence separately from the Rust device journal. It keeps the previous package and trust available. On a failed upgrade, the script removes the new package and trust only after the previous binding is verified. Run `Resume` with the same `$operation` after a reported required reboot. For interrupted or failed work, `Rollback` verifies the exact operation and previous binding. Run `Remove` with the same operation to remove the exact completed install, staged package and public trust. If cleanup reports an ambiguity, preserve both journals and inspect the recorded state before making further changes.
+
+This source route is for validating the driver lifecycle. The product installer still needs native lifecycle evidence before activation, including memory-integrity and expired-signer variants. Superseded packages are retained by this route for comparison and recovery. [Microsoft SetupCopyOEMInf behavior](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupcopyoeminfa)
+
 ## Device and ownership
 
 Setup stages a verified package, takes the machine setup lock and calls the Rust library in `setup/` to bind the published INF to the exact root instance. Repair checks the existing package and device start state. Fresh registration keeps its SetupAPI device element until installation or rollback completes. An ambiguous registration leaves a record for the installer to inspect.

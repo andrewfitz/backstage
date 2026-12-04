@@ -252,3 +252,22 @@ fn journal_write_failure_leaves_device_untouched_or_recoverable() {
     assert_eq!(machine.resume().unwrap(), DriverProgress::Complete);
     assert_eq!(machine.device.durable_driver().installed, Some(inf(1)));
 }
+
+#[test]
+fn failed_upgrade_cancels_only_the_exact_request_after_old_binding_restores() {
+    let fixture = Fixture::new();
+    let machine = &fixture.machine;
+    machine.install_or_repair(&inf(1)).unwrap();
+    machine.device.verify.set(false);
+    assert!(machine.install_or_repair(&inf(2)).is_err());
+    let pending = fixture.raw();
+    assert!(machine.cancel_failed_install(&inf(2)).is_err());
+    assert!(machine.cancel_failed_install(&inf(3)).is_err());
+    assert_eq!(pending, fixture.raw());
+
+    machine.device.node.replace(Some(bound(&inf(1), true)));
+    machine.cancel_failed_install(&inf(2)).unwrap();
+    assert_eq!(machine.device.durable_driver().installed, Some(inf(1)));
+    assert_eq!(machine.device.durable_driver().pending, None);
+    assert!(machine.cancel_failed_install(&inf(1)).is_err());
+}

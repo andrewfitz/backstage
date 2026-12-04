@@ -44,10 +44,50 @@ impl DriverMachineSetup {
         self.machine.remove()
     }
 
+    pub fn remove_exact(&self, expected: &PublishedInf) -> Result<DriverProgress> {
+        let record = self.machine.read()?;
+        if let Some(driver) = record.driver.as_ref() {
+            if driver.installed.is_none() && driver.pending.is_none() {
+                self.machine.verify_binding(None, None)?;
+                return Ok(DriverProgress::Complete);
+            }
+            ensure!(
+                driver.installed.as_ref() == Some(expected),
+                "the requested package is not the installed driver"
+            );
+            if driver.pending == Some(Intent::Remove) {
+                return self.machine.apply(record);
+            }
+        } else {
+            self.machine.verify_binding(None, None)?;
+            return Ok(DriverProgress::Complete);
+        }
+        self.machine.remove()
+    }
+
     /// Replay the exact durable intent after an interruption or required
     /// restart. After RebootRequired, call this once Windows has restarted.
     pub fn resume(&self) -> Result<DriverProgress> {
         self.machine.resume()
+    }
+
+    pub fn resume_install(&self, expected: &PublishedInf) -> Result<DriverProgress> {
+        let record = self.machine.read()?;
+        if let Some(driver) = record.driver.as_ref() {
+            if let Some(pending) = driver.pending.as_ref() {
+                ensure!(
+                    matches!(pending, Intent::Install { requested } if requested == expected),
+                    "the pending operation does not install the expected package"
+                );
+                return self.machine.apply(record);
+            }
+        }
+        self.machine.install_or_repair(expected)
+    }
+
+    /// Cancel only the exact failed request after the previous binding was restored.
+    pub fn cancel_failed_install(&self, requested: &PublishedInf) -> Result<()> {
+        self.machine.cancel_failed_install(requested)
     }
 }
 
@@ -123,6 +163,36 @@ impl<D: Device> Machine<D> {
 
     fn resume(&self) -> Result<DriverProgress> {
         self.apply(self.read()?)
+    }
+
+    fn cancel_failed_install(&self, requested: &PublishedInf) -> Result<()> {
+        let mut record = self.read()?;
+        let Some(driver) = record.driver.as_mut() else {
+            self.verify_binding(None, None)?;
+            return Ok(());
+        };
+        ensure!(
+            driver.installed.as_ref() != Some(requested),
+            "the requested package is the committed installed driver"
+        );
+        ensure!(
+            driver.pending.is_none()
+                || matches!(&driver.pending, Some(Intent::Install { requested: pending }) if pending == requested),
+            "the pending driver operation differs from the failed install"
+        );
+        match (driver.installed.as_ref(), self.device.state()?) {
+            (None, None) => {}
+            (Some(previous), Some(node))
+                if node.started
+                    && node.problem.is_none()
+                    && node.published_inf.as_ref() == Some(previous) => {}
+            _ => anyhow::bail!("the previous device binding has not been verified after rollback"),
+        }
+        if driver.pending.take().is_some() {
+            self.write(&record)
+                .context("cancel rolled-back driver intent")?;
+        }
+        Ok(())
     }
 
     fn start(&self, intent: Intent) -> Result<DriverProgress> {

@@ -103,6 +103,9 @@ mod native;
 #[cfg(windows)]
 pub use native::RootDeviceSetup;
 
+#[cfg(windows)]
+pub use native::{published_store_inf, stage_fresh_package};
+
 #[cfg(test)]
 mod tests {
     use super::*;
