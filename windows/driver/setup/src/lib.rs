@@ -4,12 +4,14 @@
 //! calling these functions. Windows owns package validation and installation.
 
 use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
 
 pub const INSTANCE_ID: &str = r"ROOT\BACKSTAGEDISPLAY\0000";
 pub const HARDWARE_ID: &str = r"ROOT\BackstageDisplay";
 
 /// A published filename returned by Windows when setup stages an INF.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
 pub struct PublishedInf(String);
 
 impl PublishedInf {
@@ -27,6 +29,14 @@ impl PublishedInf {
 
     pub fn name(&self) -> &str {
         &self.0
+    }
+}
+
+impl TryFrom<String> for PublishedInf {
+    type Error = anyhow::Error;
+
+    fn try_from(name: String) -> Result<Self> {
+        Self::new(&name)
     }
 }
 
@@ -82,6 +92,11 @@ fn check_binding(
     );
     Ok(())
 }
+
+#[cfg(any(windows, test))]
+mod machine;
+#[cfg(windows)]
+pub use machine::{DriverMachineSetup, DriverProgress};
 
 #[cfg(windows)]
 mod native;
