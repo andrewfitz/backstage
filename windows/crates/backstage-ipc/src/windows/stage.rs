@@ -5,10 +5,10 @@ use super::{
 };
 use crate::stage_grant::{Grant, STARTUP_MS, valid_run};
 use crate::{read_frame, write_frame};
+use backstage_win::{known_folder, pin_installed_image};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::ffi::OsString;
+use std::fs::File;
 use std::io;
-use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
@@ -28,7 +28,6 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_OVERLAPPED, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_WRITE_DATA,
     OPEN_EXISTING, READ_CONTROL, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, SYNCHRONIZE,
 };
-use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, GetNamedPipeClientProcessId, GetNamedPipeClientSessionId,
     GetNamedPipeServerProcessId, GetNamedPipeServerSessionId, PeekNamedPipe,
@@ -40,12 +39,10 @@ use windows_sys::Win32::System::RemoteDesktop::{
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, WaitForSingleObject,
+    GetCurrentProcess, GetProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    WaitForSingleObject,
 };
-use windows_sys::Win32::UI::Shell::{
-    FOLDERID_LocalAppData, FOLDERID_ProgramFiles, SHGetKnownFolderPath,
-};
-use windows_sys::core::GUID;
+use windows_sys::Win32::UI::Shell::FOLDERID_LocalAppData;
 
 const PARENT_IMAGE: &str = "backstage-tray.exe";
 const STAGE_IMAGE: &str = "backstage-stage.exe";
@@ -61,6 +58,7 @@ struct Ready {
 
 pub struct StageListener {
     pipe: OwnedHandle,
+    local_image: File,
     child: Child,
     grant: Grant,
     deadline: Instant,
@@ -86,7 +84,7 @@ impl StageListener {
             session: child_session,
             logon: u64::try_from(child_logon).map_err(|_| denied("invalid child logon"))?,
         };
-        require_current_image(PARENT_IMAGE)?;
+        let local_image = pin_installed_image(&std::env::current_exe()?, PARENT_IMAGE)?;
         child.require_parent_ownership()?;
         if !still_owned() {
             return Err(denied("the viewer does not own this child session"));
@@ -108,6 +106,7 @@ impl StageListener {
         Ok(Self {
             child,
             pipe,
+            local_image,
             grant,
             deadline,
             sid,
@@ -127,9 +126,11 @@ impl StageListener {
         &self.grant.run
     }
 
-    /// Consume the sole connection attempt. The caller retains the protected
-    /// viewer independently and must close the channel if custody ends.
-    pub fn accept(self) -> io::Result<StagePipe> {
+    /// Consume the sole connection attempt and the exact process handle
+    /// returned by the trusted startup dispatch for this run. The process
+    /// handle needs query-limited-information and synchronize access. Never
+    /// obtain it by opening the pipe client's reported PID.
+    pub fn accept(mut self, dispatched: OwnedHandle) -> io::Result<StagePipe> {
         self.child.require_parent_ownership()?;
         if !(self.still_owned)() {
             return Err(denied("the viewer lost child custody"));
@@ -148,13 +149,19 @@ impl StageListener {
             self.child.session,
             &self.sid,
             STAGE_IMAGE,
+            dispatched,
         )?;
-        if !self.grant.authorizes(&self.grant.run, peer.birth, now()) {
+        self.grant.child_pid = peer.pid;
+        self.grant.child_birth = peer.birth;
+        if !self
+            .grant
+            .authorizes(&self.grant.run, peer.pid, peer.birth, now())
+        {
             return Err(denied("expired or mismatched child stage grant"));
         }
         let child = self.child;
         let still_owned = self.still_owned;
-        let channel = StagePipe::new(self.pipe, peer, move || {
+        let channel = StagePipe::new(self.pipe, self.local_image, peer, move || {
             child.require_parent_ownership().is_ok() && still_owned()
         });
         channel.require_current()?;
@@ -186,7 +193,7 @@ impl StageActivation {
         if !valid_run(run) {
             return Err(denied("invalid stage activation run"));
         }
-        require_current_image(STAGE_IMAGE)?;
+        let local_image = pin_installed_image(&std::env::current_exe()?, STAGE_IMAGE)?;
         let current_session = session(std::process::id())?;
         let parent_session = active_console()?;
         if current_session == 0 || current_session == parent_session {
@@ -201,8 +208,23 @@ impl StageActivation {
 
         let deadline = Instant::now() + START_WAIT;
         let pipe = open_stage_pipe(run, deadline)?;
-        let peer = Peer::pin(&pipe, Side::Parent, parent_session, &sid, PARENT_IMAGE)?;
-        let channel = StagePipe::new(pipe, peer, move || {
+        let (parent_pid, _) = pipe_peer(&pipe, Side::Parent)?;
+        let parent = owned(unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+                0,
+                parent_pid,
+            )
+        })?;
+        let peer = Peer::pin(
+            &pipe,
+            Side::Parent,
+            parent_session,
+            &sid,
+            PARENT_IMAGE,
+            parent,
+        )?;
+        let channel = StagePipe::new(pipe, local_image, peer, move || {
             active_console().ok() == Some(parent_session) && child.is_current()
         });
         channel.require_current()?;
@@ -214,7 +236,12 @@ impl StageActivation {
             || grant.parent_birth != channel.0.peer.birth
             || grant.child_session != child.session
             || grant.child_logon != child.logon
-            || !grant.authorizes(run, identity::current_start_time()?, now())
+            || !grant.authorizes(
+                run,
+                std::process::id(),
+                identity::current_start_time()?,
+                now(),
+            )
         {
             return Err(denied("expired or mismatched parent stage grant"));
         }
@@ -253,10 +280,12 @@ impl StageActivation {
     /// Confirm that the verified child entry point completed its local gates.
     pub fn acknowledge(self) -> io::Result<StagePipe> {
         self.channel.require_current()?;
-        if !self
-            .grant
-            .authorizes(&self.grant.run, identity::current_start_time()?, now())
-        {
+        if !self.grant.authorizes(
+            &self.grant.run,
+            std::process::id(),
+            identity::current_start_time()?,
+            now(),
+        ) {
             return Err(denied("the stage grant expired before acknowledgement"));
         }
         write_frame(
@@ -277,6 +306,7 @@ pub struct StagePipe(Arc<Connection>);
 
 struct Connection {
     pipe: OwnedHandle,
+    _local_image: File,
     peer: Peer,
     custody: Box<dyn Fn() -> bool + Send + Sync>,
 }
@@ -284,11 +314,13 @@ struct Connection {
 impl StagePipe {
     fn new(
         pipe: OwnedHandle,
+        local_image: File,
         peer: Peer,
         custody: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Self {
         Self(Arc::new(Connection {
             pipe,
+            _local_image: local_image,
             peer,
             custody: Box::new(custody),
         }))
@@ -375,6 +407,7 @@ struct Peer {
     session: u32,
     birth: u64,
     process: OwnedHandle,
+    _image: File,
 }
 
 impl Peer {
@@ -384,23 +417,22 @@ impl Peer {
         expected_session: u32,
         sid: &str,
         image: &str,
+        process: OwnedHandle,
     ) -> io::Result<Self> {
         require_pipe_owner(pipe, sid)?;
         let (pid, peer_session) = pipe_peer(pipe, side)?;
         if pid == 0
             || pid == std::process::id()
             || peer_session != expected_session
+            || unsafe { GetProcessId(process.as_raw_handle()) } != pid
+            || unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } != WAIT_TIMEOUT
             || session(pid)? != expected_session
         {
-            return Err(denied("stage pipe peer is in the wrong session"));
-        }
-        let process =
-            owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid) })?;
-        if identity::process_image(&process)?.canonicalize()? != installed_image(image)? {
             return Err(denied(
-                "stage pipe peer is not the installed Backstage image",
+                "stage pipe peer does not match the retained process and session",
             ));
         }
+        let image = pin_installed_image(&identity::process_image(&process)?, image)?;
         require_medium_user(process.as_raw_handle(), sid)?;
         let birth = identity::start_time(process.as_raw_handle())?;
         let peer = Self {
@@ -409,6 +441,7 @@ impl Peer {
             session: peer_session,
             birth,
             process,
+            _image: image,
         };
         if !peer.is_current(pipe) {
             return Err(denied("stage pipe peer exited during authentication"));
@@ -556,34 +589,6 @@ fn require_medium_user(process: HANDLE, sid: &str) -> io::Result<()> {
         || !(0x2000..0x3000).contains(unsafe { &*GetSidSubAuthority(sid, u32::from(count - 1)) })
     {
         return Err(denied("stage requires medium integrity"));
-    }
-    Ok(())
-}
-
-fn known_folder(id: &GUID) -> io::Result<PathBuf> {
-    let mut path = null_mut();
-    let hr = unsafe { SHGetKnownFolderPath(id, 0, null_mut(), &mut path) };
-    if hr < 0 || path.is_null() {
-        return Err(io::Error::other(format!(
-            "cannot resolve Windows known folder ({hr:#x})"
-        )));
-    }
-    let len = (0..).find(|&i| unsafe { *path.add(i) == 0 }).unwrap();
-    let path_string = OsString::from_wide(unsafe { std::slice::from_raw_parts(path, len) });
-    unsafe { CoTaskMemFree(path.cast()) };
-    Ok(PathBuf::from(path_string))
-}
-
-fn installed_image(name: &str) -> io::Result<PathBuf> {
-    let root = known_folder(&FOLDERID_ProgramFiles)?.canonicalize()?;
-    Ok(root.join("Backstage").join(name))
-}
-
-fn require_current_image(name: &str) -> io::Result<()> {
-    if std::env::current_exe()?.canonicalize()? != installed_image(name)? {
-        return Err(denied(
-            "stage activation requires an installed Backstage image",
-        ));
     }
     Ok(())
 }

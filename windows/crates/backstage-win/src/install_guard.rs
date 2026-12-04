@@ -3,6 +3,7 @@ mod process;
 mod prune;
 
 use std::{
+    ffi::OsStr,
     fs::{self, File, OpenOptions},
     io,
     os::windows::fs::OpenOptionsExt,
@@ -52,6 +53,37 @@ impl InstalledMachine {
     pub fn acquire_launch(&self) -> Result<MachineLaunchGate, MachineLaunchGateError> {
         MachineLaunchGate::acquire_launch(&self.state)
     }
+}
+
+/// Open the protected, direct installation image and prevent replacement for
+/// the lifetime of the returned handle.
+pub fn pin_installed_image(executable: &Path, image_name: &str) -> io::Result<File> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_READ,
+        READ_CONTROL,
+    };
+
+    let program_files = known_folder(&FOLDERID_ProgramFiles)?;
+    directory::validate_plain(&program_files, true)?;
+    let install = program_files.join(PRODUCT_DIRECTORY);
+    validate(&install)?;
+    let expected = fs::canonicalize(&install)?.join(image_name);
+    if Path::new(image_name).file_name() != Some(OsStr::new(image_name))
+        || fs::canonicalize(executable)? != expected
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unexpected Backstage image path",
+        ));
+    }
+    directory::validate_plain(executable, false)?;
+    let image = OpenOptions::new()
+        .access_mode(FILE_READ_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&expected)?;
+    directory::validate_image(&image)?;
+    Ok(image)
 }
 
 /// Transfer both setup leases to the exact process which invoked this helper.

@@ -175,6 +175,7 @@ dependencies = [
 name = "backstage-ipc"
 version = "0.1.0"
 dependencies = [
+ "backstage-win",
  "serde",
  "serde_json",
  "sha2",

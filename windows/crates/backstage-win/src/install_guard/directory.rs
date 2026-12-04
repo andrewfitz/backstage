@@ -2,26 +2,32 @@ use std::{
     ffi::{OsStr, OsString, c_void},
     fs, io,
     os::windows::ffi::{OsStrExt, OsStringExt},
-    os::windows::fs::MetadataExt,
+    os::windows::{fs::MetadataExt, io::AsRawHandle},
     path::{Path, PathBuf},
     ptr::null_mut,
 };
 
 use windows_sys::{
     Win32::{
-        Foundation::{ERROR_ALREADY_EXISTS, LocalFree},
+        Foundation::{ERROR_ALREADY_EXISTS, GENERIC_EXECUTE, GENERIC_READ, LocalFree},
         Security::{
-            ACE_HEADER, ACL,
+            ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
             Authorization::{
                 ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW,
-                SDDL_REVISION_1, SE_FILE_OBJECT,
+                GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
             },
             DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetSecurityDescriptorControl,
-            GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, OWNER_SECURITY_INFORMATION,
-            SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
+            GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, INHERIT_ONLY_ACE,
+            IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSID, SE_DACL_PROTECTED,
+            SECURITY_ATTRIBUTES, WinBuiltinAdministratorsSid, WinLocalSystemSid,
         },
-        Storage::FileSystem::{CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT},
-        System::Com::CoTaskMemFree,
+        Storage::FileSystem::{
+            CreateDirectoryW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
+        },
+        System::{
+            Com::CoTaskMemFree,
+            SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE},
+        },
         UI::Shell::SHGetKnownFolderPath,
     },
     core::GUID,
@@ -178,6 +184,77 @@ pub(super) fn validate(path: &Path) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+/// The file is opened without following a reparse point and with no other
+/// writer or delete access sharing. Inspect the locked object itself.
+pub(super) fn validate_image(file: &fs::File) -> io::Result<()> {
+    let denied = || {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Backstage executable is not a protected plain file",
+        )
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(denied());
+    }
+    let mut descriptor = Descriptor(null_mut());
+    let mut owner = null_mut();
+    let mut acl = null_mut();
+    let error = unsafe {
+        GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            &mut acl,
+            null_mut(),
+            &mut descriptor.0,
+        )
+    };
+    if error != 0 {
+        return Err(io::Error::from_raw_os_error(error as i32));
+    }
+    if !machine_principal(owner) || acl.is_null() {
+        return Err(denied());
+    }
+    const READ_EXECUTE: u32 =
+        FILE_GENERIC_READ | FILE_GENERIC_EXECUTE | GENERIC_READ | GENERIC_EXECUTE;
+    for index in 0..u32::from(unsafe { (*acl).AceCount }) {
+        let mut raw = null_mut();
+        if unsafe { GetAce(acl, index, &mut raw) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let header = unsafe { &*raw.cast::<ACE_HEADER>() };
+        match u32::from(header.AceType) {
+            ACCESS_DENIED_ACE_TYPE => {}
+            ACCESS_ALLOWED_ACE_TYPE => {
+                if usize::from(header.AceSize) < size_of::<ACCESS_ALLOWED_ACE>() {
+                    return Err(denied());
+                }
+                let ace = unsafe { &*raw.cast::<ACCESS_ALLOWED_ACE>() };
+                let sid = (&raw const ace.SidStart).cast_mut().cast();
+                if u32::from(header.AceFlags) & INHERIT_ONLY_ACE == 0
+                    && ace.Mask & !READ_EXECUTE != 0
+                    && !machine_principal(sid)
+                {
+                    return Err(denied());
+                }
+            }
+            _ => return Err(denied()),
+        }
+    }
+    Ok(())
+}
+
+fn machine_principal(sid: PSID) -> bool {
+    !sid.is_null()
+        && unsafe {
+            IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
+                || IsWellKnownSid(sid, WinLocalSystemSid) != 0
+        }
 }
 
 fn same_acl(expected: *const ACL, actual: *const ACL) -> io::Result<bool> {

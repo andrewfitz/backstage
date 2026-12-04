@@ -10,17 +10,20 @@ process ID and creation time.
 The installed console daemon creates a one-use `StageListener::bind` for
 the verified viewer child ID and exact WTS logon FILETIME. The call takes a
 live viewer-ownership callback, which remains part of the pipe's authority
-after the connection opens. The child starter invokes the installed
-`backstage-stage.exe --await-invitation <run-id>` in that child. The run ID
-is only a locator for a private, local named pipe. No pending file or
+after the connection opens. The trusted child starter invokes the installed
+`backstage-stage.exe --await-invitation <run-id>` in that child. Transfer
+its exact retained startup process handle to `StageListener::accept`.
+The run ID locates a private, local named pipe. No pending file or
 independently usable credential is created.
 
 Both ends check the kernel pipe peer PID and session, pin the process,
-check the same unrestricted medium-integrity user and expect the installed
-Backstage image under Program Files. The parent rechecks its WTS custody.
-The child confirms the grant's parent process creation time and exact child
-logon. The grant expires in 3.5 seconds and one connection consumes the
-listener. The stage checks its own interactive desktop before acknowledging
+check the same unrestricted medium-integrity user, and hold the exact
+installed images open. Backstage verifies the machine-protected Program
+Files installation directory and rejects reparse or writable image files.
+The parent matches the pipe to the retained dispatched process before it
+sends a grant. The child checks the grant against both process IDs and
+creation times and its exact child logon. The grant expires in 3.5 seconds
+and one connection consumes the listener. The stage checks its own interactive desktop before acknowledging
 the grant. Outside an authenticated child the executable exits without
 starting applications.
 
@@ -40,6 +43,19 @@ querying accessibility or sending quit.
 The installed viewer and daemon must connect the startup route to the verified
 Windows child session. The E5 paint protocol is separate from this interface.
 The packaged backend presently continues to report isolated mode unavailable.
+
+## Native startup validation
+
+For a successful startup control, dispatch the installed stage with the
+listener's run ID and retain the returned process handle. Repeat with a
+second installed stage attempting the same invitation first in the same
+child. Pass only the dispatched handle to `accept`. The raced listener
+must close without delivering a grant or starting applications. Repeat
+with the dispatched process exiting before accept and with a stage created
+before the invitation. Use a fresh listener for each attempt. An
+administrator-controlled test install should also confirm refusal of a
+reparse installation directory, a reparse executable, and an executable
+whose ACL gives a standard user write access.
 
 ## Owned-window capture qualification
 
