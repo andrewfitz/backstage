@@ -13,6 +13,8 @@ pub struct IsolatedProcess {
 }
 
 impl IsolatedProcess {
+    pub const TERMINATION_TIMEOUT: Duration = Duration::from_secs(3);
+
     pub fn identity(&self) -> ProcessIdentity {
         self.identity
     }
@@ -35,11 +37,7 @@ impl IsolatedProcess {
         verify: &dyn Fn() -> Result<(), LaunchError>,
     ) -> Result<(), LaunchError> {
         if force {
-            verify()?;
-            return checked(
-                unsafe { TerminateJobObject(self.job.raw(), 1) },
-                "terminate launch job",
-            );
+            return self.terminate_until(Instant::now() + Self::TERMINATION_TIMEOUT, verify);
         }
         let windows = self.windows()?;
         if windows.is_empty() && self.is_running()? {
@@ -53,11 +51,44 @@ impl IsolatedProcess {
         }
         Ok(())
     }
+
+    /// Terminate the owned job and confirm that all of its processes exited.
+    /// Keep the job handle if either termination or verification fails.
+    pub fn terminate_until(
+        &self,
+        deadline: Instant,
+        verify: &dyn Fn() -> Result<(), LaunchError>,
+    ) -> Result<(), LaunchError> {
+        if !self.is_running()? {
+            return Ok(());
+        }
+        verify()?;
+        checked(
+            unsafe { TerminateJobObject(self.job.raw(), 1) },
+            "terminate isolated launch job",
+        )?;
+        while self.is_running()? {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(LaunchError::System {
+                    operation: "wait for isolated launch job to empty",
+                    source: io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "job still has active processes",
+                    ),
+                });
+            }
+            std::thread::sleep(Duration::from_millis(10).min(remaining));
+        }
+        Ok(())
+    }
 }
 
 impl Drop for IsolatedProcess {
     fn drop(&mut self) {
-        unsafe { TerminateJobObject(self.job.raw(), 1) };
+        // On lost custody or unwind, request termination immediately. The
+        // job's kill-on-close limit also applies when its last handle closes.
+        let _ = unsafe { TerminateJobObject(self.job.raw(), 1) };
     }
 }
 

@@ -11,7 +11,7 @@ use backstage_launch::{
 };
 use backstage_senses::{QualifiedRoutes, Scene, Senses};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, ffi::OsStr, path::PathBuf, ptr, sync::Arc};
+use std::{collections::BTreeMap, ffi::OsStr, path::PathBuf, ptr, sync::Arc, time::Instant};
 use windows_sys::Win32::System::{
     RemoteDesktop::*,
     StationsAndDesktops::{
@@ -79,6 +79,7 @@ pub struct Stage {
     child: Arc<Child>,
     apps: BTreeMap<u32, App>,
     senses: Senses,
+    shutdown_complete: bool,
 }
 
 impl Stage {
@@ -110,6 +111,7 @@ impl Stage {
         Ok(Self {
             child,
             apps: BTreeMap::new(),
+            shutdown_complete: false,
             senses: Senses::with_routes(
                 home,
                 Arc::new(CaptureRoutes {
@@ -146,12 +148,22 @@ impl Stage {
         cancellation: &dyn Cancellation,
     ) -> std::io::Result<()> {
         let custody_cancelled = || cancellation.is_cancelled() || !channel.is_current();
-        loop {
-            self.verify(cancellation).map_err(std::io::Error::other)?;
+        let exchange = |stage: &mut Self| -> std::io::Result<()> {
+            stage.verify(cancellation).map_err(std::io::Error::other)?;
             let request = channel.receive_request(custody_cancelled)?;
-            let result = self.execute(request, &custody_cancelled);
-            self.verify(cancellation).map_err(std::io::Error::other)?;
-            channel.send(&result)?;
+            let result = stage.execute(request, &custody_cancelled);
+            stage.verify(cancellation).map_err(std::io::Error::other)?;
+            channel.send(&result)
+        };
+        loop {
+            if let Err(error) = exchange(&mut self) {
+                // The parent closes the pipe once it reads the shutdown
+                // receipt. Until then it still needs a live authenticated peer.
+                if self.shutdown_complete && custody_cancelled() {
+                    return Ok(());
+                }
+                return Err(error);
+            }
         }
     }
 
@@ -161,9 +173,16 @@ impl Stage {
         cancellation: &dyn Cancellation,
     ) -> BackendResult<Value> {
         self.verify(cancellation)?;
+        if self.shutdown_complete && !matches!(&request, Request::Shutdown {}) {
+            return Err(BackendError::new("isolated stage has shut down"));
+        }
         self.apps
             .retain(|_, app| app.process.is_running().unwrap_or(true));
         let reply = match request {
+            Request::Shutdown {} => {
+                self.shutdown(cancellation)?;
+                json!({"ok": true})
+            }
             Request::Launch { request } => return self.launch(*request, cancellation),
             Request::List { owner } => {
                 let apps: Vec<_> = self
@@ -212,6 +231,30 @@ impl Stage {
         };
         self.verify(cancellation)?;
         Ok(reply)
+    }
+
+    fn shutdown(&mut self, cancellation: &dyn Cancellation) -> BackendResult<()> {
+        let deadline = Instant::now() + IsolatedProcess::TERMINATION_TIMEOUT;
+        let mut failure = None;
+        for app in self.apps.values() {
+            let result = app
+                .process
+                .terminate_until(deadline, &|| self.verify_launch(cancellation));
+            if let Err(error) = result {
+                failure.get_or_insert_with(|| {
+                    BackendError::new(format!(
+                        "could not verify shutdown for isolated app {}: {error}",
+                        app.target.pid
+                    ))
+                });
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        self.apps.clear();
+        self.shutdown_complete = true;
+        Ok(())
     }
 
     fn verify(&self, cancellation: &dyn Cancellation) -> BackendResult<()> {

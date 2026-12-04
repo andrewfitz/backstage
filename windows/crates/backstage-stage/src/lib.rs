@@ -16,6 +16,9 @@ pub use native::Stage;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Request {
+    /// Terminate all stage jobs and seal the stage. After receiving success,
+    /// the authenticated parent closes its channel to let the stage exit.
+    Shutdown {},
     Launch {
         request: Box<LaunchRequest>,
     },
@@ -107,6 +110,13 @@ mod tests {
         let mut extra = request;
         extra["hwnd"] = json!(56);
         assert!(serde_json::from_value::<Request>(extra).is_err());
+        assert!(matches!(
+            serde_json::from_value::<Request>(json!({"operation":"shutdown"})),
+            Ok(Request::Shutdown {})
+        ));
+        assert!(
+            serde_json::from_value::<Request>(json!({"operation":"shutdown","pid":8})).is_err()
+        );
         for command in ["click", "action", "focus", "type", "screenshot", "audio"] {
             assert!(validate_query(command, false).is_err());
         }
