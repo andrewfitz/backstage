@@ -97,7 +97,8 @@ if (-not $emitter) { throw 'The actual console config emitter is absent.' }
 . ([scriptblock]::Create($emitter.Extent.Text))
 
 function New-ConsoleConfigFixture([switch]$E8PreShow, [switch]$FirstPartyE1,
-    [switch]$FirstPartyE1Doctor, [hashtable]$E3CursorPin, [string]$ComputerName = 'computer') {
+    [switch]$FirstPartyE1Doctor, [hashtable]$E3CursorPin, [hashtable]$E3FocusPin,
+    [string]$ComputerName = 'computer') {
     $directory = Join-Path ([IO.Path]::GetTempPath()) ('backstage-e2-config-' + [guid]::NewGuid().ToString('N'))
     [IO.Directory]::CreateDirectory($directory) | Out-Null
     $config = Join-Path $directory 'config.json'

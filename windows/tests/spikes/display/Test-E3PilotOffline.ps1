@@ -103,6 +103,7 @@ $report = @{ console = @{}; signedDllSha256 = 'offline'; catalogSha256 = 'offlin
 $FirstPartyE1 = [Management.Automation.SwitchParameter]$false
 $FirstPartyE1Doctor = [Management.Automation.SwitchParameter]$false
 $E8PreShow = [Management.Automation.SwitchParameter]$false
+$E3FocusPin = $null
 $captureDirectory = $frameTriggers = $frameMailbox = $null
 try {
     $E3CursorPin = $null
