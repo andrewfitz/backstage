@@ -1,50 +1,58 @@
-# Windows installer staging
+# Backstage app-files qualification package
 
-This is the inner Inno Setup package for Phase 4a. Stage one package per native
-architecture from the Windows build's `backstage.exe` and `backstage-tray.exe`.
-The setup exits before file installation. Its file table targets the native
-`%ProgramFiles%\Backstage` directory and requires the selected native architecture
-and Windows build 26100 or later.
+This package exercises native per-machine install, repair, upgrade, and
+uninstall of the Windows app files on Windows 11 build 26100 or later. The
+target is the native `%ProgramFiles%\Backstage` directory. The package accepts
+only its matching native architecture.
 
-With Python 3.11 or later, provide the build version and both SHA-256 digests
-from the same trusted build record. The version must match the Windows Cargo
-workspace. The exact digests identify the build inputs. The stager checks both
-digests and the PE executable headers before writing a fresh staging directory.
+## Stage and compile
+
+Use Python 3.11 or later. Put the native `backstage.exe`, `backstage-tray.exe`
+and `backstage-install-guard.exe` in one directory. Supply the build version and
+all three digests from trusted build records. The version must match
+`windows/Cargo.toml`. The stager checks each digest and PE machine header
+before writing a fresh directory.
 
 ```text
-python windows/installer/stage.py --arch x64 --version 0.1.0 --product <build-directory> --cli-sha256 <cli-digest> --tray-sha256 <tray-digest> --stage <new-directory>
+python windows/installer/stage.py --arch arm64 --version 0.1.0 --product <build-directory> --cli-sha256 <cli-digest> --tray-sha256 <tray-digest> --guard-sha256 <guard-digest> --stage <new-directory>
 ```
 
-Use `--arch arm64` with the ARM64 build. On a machine that already has Inno
-Setup and its preprocessor, compile from the staging directory:
+Use `--arch x64` with the x64 build. On a Windows machine that already has
+Inno Setup and its preprocessor, compile from the staged directory:
 
 ```text
 ISCC.exe Backstage.iss
 ```
 
-The compiler rechecks the staged inputs' hashes. The result lands under
-`output\Backstage-staging-<version>-<architecture>.exe` in the staging directory.
-Keep it local for build validation.
+The compiler checks the staged payload hashes again. The executable is
+`output\Backstage-app-files-<version>-<architecture>.exe`. Compilation uses
+the same operator workflow for both packages. Native installation requires a
+matching Windows machine.
 
-## Remaining integration
+## Qualify on a disposable Windows machine
 
-The Rust setup library now journals requested driver changes before touching
-the device and commits the verified binding afterward. All ten setup-library
-tests passed on ARM64 and x64 Windows with simulated device operations. The
-separate machine launch gate passed a two-process contention test on ARM64
-build 26100.9974 and AMD64 build 26300.9974. Shared launch leases blocked
-exclusive setup, while exclusive setup blocked both types of opener. The test
-used a disposable local file.
-The installed daemon and launcher still need to use the same protected
-machine path and acquire their respective leases.
+Run the package with `/APPFILES=1` for the app-files lifecycle. The install
+guard must succeed before the installer changes its files or registry
+entries. The same guard runs during uninstall. The guard refuses when a
+Backstage daemon is active. Close Backstage in every session before retrying.
+For the silent qualification, pass `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`.
+Capture the setup log and installed file hashes.
 
-The launcher must make the machine transaction authoritative for install,
-repair, upgrade, and uninstall. It needs a protected machine lock shared with
-daemon startup and launch paths, honest cross-session checks, a fixed native
-install path guarded against writable or redirected destinations, and
-rollback-safe ownership of the machine PATH and setup state. The coordinator
-must also validate Windows edition and backend availability, call the driver
-and child-session setup paths when eligible, and hand off per-user cleanup to
-the invoking user's unelevated process. Driver signing and activation require
-the architecture-specific evidence in the build plan. Validate the combined
-lifecycle on both architectures before enabling installer execution.
+1. Start with an unused native install directory. Check that the package
+   without `/APPFILES=1` exits before creating an installation.
+2. Install with `/APPFILES=1` and compare the payload digests. Check the
+   per-machine installed version and the Apps & features entry.
+3. Rerun the same package and confirm it repairs the same installation.
+   Compile an independently pinned package with the next workspace version,
+   install it, and confirm the earlier package is refused.
+4. Before uninstall, verify that the installed daemon blocks repair and
+   uninstall without stopping that daemon. After closing it normally, use
+   Apps & features to uninstall. Check the three files, version receipt and
+   uninstaller registration against the initial snapshot.
+
+The qualified scope is the app files and their registration. The product
+installer remains gated on Windows edition and backend qualification,
+driver and child-session setup, reversible machine PATH registration,
+invoking-user cleanup, and native lifecycle evidence. This package uses no
+per-user setup step. Invoke the installed CLI by its full path during the
+test.

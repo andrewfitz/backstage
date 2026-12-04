@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate an install-disabled Inno Setup package input from pinned Windows binaries."""
+"""Stage a guarded Windows app-files package from pinned native binaries."""
 
 import argparse
 import hashlib
@@ -56,11 +56,14 @@ def stage(args):
     files = {
         "backstage.exe": read_payload(args.product / "backstage.exe", args.cli_sha256, machine),
         "backstage-tray.exe": read_payload(args.product / "backstage-tray.exe", args.tray_sha256, machine),
+        "backstage-install-guard.exe": read_payload(
+            args.product / "backstage-install-guard.exe", args.guard_sha256, machine),
     }
     script = (INSTALLER_DIR / "Backstage.iss.in").read_text(encoding="ascii")
     script = (script.replace("@VERSION@", version)
               .replace("@ARCH@", args.arch)
               .replace("@NATIVE_ARCH@", native_arch)
+              .replace("@GUARD_SHA256@", args.guard_sha256)
               .replace("@CLI_SHA256@", args.cli_sha256)
               .replace("@TRAY_SHA256@", args.tray_sha256))
 
@@ -82,6 +85,7 @@ def main():
     parser.add_argument("--product", required=True, type=Path, help="directory with the app executables")
     parser.add_argument("--cli-sha256", required=True, help="trusted build digest for backstage.exe")
     parser.add_argument("--tray-sha256", required=True, help="trusted build digest for backstage-tray.exe")
+    parser.add_argument("--guard-sha256", required=True, help="trusted build digest for backstage-install-guard.exe")
     parser.add_argument("--stage", required=True, type=Path, help="new staging directory")
     try:
         print(stage(parser.parse_args()))

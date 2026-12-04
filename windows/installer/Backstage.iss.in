@@ -1,14 +1,17 @@
-; Generated staging input. Do not ship this package.
+; Internal app-files qualification package.
 #if LowerCase(GetSHA256OfFile("payload\backstage.exe")) != "@CLI_SHA256@"
   #error CLI payload does not match the pinned SHA-256
 #endif
 #if LowerCase(GetSHA256OfFile("payload\backstage-tray.exe")) != "@TRAY_SHA256@"
   #error Tray payload does not match the pinned SHA-256
 #endif
+#if LowerCase(GetSHA256OfFile("payload\backstage-install-guard.exe")) != "@GUARD_SHA256@"
+  #error Machine guard does not match the pinned SHA-256
+#endif
 
 [Setup]
 AppId={{9C2C288C-AF1D-4D09-9C7F-44409CFDA606}
-AppName=Backstage (staging only)
+AppName=Backstage App Files
 AppVersion=@VERSION@
 VersionInfoVersion=@VERSION@.0
 MinVersion=10.0.26100
@@ -19,19 +22,128 @@ DefaultDirName={commonpf64}\Backstage
 DisableDirPage=yes
 UsePreviousAppDir=no
 OutputDir=output
-OutputBaseFilename=Backstage-staging-@VERSION@-@ARCH@
+OutputBaseFilename=Backstage-app-files-@VERSION@-@ARCH@
 CloseApplications=no
 RestartApplications=no
+SetupLogging=yes
+DisableStartupPrompt=yes
 
 [Files]
+Source: "payload\backstage-install-guard.exe"; Flags: dontcopy
+Source: "payload\backstage-install-guard.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "payload\backstage.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "payload\backstage-tray.exe"; DestDir: "{app}"; Flags: ignoreversion
 
+[Registry]
+Root: HKLM64; Subkey: "Software\Backstage\AppFiles"; ValueType: string; ValueName: "Version"; ValueData: "@VERSION@.0"; Flags: uninsdeletevalue uninsdeletekeyifempty
+
 [Code]
+const
+  AppFilesKey = 'Software\Backstage\AppFiles';
+  GuardName = 'backstage-install-guard.exe';
+  GuardDigest = '@GUARD_SHA256@';
+
+var
+  InstallationPrepared: Boolean;
+
+function FixedAppDir: String;
+begin
+  Result := ExpandConstant('{commonpf64}\Backstage');
+end;
+
+function QualificationSelected: Boolean;
+begin
+  Result := ExpandConstant('{param:APPFILES|0}') = '1';
+end;
+
 function InitializeSetup: Boolean;
 begin
-  Log('Backstage staging package: the machine installer coordinator is required.');
-  if not WizardSilent then
-    MsgBox('This Backstage staging package is for build validation only.', mbError, MB_OK);
+  Result := QualificationSelected;
+  if not Result then
+  begin
+    Log('Backstage product installation is disabled pending backend qualification.');
+    if not WizardSilent then
+      MsgBox('This package qualifies Backstage app-file installation only. Use /APPFILES=1 for that test.', mbError, MB_OK);
+  end;
+end;
+
+function AcquireGuard(const Filename, WorkingDirectory: String): String;
+var
+  ExitCode: Integer;
+begin
+  Result := 'The protected Backstage machine guard could not be started.';
+  if not FileExists(Filename) then
+    Exit;
+  if CompareText(GetSHA256OfFile(Filename), GuardDigest) <> 0 then
+    Exit;
+  if not Exec(Filename, 'acquire', WorkingDirectory, SW_HIDE, ewWaitUntilTerminated, ExitCode) then
+    Exit;
+  Log(Format('Backstage machine guard returned %d.', [ExitCode]));
+  case ExitCode of
+    0: Result := '';
+    20: Result := 'Backstage is in use. Close it in every signed-in session before retrying.';
+    23: Result := 'Another Backstage setup operation is running.';
+  else
+    Result := 'The Backstage machine guard refused the operation. See its setup log.';
+  end;
+end;
+
+function CheckExistingInstallation: String;
+var
+  InstalledText: String;
+  InstalledVersion, PackageVersion: Int64;
+begin
+  Result := '';
+  if not RegValueExists(HKLM64, AppFilesKey, 'Version') then
+  begin
+    if FileExists(FixedAppDir + '\backstage.exe') or
+       FileExists(FixedAppDir + '\backstage-tray.exe') or
+       FileExists(FixedAppDir + '\' + GuardName) then
+      Result := 'The install directory already contains Backstage files of unknown ownership.';
+    Exit;
+  end;
+  if not RegQueryStringValue(HKLM64, AppFilesKey, 'Version', InstalledText) or
+     not StrToVersion(InstalledText, InstalledVersion) or
+     not StrToVersion('@VERSION@.0', PackageVersion) then
+    Result := 'The installed Backstage app-file version is invalid.'
+  else if ComparePackedVersion(PackageVersion, InstalledVersion) < 0 then
+    Result := 'An earlier package cannot replace a newer Backstage installation.';
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  TempDir: String;
+begin
+  Result := 'Backstage needs the native Program Files install directory.';
+  if CompareText(WizardDirValue, FixedAppDir) <> 0 then
+    Exit;
+  if not InstallationPrepared then
+  begin
+    TempDir := ExpandConstant('{tmp}');
+    ExtractTemporaryFile(GuardName);
+    Result := AcquireGuard(TempDir + '\' + GuardName, TempDir);
+    if Result <> '' then
+      Exit;
+    InstallationPrepared := True;
+  end;
+  Result := CheckExistingInstallation;
+end;
+
+function InitializeUninstall: Boolean;
+var
+  Failure: String;
+begin
   Result := False;
+  if CompareText(ExpandConstant('{app}'), FixedAppDir) <> 0 then
+    Failure := 'Backstage needs the native Program Files install directory.'
+  else
+    Failure := AcquireGuard(FixedAppDir + '\' + GuardName, FixedAppDir);
+  if Failure <> '' then
+  begin
+    Log(Failure);
+    if not UninstallSilent then
+      MsgBox(Failure, mbError, MB_OK);
+    Exit;
+  end;
+  Result := True;
 end;
