@@ -37,13 +37,17 @@ mod native {
     use backstage_guard::{Guard, GuardDecision, PauseReason};
     use windows_sys::{
         Win32::{
-            Foundation::HWND,
+            Foundation::{HWND, POINT, RECT},
+            Graphics::Gdi::{COLOR_WINDOW, ClientToScreen},
+            System::LibraryLoader::GetModuleHandleW,
             UI::{
                 Input::KeyboardAndMouse::{GetFocus, SetFocus},
                 WindowsAndMessaging::{
-                    CW_USEDEFAULT, CreateWindowExW, DestroyWindow, DispatchMessageW,
-                    GetForegroundWindow, IsWindow, MSG, PM_REMOVE, PeekMessageW, SW_SHOWNOACTIVATE,
-                    ShowWindow, WS_BORDER, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+                    CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow,
+                    DispatchMessageW, GetClientRect, GetForegroundWindow, IDC_ARROW, IsWindow,
+                    LoadCursorW, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SW_SHOWNOACTIVATE,
+                    ShowWindow, WNDCLASSW, WS_BORDER, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+                    WindowFromPoint,
                 },
             },
         },
@@ -75,6 +79,25 @@ mod native {
 
     fn wait_for_selection(hwnd: HWND) -> Result<(), &'static str> {
         unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+        let mut client = RECT::default();
+        if unsafe { GetClientRect(hwnd, &mut client) } != 0
+            && client.right > 10
+            && client.bottom > 10
+        {
+            // This strip is inside the window and left of both edit controls.
+            let mut point = POINT {
+                x: 10,
+                y: client.bottom / 2,
+            };
+            if unsafe { ClientToScreen(hwnd, &mut point) } != 0
+                && unsafe { WindowFromPoint(point) } == hwnd
+            {
+                println!(
+                    "Focus drift hit test: owned client at {},{}",
+                    point.x, point.y
+                );
+            }
+        }
         println!("Focus drift ready: select this test window within 30 seconds");
         let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
@@ -96,6 +119,22 @@ mod native {
     }
 
     pub fn run(interactive: bool) -> Result<(), &'static str> {
+        let class_name = w!("BackstageGuardFocusDriftFixture");
+        let instance = unsafe { GetModuleHandleW(null_mut()) };
+        if instance.is_null() {
+            return Err("could not identify the fixture module");
+        }
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(DefWindowProcW),
+            hInstance: instance,
+            hCursor: unsafe { LoadCursorW(null_mut(), IDC_ARROW) },
+            hbrBackground: (COLOR_WINDOW + 1) as usize as _,
+            lpszClassName: class_name,
+            ..WNDCLASSW::default()
+        };
+        if unsafe { RegisterClassW(&class) } == 0 {
+            return Err("could not register the fixture window class");
+        }
         let (title, style) = if interactive {
             (
                 w!("Select this test window to check focus"),
@@ -111,7 +150,7 @@ mod native {
         let hwnd = unsafe {
             CreateWindowExW(
                 0,
-                w!("STATIC"),
+                class_name,
                 title,
                 style,
                 CW_USEDEFAULT,
@@ -120,7 +159,7 @@ mod native {
                 160,
                 null_mut(),
                 null_mut(),
-                null_mut(),
+                instance,
                 null_mut(),
             )
         };
