@@ -253,13 +253,16 @@ pub fn run(arguments: Vec<OsString>) -> Result<u8> {
             trial.launched(control.0, history)?;
             let window = input::trace("fixture-window-discovery", control.0, || {
                 // Check the prelaunch foreground watch while waiting, including if no window appears.
-                desktop::wait(Duration::from_secs(12), || {
+                let discovered = desktop::wait(Duration::from_secs(12), || {
                     if let Some(watch) = &cold_watch {
                         watch.unchanged()?;
                     }
                     fixture.find_window(true)
-                })?
-                .context("expected fixture window did not appear in the launched process")
+                })?;
+                if delegate && discovered.is_none() {
+                    fixture.report_window_discovery()?;
+                }
+                discovered.context("expected fixture window did not appear in the launched process")
             })?;
             input::phase("fixture-window-ready", window)?;
             if let Some(permit) = warm_permit {

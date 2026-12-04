@@ -326,6 +326,39 @@ impl Fixture {
         };
         Ok((!found.window.is_invalid()).then_some(found.window))
     }
+
+    pub fn report_window_discovery(&self) -> Result<()> {
+        let mut inventory = (self.pid, Vec::<Value>::new());
+        unsafe {
+            EnumWindows(
+                Some(collect_fixture_windows),
+                LPARAM((&mut inventory as *mut (u32, Vec<Value>)).expose_provenance() as isize),
+            )?
+        };
+        emit(json!({
+            "event": "fixture-window-discovery-diagnostic",
+            "fixturePid": self.pid, "fixtureBirth100ns": self.birth_time()?,
+            "expectedTitle": self.title, "windows": inventory.1
+        }))
+    }
+}
+
+unsafe extern "system" fn collect_fixture_windows(
+    window: HWND,
+    argument: LPARAM,
+) -> windows::core::BOOL {
+    let (pid, windows) = unsafe { &mut *(argument.0 as *mut (u32, Vec<Value>)) };
+    if window_pid(window) == *pid && windows.len() < 16 {
+        let mut class = [0u16; 128];
+        let length = unsafe { GetClassNameW(window, &mut class) }.max(0) as usize;
+        windows.push(json!({
+            "hwnd": window.0.addr(),
+            "visible": unsafe { IsWindowVisible(window) }.as_bool(),
+            "title": window_title(window),
+            "class": String::from_utf16_lossy(&class[..length])
+        }));
+    }
+    true.into()
 }
 
 struct WindowSearch<'a> {
