@@ -1,5 +1,7 @@
 use std::ffi::OsStr;
 
+pub const UNINSTALL_RECEIPT_INCOMPLETE: u8 = 27;
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
     Install {
@@ -85,6 +87,17 @@ pub fn installation_exit(process_exit: u32, log: &[u8], machine_path: bool) -> u
 }
 
 pub fn uninstallation_exit(process_exit: u32, log: &[u8]) -> u8 {
+    let footer = log
+        .strip_suffix(b"\n")
+        .and_then(|body| body.rsplit(|byte| *byte == b'\n').next())
+        .and_then(|line| log_message(line.strip_suffix(b"\r").unwrap_or(line)));
+    if footer != Some(b"Log closed.") {
+        return if process_exit == 0 {
+            UNINSTALL_RECEIPT_INCOMPLETE
+        } else {
+            1
+        };
+    }
     operation_exit(process_exit, log, b"BACKSTAGE_UNINSTALL_APPLIED", false)
 }
 
@@ -225,14 +238,27 @@ mod tests {
     fn uninstall_accepts_only_its_own_single_complete_receipt() {
         let guard = "BACKSTAGE_SETUP_RESULT 0";
         let applied = "BACKSTAGE_UNINSTALL_APPLIED";
-        assert_eq!(uninstallation_exit(0, &setup_log(&[guard, applied])), 0);
-        for markers in [
+        let closed = "Log closed.";
+        assert_eq!(
+            uninstallation_exit(0, &setup_log(&[guard, applied, closed])),
+            0
+        );
+        assert_eq!(
+            uninstallation_exit(0, &setup_log(&[guard, applied])),
+            UNINSTALL_RECEIPT_INCOMPLETE
+        );
+        assert_eq!(
+            uninstallation_exit(0, &setup_log(&[guard, applied, closed, "Still running"])),
+            UNINSTALL_RECEIPT_INCOMPLETE
+        );
+        for mut markers in [
             vec![applied],
             vec![guard, "BACKSTAGE_SETUP_APPLIED"],
             vec![guard, applied, applied],
             vec![applied, guard, applied],
             vec![guard, "BACKSTAGE_UNINSTALL_INCOMPLETE PATH", applied],
         ] {
+            markers.push(closed);
             assert_eq!(uninstallation_exit(0, &setup_log(&markers)), 1);
         }
         assert_eq!(

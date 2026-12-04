@@ -34,11 +34,19 @@ session and checks its exit. The CLI refuses an elevated session and checks
 for an idle Backstage home before changing that user's integrations. Then
 run the same outer executable with `--uninstall-app-files` and optionally
 `/VERYSILENT`. The elevated coordinator invokes the registered protected
-uninstaller, waits for its exit and completion marker, and runs the bundled
-guard to retire empty machine state. Exit 26 means machine state cleanup
+uninstaller, waits for the launcher to exit, and verifies the completion
+marker in the closed log from Inno's temporary second phase. Close any
+uninstall dialogs while waiting. Windows sharing conflicts on the log are
+retried for up to two minutes. The coordinator then runs the bundled
+guard to retire empty machine state. Exit 27 means the closed receipt
+could not be verified. Backstage keeps the protected scratch directory in
+that case. Exit 26 means machine state cleanup
 could not be confirmed. Rerun the uninstall command to retry cleanup after
 the native uninstall registration is gone. Profile cleanup and machine
 uninstall are separate qualification operations.
+
+The machine guard and scratch cleanup retry temporary contention for up to
+ten seconds each. Missing or contradictory receipt markers fail verification.
 
 The outer qualifies app-file install, repair and upgrade. The developer
 preview depends on backend, driver, child-session and native lifecycle evidence.

@@ -1,5 +1,6 @@
 use crate::protocol::{
-    Action, action, installation_exit, uninstall_diagnostic, uninstallation_exit,
+    Action, UNINSTALL_RECEIPT_INCOMPLETE, action, installation_exit, uninstall_diagnostic,
+    uninstallation_exit,
 };
 use backstage_win::{
     InstalledMachine, MINIMUM_WINDOWS_BUILD, create_setup_directory, known_folder,
@@ -18,13 +19,15 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, ExitStatus},
     ptr::{null, null_mut},
+    thread,
+    time::{Duration, Instant},
 };
 use windows_sys::{
     Wdk::System::SystemServices::RtlGetVersion,
     Win32::{
         Foundation::{
-            CloseHandle, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE,
-            WAIT_OBJECT_0,
+            CloseHandle, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_LOCK_VIOLATION,
+            ERROR_SHARING_VIOLATION, ERROR_SUCCESS, HANDLE, WAIT_OBJECT_0,
         },
         Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
         Storage::FileSystem::{
@@ -61,6 +64,9 @@ const SILENT: &str = "/VERYSILENT";
 const MACHINE_PATH: &str = "/MACHINEPATH=1";
 const SCRATCH_CLEANUP_FAILED: u8 = 25;
 const MACHINE_PRUNE_FAILED: u8 = 26;
+const UNINSTALL_RECEIPT_WAIT: Duration = Duration::from_secs(120);
+const CLEANUP_RETRY_WAIT: Duration = Duration::from_secs(10);
+const RETRY_INTERVAL: Duration = Duration::from_millis(100);
 const APP_FILES_UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{9C2C288C-AF1D-4D09-9C7F-44409CFDA606}_is1";
 
 fn wide(value: &OsStr) -> Vec<u16> {
@@ -167,6 +173,7 @@ pub fn run() -> u8 {
         Ok(24) => (24, "Backstage applied the app files. Run setup again with /MACHINEPATH=1 to finish machine PATH registration.".into()),
         Ok(SCRATCH_CLEANUP_FAILED) => (SCRATCH_CLEANUP_FAILED, "Backstage Setup could not remove its protected temporary files. See the elevated setup diagnostic before retrying.".into()),
         Ok(MACHINE_PRUNE_FAILED) => (MACHINE_PRUNE_FAILED, "Backstage could not confirm that protected machine state was removed. Retry --uninstall-app-files.".into()),
+        Ok(UNINSTALL_RECEIPT_INCOMPLETE) => (UNINSTALL_RECEIPT_INCOMPLETE, "Backstage could not confirm that the native uninstaller finished writing its protected receipt.".into()),
         Ok(_) => (1, "Backstage Setup did not confirm that the operation completed.".into()),
         Err(error) if error.raw_os_error() == Some(ERROR_CANCELLED as i32) => return 2,
         Err(error) => (1, error.to_string()),
@@ -315,7 +322,7 @@ fn elevate(parameters: &str) -> io::Result<u8> {
         return Err(io::Error::last_os_error());
     }
     Ok(match exit {
-        0 | 20 | 22 | 23 | 24 | 25 | 26 => exit as u8,
+        0 | 20 | 22 | 23 | 24 | 25 | 26 | 27 => exit as u8,
         _ => 1,
     })
 }
@@ -346,7 +353,18 @@ impl Scratch {
 fn with_scratch(operation: impl FnOnce(&Path) -> io::Result<u8>) -> io::Result<u8> {
     let scratch = Scratch::create()?;
     let result = operation(&scratch.0);
-    if let Err(error) = fs::remove_dir_all(&scratch.0) {
+    if matches!(result, Ok(UNINSTALL_RECEIPT_INCOMPLETE)) {
+        eprintln!(
+            "Backstage kept the protected uninstall evidence in {}.",
+            scratch.0.display()
+        );
+        return result;
+    }
+    if let Err(error) = retry_while(
+        CLEANUP_RETRY_WAIT,
+        || fs::remove_dir_all(&scratch.0),
+        |result| result.as_ref().is_err_and(is_share_conflict),
+    ) {
         eprintln!(
             "Setup result {result:?}. Could not remove protected directory {}: {error}",
             scratch.0.display()
@@ -354,6 +372,28 @@ fn with_scratch(operation: impl FnOnce(&Path) -> io::Result<u8>) -> io::Result<u
         return Ok(SCRATCH_CLEANUP_FAILED);
     }
     result
+}
+
+fn is_share_conflict(error: &io::Error) -> bool {
+    error.raw_os_error().is_some_and(|code| {
+        code == ERROR_SHARING_VIOLATION as i32 || code == ERROR_LOCK_VIOLATION as i32
+    })
+}
+
+fn retry_while<T>(
+    timeout: Duration,
+    mut operation: impl FnMut() -> T,
+    retry: impl Fn(&T) -> bool,
+) -> T {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let result = operation();
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !retry(&result) || remaining.is_zero() {
+            return result;
+        }
+        thread::sleep(remaining.min(RETRY_INTERVAL));
+    }
 }
 
 fn install(scratch: &Path, silent: bool, machine_path: bool) -> io::Result<u8> {
@@ -417,20 +457,55 @@ fn inno_command(
 }
 
 fn read_receipt(log: &Path, status: ExitStatus) -> io::Result<Vec<u8>> {
-    let mut contents = Vec::new();
     match File::open(log) {
-        Ok(file) => {
-            file.take(LOG_LIMIT + 1).read_to_end(&mut contents)?;
-            if contents.len() as u64 > LOG_LIMIT {
-                return Err(io::Error::other(
-                    "Backstage Setup produced an oversized log.",
-                ));
-            }
+        Ok(file) => read_bounded_log(file),
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !status.success() => {
+            Ok(Vec::new())
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound && !status.success() => {}
-        Err(error) => return Err(error),
+        Err(error) => Err(error),
+    }
+}
+
+fn read_bounded_log(file: File) -> io::Result<Vec<u8>> {
+    let mut contents = Vec::new();
+    file.take(LOG_LIMIT + 1).read_to_end(&mut contents)?;
+    if contents.len() as u64 > LOG_LIMIT {
+        return Err(io::Error::other(
+            "Backstage Setup produced an oversized log.",
+        ));
     }
     Ok(contents)
+}
+
+fn read_closed_uninstall_log(log: &Path) -> io::Result<Vec<u8>> {
+    // Inno releases its installed launcher before its temporary second phase
+    // writes the completion marker. An exclusive open waits out the writer in
+    // this operation's private scratch directory before examining the footer.
+    let result = retry_while(
+        UNINSTALL_RECEIPT_WAIT,
+        || {
+            OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(log)
+        },
+        |result| result.as_ref().is_err_and(is_share_conflict),
+    );
+    match result {
+        Ok(file) => {
+            let metadata = file.metadata()?;
+            if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            {
+                return Err(io::Error::other(
+                    "Backstage uninstall receipt is not a regular file.",
+                ));
+            }
+            read_bounded_log(file)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
 }
 
 fn registered_uninstaller(executable: &Path) -> io::Result<bool> {
@@ -490,7 +565,13 @@ fn uninstall(scratch: &Path, silent: bool) -> io::Result<u8> {
     // Inno must be able to delete its own installation after it has started.
     drop(locks);
     let status = child.wait()?;
-    let contents = read_receipt(&log, status)?;
+    let contents = match read_closed_uninstall_log(&log) {
+        Ok(contents) => contents,
+        Err(error) => {
+            eprintln!("Could not read the native uninstaller's completed protected log: {error}");
+            return Ok(UNINSTALL_RECEIPT_INCOMPLETE);
+        }
+    };
     let exit = uninstallation_exit(status.code().unwrap_or(1) as u32, &contents);
     if exit != 0 {
         if exit == 1 {
@@ -517,9 +598,17 @@ fn finish_uninstall(guard: &Path, scratch: &Path, installed: &Path) -> io::Resul
 }
 
 fn prune_machine(guard: &Path, scratch: &Path, installed: &Path) -> io::Result<()> {
-    let status = protected_command(guard, scratch)?
-        .arg("prune-empty-install")
-        .status()?;
+    let mut command = protected_command(guard, scratch)?;
+    command.arg("prune-empty-install");
+    let status = retry_while(
+        CLEANUP_RETRY_WAIT,
+        || command.status(),
+        |result| {
+            result
+                .as_ref()
+                .is_ok_and(|status| matches!(status.code(), Some(20 | 23)))
+        },
+    )?;
     if !status.success() {
         return Err(io::Error::other(format!("machine guard returned {status}")));
     }
