@@ -6,6 +6,7 @@ mod guest_adapter;
 #[path = "../../src/mac_address.rs"]
 mod mac_address;
 mod process_capture;
+mod product_guard;
 mod recording_trace;
 mod render_tap;
 mod sessions;
@@ -510,7 +511,8 @@ fn measure(
 }
 
 fn run(mode: &str, endpoint: &str, output: PathBuf) -> Result<()> {
-    let tap = mode == "race-causal-tap";
+    let product = mode == "guard-causal-tap";
+    let tap = product || mode == "race-causal-tap";
     let causal = tap
         || matches!(
             mode,
@@ -548,6 +550,9 @@ fn run(mode: &str, endpoint: &str, output: PathBuf) -> Result<()> {
         fixture_command.arg("--e11-audio");
     }
     let mut fixture = OwnedChild(fixture_command.spawn()?);
+    let job = product
+        .then(|| product_guard::FixtureJob::own(&fixture.0).map(std::sync::Arc::new))
+        .transpose()?;
     let pid = fixture.0.id();
     let _ = fixture_window(pid)?;
     let qpc_frequency = sessions::qpc_frequency()?;
@@ -576,6 +581,84 @@ fn run(mode: &str, endpoint: &str, output: PathBuf) -> Result<()> {
     )?;
     let approved = first.prepare(qpc_frequency)?;
     sessions.require_sole_endpoint(endpoint)?;
+    if let Some(job) = job {
+        let mut guard =
+            product_guard::Guard::start(job.clone(), &output.join("product-mute-journal.json"))?;
+        let tone = play(pid, &first.name, qpc_frequency, approved)?;
+        let evidence = (|| -> Result<_> {
+            let notice = notices.receiver.recv_timeout(Duration::from_secs(2))?;
+            let session = sessions.await_owned(pid)?;
+            if notice.endpoint_index != session.index
+                || notice.instance.is_empty()
+                || notice.instance != session.instance
+            {
+                return Err("product trial did not observe the exact fixture session".into());
+            }
+            let bracket = guard.observe(&session);
+            Ok((notice, session, bracket))
+        })();
+        let interval = tone.finish()?;
+        let dispatch = interval.dispatch_qpc;
+        let completed = interval.completed_qpc;
+        let detections = first.finish(dispatch, completed, qpc_frequency);
+        let restored = guard.finish();
+        let (notice, session, bracket) = evidence?;
+        let bracket = bracket?;
+        if notice.tick < dispatch || bracket[1] < dispatch {
+            return Err(
+                "product notification or guard completion preceded fixture dispatch".into(),
+            );
+        }
+        emit(
+            json!({"event":"product_guard_timing","notification_qpc":notice.tick,
+            "guard_qpc":bracket,"command_qpc":dispatch,"completed_qpc":completed,
+            "guard_completed_before_playback_return":bracket[1] < completed}),
+        )?;
+        render_tap::report(
+            &tap_path,
+            dispatch,
+            completed,
+            bracket,
+            qpc_frequency,
+            "product_guard_pass",
+        )?;
+        let restored = restored?;
+        sessions.assert_same_session(&session)?;
+        if restored.restored != 1
+            || restored.pending != 0
+            || restored.changed != 0
+            || session.muted()?
+        {
+            return Err("product restore did not return the exact live session to unmuted".into());
+        }
+        emit(json!({"event":"product_guard_restore_readback","mute":false}))?;
+        // A second playback on the restored fixture establishes the detector's
+        // positive control even when the first endpoint witness was refused.
+        let mut control =
+            Recording::start(&recorder, &output.join("restored.jsonl"), endpoint, true)?;
+        let approved = control.prepare(qpc_frequency)?;
+        sessions.require_sole_endpoint(endpoint)?;
+        let played = play(pid, &control.name, qpc_frequency, approved)?.finish()?;
+        let control_windows =
+            control.finish(played.dispatch_qpc, played.completed_qpc, qpc_frequency)?;
+        sessions.assert_same_session(&session)?;
+        if !matches!(control_windows.as_slice(), [count] if *count >= 3) {
+            return Err(
+                "restored product fixture did not produce a positive endpoint control".into(),
+            );
+        }
+        if notices.receiver.try_recv().is_ok() {
+            return Err("product fixture opened an additional audio session".into());
+        }
+        let detections = detections?;
+        emit(
+            json!({"event":"product_guard_endpoint","first_tone_windows":detections,
+            "restored_tone_windows":control_windows}),
+        )?;
+        sessions.require_sole_endpoint(endpoint)?;
+        fixture.stop()?;
+        return emit(json!({"event":"done","fixture_exited":true}));
+    }
     let tone = play(pid, &first.name, qpc_frequency, approved)?;
     let notice = notices.receiver.recv_timeout(Duration::from_secs(2))?;
     let endpoint_index = notice.endpoint_index;
@@ -633,7 +716,16 @@ fn run(mode: &str, endpoint: &str, output: PathBuf) -> Result<()> {
     // streams. Keep their outcomes distinct if endpoint coverage is refused.
     let tap_result = mute_bracket
         .filter(|_| tap)
-        .map(|mute| render_tap::report(&tap_path, command_qpc, completed_qpc, mute, qpc_frequency))
+        .map(|mute| {
+            render_tap::report(
+                &tap_path,
+                command_qpc,
+                completed_qpc,
+                mute,
+                qpc_frequency,
+                "direct_mute_call",
+            )
+        })
         .transpose();
     if let Err(error) = &tap_result {
         emit(json!({"event":"experimental_fixture_render_tap_failed","error":error.to_string()}))?;
@@ -749,14 +841,14 @@ fn main() -> Result<()> {
             emit(json!({"event":"inventory","active_render_endpoints":sessions.endpoint_ids().collect::<Vec<_>>()}))
         }
         [mode, name, guid, mac, endpoint, output]
-            if mode == "levels" || mode == "race" || mode == "levels-causal" || mode == "race-causal" || mode == "levels-causal-process" || mode == "race-causal-tap" => {
+            if mode == "levels" || mode == "race" || mode == "levels-causal" || mode == "race-causal" || mode == "levels-causal-process" || mode == "race-causal-tap" || mode == "guard-causal-tap" => {
             require_test_desktop()?;
             verify_pins(name, guid, mac)?;
             let approved = endpoint.to_str().ok_or("invalid approved endpoint identifier")?;
             let mode = mode.to_str().ok_or("invalid E11 mode")?;
             run(mode, approved, output.into())
         }
-        _ => Err("usage: backstage-e11-audio-probe inventory GUEST MACHINE_GUID MAC\n       backstage-e11-audio-probe (levels|race|levels-causal|race-causal|levels-causal-process|race-causal-tap) GUEST MACHINE_GUID MAC APPROVED_ENDPOINT NEW_OUTPUT_DIRECTORY".into()),
+        _ => Err("usage: backstage-e11-audio-probe inventory GUEST MACHINE_GUID MAC\n       backstage-e11-audio-probe (levels|race|levels-causal|race-causal|levels-causal-process|race-causal-tap|guard-causal-tap) GUEST MACHINE_GUID MAC APPROVED_ENDPOINT NEW_OUTPUT_DIRECTORY".into()),
     }
 }
 

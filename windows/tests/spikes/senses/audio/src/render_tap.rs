@@ -133,6 +133,7 @@ pub fn report(
     completed: i64,
     mute: [i64; 2],
     frequency: i64,
+    mute_source: &str,
 ) -> Result<()> {
     if fs::metadata(path)?.len() > 256 * 1024 {
         return Err("fixture render tap evidence exceeded its size bound".into());
@@ -215,7 +216,8 @@ pub fn report(
     emit(
         json!({"event":"experimental_fixture_render_tap","frames_submitted":frames_submitted,
         "sample_rate":rate,"first_nonzero_frame":0,"render_buffer_peak":maximum,
-        "mute_qpc":mute[1],"mute_call_qpc":mute,"unusable_clock_observations":clock.unusable,
+        "mute_qpc":mute[1],"mute_qpc_bracket":mute,"mute_qpc_source":mute_source,
+        "unusable_clock_observations":clock.unusable,
         "first_render_to_mute_ms_bounds":interval}),
     )
 }

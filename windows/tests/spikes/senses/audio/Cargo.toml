@@ -8,6 +8,8 @@ publish = false
 
 [dependencies]
 anyhow = "1"
+backstage-audio = { path = "../../../../crates/backstage-audio" }
+backstage-launch = { path = "../../../../crates/backstage-launch" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 windows = { version = "0.62.2", features = [
@@ -17,6 +19,7 @@ windows = { version = "0.62.2", features = [
     "Win32_Security",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
     "Win32_System_Ole",
     "Win32_System_Performance",
     "Win32_System_Registry",
