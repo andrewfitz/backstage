@@ -90,6 +90,30 @@
       "independentCursorEvents": 0,
       "scopedTasksRemaining": 0,
       "scopedProcessesRemaining": 0
+    },
+    {
+      "profile": "flutter",
+      "runtime": "Flutter 3.50.1 debug, Dart 3.14.0, desktop_multi_window 0.3.1",
+      "fixtureRevision": "0c974eb041923bf6d59ca2fbf3c52c3ed54f78f1",
+      "fixtureArchiveSha256": "acb6f2a8db87a6d4e8dcbeeab919d3f1cd38089b253c91cf70f196f0be37b919",
+      "operation": "uia-invoke",
+      "foregroundDelegation": "verified",
+      "inputOutcome": "read-only",
+      "outerIncrementPresent": false,
+      "childWindowClass": "FLUTTERVIEW",
+      "childUiaRootMatchedNativeWindow": true,
+      "childIncrementPresent": false,
+      "childFreshCounterPresent": false,
+      "childMsaaObjectId": "OBJID_CLIENT",
+      "childMsaaNodesVisited": 1,
+      "childMsaaIncrementMatches": 0,
+      "childMsaaFreshCounterMatches": 0,
+      "inputSubmitted": false,
+      "workerSchedulerResult": 0,
+      "independentForegroundEvents": 0,
+      "independentCursorEvents": 0,
+      "scopedTasksRemaining": 0,
+      "scopedProcessesRemaining": 0
     }
   ]
 }
