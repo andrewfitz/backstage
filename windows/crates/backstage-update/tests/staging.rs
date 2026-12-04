@@ -1,0 +1,297 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use ed25519_dalek::{Signer, SigningKey};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+
+const VERSION: &str = "65535.65535.65535";
+
+struct Bundle {
+    root: TempDir,
+    key: SigningKey,
+    manifest: Value,
+}
+
+impl Bundle {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let key = ephemeral_key();
+        fs::write(
+            root.path().join("trusted-key.pub"),
+            STANDARD.encode(key.verifying_key().as_bytes()),
+        )
+        .unwrap();
+        let mut installers = Vec::new();
+        for architecture in ["x64", "arm64"] {
+            let bytes = executable(architecture);
+            fs::write(
+                root.path()
+                    .join(format!("Backstage-{VERSION}-{architecture}.exe")),
+                &bytes,
+            )
+            .unwrap();
+            installers.push(json!({
+                "architecture": architecture,
+                "size": bytes.len(),
+                "sha256": digest(&bytes),
+                "ed_signature": STANDARD.encode(key.sign(&bytes).to_bytes()),
+            }));
+        }
+        fs::create_dir(root.path().join("stage")).unwrap();
+        let bundle = Self {
+            root,
+            key,
+            manifest: json!({"schema": 1, "version": VERSION, "installers": installers}),
+        };
+        bundle.sign_manifest();
+        bundle
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.root.path().join(name)
+    }
+
+    fn installer_name(&self) -> String {
+        format!("Backstage-{VERSION}-{}.exe", architecture())
+    }
+
+    fn entry(&mut self) -> &mut Value {
+        self.manifest["installers"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|entry| entry["architecture"] == architecture())
+            .unwrap()
+    }
+
+    fn sign_manifest(&self) {
+        let bytes = serde_json::to_vec(&self.manifest).unwrap();
+        fs::write(self.path("manifest.json"), &bytes).unwrap();
+        fs::write(
+            self.path("manifest.json.sig"),
+            STANDARD.encode(self.key.sign(&bytes).to_bytes()),
+        )
+        .unwrap();
+    }
+
+    fn run(&self) -> Output {
+        self.run_for(architecture())
+    }
+
+    fn run_for(&self, _architecture: &str) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_backstage-update"));
+        command
+            .arg(self.path("trusted-key.pub"))
+            .arg(self.root.path())
+            .arg(self.path("stage"));
+        #[cfg(not(windows))]
+        command.arg(_architecture);
+        command.output().unwrap()
+    }
+
+    fn refused(&self, reason: &str) {
+        let result = self.run();
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success(), "{error}");
+        assert!(error.contains(reason), "{error}");
+        assert_eq!(fs::read_dir(self.path("stage")).unwrap().count(), 0);
+    }
+}
+
+fn ephemeral_key() -> SigningKey {
+    let mut seed = [0; 32];
+    getrandom::fill(&mut seed).unwrap();
+    SigningKey::from_bytes(&seed)
+}
+
+#[cfg(windows)]
+fn architecture() -> &'static str {
+    use windows_sys::Win32::System::{
+        SystemInformation::{IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64},
+        Threading::{GetCurrentProcess, IsWow64Process2},
+    };
+
+    let mut process_machine = 0;
+    let mut native_machine = 0;
+    assert_ne!(
+        unsafe {
+            IsWow64Process2(
+                GetCurrentProcess(),
+                &mut process_machine,
+                &mut native_machine,
+            )
+        },
+        0,
+    );
+    match native_machine {
+        IMAGE_FILE_MACHINE_AMD64 => "x64",
+        IMAGE_FILE_MACHINE_ARM64 => "arm64",
+        _ => panic!("unsupported native Windows architecture"),
+    }
+}
+
+#[cfg(not(windows))]
+fn architecture() -> &'static str {
+    if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "x64"
+    }
+}
+
+// Enough of the PE headers to exercise architecture validation. This cannot run.
+fn executable(architecture: &str) -> Vec<u8> {
+    let machine: u16 = if architecture == "x64" {
+        0x8664
+    } else {
+        0xaa64
+    };
+    let mut data = vec![0; 200];
+    data[..2].copy_from_slice(b"MZ");
+    data[0x3c..0x40].copy_from_slice(&64_u32.to_le_bytes());
+    data[64..68].copy_from_slice(b"PE\0\0");
+    data[68..70].copy_from_slice(&machine.to_le_bytes());
+    data[84..86].copy_from_slice(&112_u16.to_le_bytes());
+    data[86..88].copy_from_slice(&2_u16.to_le_bytes());
+    data[88..90].copy_from_slice(&0x020b_u16.to_le_bytes());
+    data
+}
+
+fn digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+#[test]
+fn selects_native_entry_and_stages_exact_bytes_without_replacing_files() {
+    #[cfg(windows)]
+    let architectures = [architecture()];
+    #[cfg(not(windows))]
+    let architectures = ["x64", "arm64"];
+
+    for architecture in architectures {
+        let bundle = Bundle::new();
+        let installer = format!("Backstage-{VERSION}-{architecture}.exe");
+        let result = bundle.run_for(architecture);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+        let staged = Path::new(report["path"].as_str().unwrap());
+        let source = fs::read(bundle.path(&installer)).unwrap();
+        assert_eq!(staged.file_name().unwrap(), installer.as_str());
+        assert_eq!(report["architecture"], architecture);
+        assert_eq!(report["version"], VERSION);
+        assert_eq!(report["sha256"], digest(&source));
+        assert_eq!(fs::read(staged).unwrap(), source);
+
+        fs::write(staged, b"existing file").unwrap();
+        assert!(!bundle.run_for(architecture).status.success());
+        assert_eq!(fs::read(staged).unwrap(), b"existing file");
+        assert_eq!(fs::read_dir(bundle.path("stage")).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn verifies_exact_manifest_bytes_and_refuses_wrong_trust_root() {
+    let bundle = Bundle::new();
+    let mut bytes = fs::read(bundle.path("manifest.json")).unwrap();
+    bytes.push(b'\n');
+    fs::write(bundle.path("manifest.json"), bytes).unwrap();
+    bundle.refused("manifest signature is invalid");
+
+    bundle.sign_manifest();
+    let mut signature = STANDARD
+        .decode(fs::read(bundle.path("manifest.json.sig")).unwrap())
+        .unwrap();
+    signature[0] ^= 1;
+    fs::write(bundle.path("manifest.json.sig"), STANDARD.encode(signature)).unwrap();
+    bundle.refused("manifest signature is invalid");
+
+    bundle.sign_manifest();
+    fs::write(
+        bundle.path("trusted-key.pub"),
+        STANDARD.encode(ephemeral_key().verifying_key().as_bytes()),
+    )
+    .unwrap();
+    bundle.refused("manifest signature is invalid");
+}
+
+#[test]
+fn refuses_downgrades_same_version_and_noncanonical_versions() {
+    let mut bundle = Bundle::new();
+    for version in ["0.0.0", env!("CARGO_PKG_VERSION")] {
+        bundle.manifest["version"] = json!(version);
+        bundle.sign_manifest();
+        bundle.refused("must be newer");
+    }
+    bundle.manifest["version"] = json!("01.0.0");
+    bundle.sign_manifest();
+    bundle.refused("canonical decimal components");
+}
+
+#[test]
+fn refuses_missing_duplicate_or_mismatched_architecture() {
+    let mut bundle = Bundle::new();
+    let mut duplicate = bundle.manifest.clone();
+    let entry = bundle.entry().clone();
+    duplicate["installers"].as_array_mut().unwrap().push(entry);
+    let original = std::mem::replace(&mut bundle.manifest, duplicate);
+    bundle.sign_manifest();
+    bundle.refused("duplicate architecture entries");
+
+    bundle.manifest = original.clone();
+    bundle.manifest["installers"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|entry| entry["architecture"] != architecture());
+    bundle.sign_manifest();
+    bundle.refused("no installer for this architecture");
+
+    bundle.manifest = original;
+    let other = if architecture() == "x64" {
+        "arm64"
+    } else {
+        "x64"
+    };
+    let wrong = executable(other);
+    fs::write(bundle.path(&bundle.installer_name()), &wrong).unwrap();
+    let signature = STANDARD.encode(bundle.key.sign(&wrong).to_bytes());
+    let entry = bundle.entry();
+    entry["sha256"] = json!(digest(&wrong));
+    entry["ed_signature"] = json!(signature);
+    bundle.sign_manifest();
+    bundle.refused("PE architecture does not match");
+}
+
+#[test]
+fn refuses_installer_length_hash_and_signature_mismatch() {
+    let mut bundle = Bundle::new();
+    let installer = bundle.path(&bundle.installer_name());
+    let bytes = fs::read(&installer).unwrap();
+    fs::write(&installer, &bytes[..bytes.len() - 1]).unwrap();
+    bundle.refused("size does not match the manifest");
+    let mut oversized = bytes.clone();
+    oversized.push(0);
+    fs::write(&installer, oversized).unwrap();
+    bundle.refused("exceeds its size limit");
+    let mut tampered = bytes.clone();
+    tampered[100] ^= 1;
+    fs::write(&installer, tampered).unwrap();
+    bundle.refused("SHA-256 does not match");
+
+    fs::write(&installer, &bytes).unwrap();
+    let wrong_signature = ephemeral_key().sign(&bytes);
+    bundle.entry()["ed_signature"] = json!(STANDARD.encode(wrong_signature.to_bytes()));
+    bundle.sign_manifest();
+    bundle.refused("installer signature is invalid");
+
+    bundle.entry()["size"] = json!(129 * 1024 * 1024);
+    bundle.sign_manifest();
+    bundle.refused("size is out of range");
+}
