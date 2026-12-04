@@ -16,10 +16,11 @@ internal sealed class E5FrameTarget
     internal readonly int Height;
     internal readonly string ChildRunId;
     private readonly Func<ChildOwnership, string, string, IE5ChildRendezvous> openRendezvous;
+    private readonly Func<E5VisibleProofRequest, IE5VisibleProofRun> launchProof;
 
     internal E5FrameTarget(SafeProcessHandle process, uint pid, long created, IntPtr window, uint windowThread, int width, int height,
                            Func<ChildOwnership, string, string, IE5ChildRendezvous> openRendezvous = null,
-                           string childRunId = null)
+                           string childRunId = null, Func<E5VisibleProofRequest, IE5VisibleProofRun> launchProof = null)
     {
         Process = process;
         Pid = pid;
@@ -30,6 +31,14 @@ internal sealed class E5FrameTarget
         Height = height;
         ChildRunId = childRunId;
         this.openRendezvous = openRendezvous;
+        this.launchProof = launchProof;
+    }
+
+    internal IE5VisibleProofRun StartVisibleProof(E5VisibleProofRequest request)
+    {
+        if (launchProof == null || request.Viewer != this)
+            throw new InvalidOperationException("The viewer has no matching protected proof launcher.");
+        return launchProof(request);
     }
 
     internal IE5ChildRendezvous OpenChildRendezvous(ChildOwnership child, string nonce, string digest)

@@ -295,6 +295,7 @@ internal static class ChildSessionProbe
         LimitedNativeViewer limited = null;
 #if BACKSTAGE_E5_FRAME_HOLD
         E5FrameHold frameHold = activeFrameProof == null ? null : new E5FrameHold(activeFrameProof);
+        bool frameCleanupVerified = true;
 #endif
         try
         {
@@ -375,6 +376,9 @@ internal static class ChildSessionProbe
         }
         catch (Exception error)
         {
+#if BACKSTAGE_E5_FRAME_HOLD
+            if (error is E5ProtectedCleanupException) frameCleanupVerified = false;
+#endif
             result = Fail("start_or_supervise_viewer", error);
         }
         finally
@@ -383,7 +387,11 @@ internal static class ChildSessionProbe
             if (frameHold != null)
             {
                 try { frameHold.Stop(); }
-                catch (Exception error) { result = Fail("native_frame_proof_cleanup", error); }
+                catch (Exception error)
+                {
+                    frameCleanupVerified = false;
+                    result = Fail("native_frame_proof_cleanup", error);
+                }
             }
 #endif
             if (limited != null)
@@ -465,7 +473,11 @@ internal static class ChildSessionProbe
                 }
                 if (journal != null)
                 {
-                    if (cleanupVerified && settingVerified)
+                    if (cleanupVerified && settingVerified
+#if BACKSTAGE_E5_FRAME_HOLD
+                        && frameCleanupVerified
+#endif
+                    )
                     {
                         try { Directory.Delete(journal, true); }
                         catch (Exception error) { result = Fail("recovery_record_cleanup", error); }

@@ -457,7 +457,7 @@ internal sealed partial class LimitedNativeViewer : IDisposable
         if (windowThread == 0 || windowPid != GetProcessId(viewer))
             throw new InvalidOperationException("The reported window is not owned by the pinned viewer.");
         var target = new E5FrameTarget(viewer, windowPid, CreationTime(viewer), window, windowThread, width, height,
-                                       OpenChildRendezvous, runId);
+                                       OpenChildRendezvous, runId, StartVisibleProof);
         VerifyFrameTarget(target);
         return target;
     }

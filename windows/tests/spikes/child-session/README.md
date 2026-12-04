@@ -231,11 +231,15 @@ required, and the adapter emits no image or raw sample colors.
 The ordinary supervisor releases the child immediately after ownership and
 logon. For the separate frame trial, compile the managed probe with
 `BACKSTAGE_E5_FRESH_SIGN_IN` and `BACKSTAGE_E5_FRAME_HOLD`, including
-`E5FrameHold.cs`. Compile the corresponding visible viewer with
-`BACKSTAGE_E5_FRAME_HOLD`. An explicit STA entry point must call
-`ChildSessionProbe.RunFrameTrial` with a compiled-in `IE5FrameProof` provider
-for the protected scheduled `Connect` route. The standard `Main` never
-requests a frame hold.
+`E5FrameHold.cs`, `E5VisibleProofProvider.cs`, `E5PendingChild.cs`,
+`E5ChildRendezvous.cs`, `E5ProtectedProofLauncher.cs` and `E5VisibleProofEntry.cs`.
+Select `E5VisibleProofEntry` as the managed entry point. Compile the visible
+viewer with `BACKSTAGE_E5_FRAME_HOLD`. Use the protected launcher with the
+scheduled fresh-sign-in `Connect`, both frame binary SHA-256 pins and
+`-VisibleFrameRegion <left,top,width,height>`. The standard `Main` never
+requests a frame hold. The architecture-specific fixture with invitation
+mode uses `/SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup` so the scheduled task
+opens no console window before the fixture authenticates its grant.
 
 The `H` request follows durable WTS ownership and native logon. The viewer
 returns its contained control's HWND and client dimensions in a `W` packet.
@@ -295,10 +299,12 @@ creates the window only after authenticated grant and the first paint command.
 Run `E5ChildInvitation.Tests.cpp` to check the wire parser and expiry on any
 C++17 host. No startup registration is performed by this source.
 
-The remaining launcher work is to start that fixed consumer in the owned
-child and pass its authenticated duplex handle to the runner on the parent
-console. Keep the runner digest pin and cleanup job, and close or join owned
-endpoints and processes on failure. The provider
+The protected launcher starts that fixed consumer through a temporary
+InteractiveToken task in the owned child's exact session. It retains the
+task definition and running instance identity, launches the proof runner in a
+one-process kill-on-close job on the parent console, and passes only its
+four listed handles. It closes or joins owned endpoints and processes on
+failure. The provider
 supplies the single-use nonce and requires the held runner's zero exit and exact
 captured result. The native runner also checks that the fixture image is the
 fixed sibling of the runner in the kit and that its held PID, creation time,
