@@ -1,10 +1,14 @@
 import unittest
+from contextlib import nullcontext
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import check_e3_focus_control as checker
 from check_e3_focus_control import verify
-from run_e3_focus_control import PINS, run
+from run_e3_cursor import write_json
+from run_e3_focus_control import PINS, activate_owned_sink, run, wait_for_owned_foreground
 
 
 class FocusControlEvidence(unittest.TestCase):
@@ -79,10 +83,11 @@ class FocusControlEvidence(unittest.TestCase):
                 self.name = name
                 self.process = SimpleNamespace(pid=1)
                 self.rows = traces[name]
+                self.pending = iter(self.rows)
                 self.sent = []
 
             def expect(self, event, timeout=20):
-                return next(row for row in self.rows if row["event"] == event)
+                return next(row for row in self.pending if row["event"] == event)
 
             def send(self, command):
                 self.sent.append(command)
@@ -94,7 +99,7 @@ class FocusControlEvidence(unittest.TestCase):
         traces = {
             "controller": [
                 {"event": "slot-ready", "run_nonce": nonce, "fixture_pid": 5,
-                 "fixture_birth_100ns": 6},
+                 "fixture_birth_100ns": 6, "bounds": {}},
                 {"event": "ready"},
                 *self.controller,
             ],
@@ -103,15 +108,79 @@ class FocusControlEvidence(unittest.TestCase):
                       "sink_birth_100ns": 2, "window": "0x300"}],
         }
         config = dict.fromkeys(PINS, "test pin")
+        config["setupMode"] = "manual-owned"
         with patch("run_e3_focus_control.wait_for_owned_foreground"):
             jobs = []
-            run(config, None, None, jobs, Child, checker)
-            self.assertEqual(jobs[0].sent, ["bind 1", "focus", "yield", "done"])
+            run(config, None, None, jobs, Child, checker, lambda *args: None, None)
+            self.assertEqual(jobs[0].sent, ["bind 1", "focus", f"yield {nonce}", "done"])
+            self.assertEqual(jobs[1].sent, [f"finish {nonce}"])
+            self.assertEqual(jobs[2].sent, [f"finish {nonce}"])
             self.observer[1]["foreground_birth_100ns"] += 1
             jobs = []
             with self.assertRaisesRegex(RuntimeError, "exact owned activation"):
-                run(config, None, None, jobs, Child, checker)
+                run(config, None, None, jobs, Child, checker, lambda *args: None, None)
             self.assertEqual(jobs[0].sent, ["bind 1", "focus"])
+            self.observer[1]["foreground_birth_100ns"] -= 1
+            self.observer[2]["foreground_birth_100ns"] += 1
+            jobs = []
+            with self.assertRaisesRegex(RuntimeError, "original sink return"):
+                run(config, None, None, jobs, Child, checker, lambda *args: None, None)
+            self.assertEqual(jobs[0].sent, ["bind 1", "focus", f"yield {nonce}"])
+            self.assertEqual(jobs[1].sent, [])
+
+    def test_atomically_publishes_both_ready_receipts_before_observing_a_click(self):
+        import json
+
+        checked = []
+        setup = SimpleNamespace(
+            pid=1, birth=2, thread=4, hwnd=0x300,
+            physical_coordinates=nullcontext,
+            primary_sink_snapshot=lambda: (
+                dict(left=0, top=0, right=400, bottom=170), SimpleNamespace(x=200, y=85)
+            ),
+            foreground=lambda: next(foreground),
+            check_fallback_point=checked.append,
+        )
+        foreground = iter([0, setup.hwnd])
+        nonce = self.controller[0]["run_nonce"]
+        slot = {"event": "slot-ready", "run_nonce": nonce, "fixture_pid": 5,
+                "fixture_birth_100ns": 6, "bounds": dict(x=-1920, y=0, width=1920, height=1080)}
+        sink = {"event": "ready", "run_nonce": nonce, "sink_pid": setup.pid,
+                "sink_birth_100ns": setup.birth, "window": "0x300"}
+        with TemporaryDirectory() as directory:
+            output = Path(directory)
+            wait_for_owned_foreground(setup, slot, sink, output, write_json)
+            self.assertEqual([path.name for path in output.iterdir()], ["sink-click-target.json"])
+            report = json.loads((output / "sink-click-target.json").read_bytes())
+        self.assertEqual(report["controller_slot_ready"], slot)
+        self.assertEqual(report["sink_ready"], sink)
+        self.assertEqual(report["physical_client_point"], [200, 85])
+        self.assertEqual(len(checked), 1)
+
+    def test_native_setup_requires_exact_foreground_without_pointer_motion(self):
+        requests = []
+        reports = []
+        setup = SimpleNamespace(
+            hwnd=0x300, thread=4, physical_coordinates=nullcontext,
+            primary_sink_snapshot=lambda: ({"left": 0}, None),
+            physical_cursor=lambda: next(pointer),
+            foreground=lambda: next(foreground),
+            request_owned_foreground=lambda: requests.append(0x300) or True,
+        )
+        slot = {"run_nonce": "1" * 32, "bounds": dict(x=-100, y=0, width=100, height=100)}
+        with TemporaryDirectory() as directory:
+            output = Path(directory)
+            pointer = iter([(20, 40), (20, 40)])
+            foreground = iter([0, setup.hwnd])
+            activate_owned_sink(setup, slot, {}, output, lambda path, row: reports.append(row))
+            self.assertEqual(requests, [setup.hwnd])
+            self.assertTrue(reports[0]["owned_foreground_observed"])
+            pointer = iter([(20, 40), (21, 40)])
+            foreground = iter([0, setup.hwnd])
+            with self.assertRaisesRegex(RuntimeError, "unchanged pointer"):
+                activate_owned_sink(setup, slot, {}, output, lambda path, row: reports.append(row))
+            self.assertEqual(requests, [setup.hwnd, setup.hwnd])
+            self.assertNotEqual(reports[-1]["pointer_before"], reports[-1]["pointer_after"])
 
 
 if __name__ == "__main__":

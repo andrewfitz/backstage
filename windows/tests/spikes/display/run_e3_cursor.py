@@ -189,7 +189,7 @@ class GuiThreadInfo(ctypes.Structure):
 
 
 class SinkSetup:
-    def __init__(self, process, ready, stage, nonce, geometry):
+    def __init__(self, process, ready, stage, nonce, geometry=None):
         self.process = process
         self.pid = process.pid
         self.hwnd = int(ready["window"], 16)
@@ -200,7 +200,8 @@ class SinkSetup:
         self.image = stage / "keys.exe"
         # Popen retains this kernel handle until child teardown, even if its PID is reused.
         self.handle = wintypes.HANDLE(int(process._handle))
-        self.primary, self.slot, self.origin, self.destination = geometry
+        if geometry is not None:
+            self.primary, self.slot, self.origin, self.destination = geometry
 
         kernel = ctypes.WinDLL("kernel32", use_last_error=True)
         user = ctypes.WinDLL("user32", use_last_error=True)
@@ -290,17 +291,24 @@ class SinkSetup:
         require(primary != slot and is_primary and not slot_primary
                 and primary_bounds == self.primary and slot_bounds == self.slot,
                 "active adjacent physical monitor geometry differs from the pinned run")
+        return self.primary_sink_snapshot(primary_bounds)
+
+    def primary_sink_snapshot(self, expected_primary=None):
+        self.identity()
         outer, client = wintypes.RECT(), wintypes.RECT()
         require(self.window_rect(self.hwnd, ctypes.byref(outer))
                 and self.client_rect(self.hwnd, ctypes.byref(client)), "sink rectangle unavailable")
         left, top, right, bottom = as_rect(outer)
-        require(left < right and top < bottom and contains(self.primary, (left, top))
-                and contains(self.primary, (right - 1, bottom - 1)), "sink is outside the pinned primary monitor")
+        _, primary_bounds, is_primary = self.monitor((left, top))
+        require(left < right and top < bottom and is_primary
+                and (expected_primary is None or primary_bounds == expected_primary)
+                and contains(primary_bounds, (right - 1, bottom - 1)),
+                "sink is outside the primary monitor")
         require(client.right - client.left >= 32 and client.bottom - client.top >= 32,
                 "sink client area is too small for a safe activation point")
         center = wintypes.POINT((client.left + client.right) // 2, (client.top + client.bottom) // 2)
         require(self.screen_point(self.hwnd, ctypes.byref(center))
-                and contains(self.primary, (center.x, center.y)), "sink client point is outside the pinned primary")
+                and contains(primary_bounds, (center.x, center.y)), "sink client point is outside the primary")
         return dict(zip(("left", "top", "right", "bottom"), (left, top, right, bottom), strict=True)), center
 
     def check_fallback_point(self, center):
@@ -335,13 +343,7 @@ class SinkSetup:
 
     def prepare(self):
         window_bounds, _ = self.snapshot()
-        requested = False
-        if self.foreground() != self.hwnd:
-            self.identity()
-            requested = bool(self.request_foreground(self.hwnd))
-            deadline = time.monotonic() + 0.3
-            while self.foreground() != self.hwnd and time.monotonic() < deadline:
-                time.sleep(0.02)
+        requested = self.request_owned_foreground()
         current_bounds, center = self.snapshot()
         require(current_bounds == window_bounds, "sink moved while requesting foreground")
         focused = self.foreground() == self.hwnd
@@ -351,6 +353,21 @@ class SinkSetup:
                                    fallbackClientPoint=None if focused else [center.x, center.y],
                                    origin=list(self.origin), destination=list(self.destination),
                                    primaryBounds=list(self.primary))
+
+    def request_owned_foreground(self):
+        requested = False
+        if self.foreground() != self.hwnd:
+            self.identity()
+            requested = bool(self.request_foreground(self.hwnd))
+            deadline = time.monotonic() + 0.3
+            while self.foreground() != self.hwnd and time.monotonic() < deadline:
+                time.sleep(0.02)
+        return requested
+
+    def physical_cursor(self):
+        cursor = wintypes.POINT()
+        require(self.cursor(ctypes.byref(cursor)), "cannot sample the physical pointer")
+        return cursor.x, cursor.y
 
     def verify(self, window_bounds, stage_pointer=False):
         current_bounds, _ = self.snapshot()

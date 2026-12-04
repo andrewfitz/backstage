@@ -1346,7 +1346,10 @@ pub(crate) fn run(case: Case, path: &Path, verify: impl Fn() -> Result<()>) -> R
         }
         if cooperative_yield {
             // The observer must see the interruption before the operator requests self-yield.
-            commands.expect("yield")?;
+            let nonce = ready["run_nonce"]
+                .as_str()
+                .context("Missing challenger nonce")?;
+            commands.expect(&format!("yield {nonce}"))?;
             check(false)?;
             ensure!(
                 unsafe { GetForegroundWindow() } == fixture.hwnd,
