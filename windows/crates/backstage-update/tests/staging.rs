@@ -368,3 +368,70 @@ fn rejects_appcast_fields_that_disagree_with_the_signed_manifest() {
     fs::write(&appcast_path, format!("<!DOCTYPE rss>{feed}")).unwrap();
     bundle.refused("document types are unsupported");
 }
+
+#[test]
+fn rejects_missing_and_unusable_enclosure_urls() {
+    let bundle = Bundle::new();
+    let appcast_path = bundle.path("appcast-windows.xml");
+    let feed = bundle.appcast();
+    let fixture_url = "https://example.invalid/ignored.exe";
+    fs::write(
+        &appcast_path,
+        feed.replace(&format!(" url=\"{fixture_url}\""), ""),
+    )
+    .unwrap();
+    bundle.refused("appcast enclosure URL is missing");
+
+    for unusable in [
+        "",
+        "http://example.invalid/setup.exe",
+        "https:///setup.exe",
+        "https://example.invalid:65536/setup.exe",
+        "https://user@example.invalid/setup.exe",
+        "https://example.invalid/setup%2.exe",
+        "https://example.invalid/setup.exe#fragment",
+        "https://example.invalid/setup&#10;.exe",
+        "file:///setup.exe",
+        "../setup.exe",
+    ] {
+        fs::write(&appcast_path, feed.replace(fixture_url, unusable)).unwrap();
+        bundle.refused("appcast enclosure URL must be HTTPS or the fixture filename");
+    }
+}
+
+#[test]
+fn accepts_exact_fixture_filename_or_https_without_opening_url() {
+    for url in [
+        format!("Backstage-{VERSION}-{}.exe", architecture()),
+        "https://example.invalid/path%20name.exe?q=one&amp;p=two".into(),
+    ] {
+        let bundle = Bundle::new();
+        let feed = bundle
+            .appcast()
+            .replace("https://example.invalid/ignored.exe", &url);
+        fs::write(bundle.path("appcast-windows.xml"), feed).unwrap();
+        let result = bundle.run();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+}
+
+#[test]
+fn requires_one_rss_channel_and_refuses_content_outside_the_root() {
+    let bundle = Bundle::new();
+    let appcast_path = bundle.path("appcast-windows.xml");
+    let feed = bundle.appcast();
+    fs::write(&appcast_path, feed.replace("</rss>", "<channel /></rss>")).unwrap();
+    bundle.refused("appcast must have one RSS channel");
+
+    fs::write(&appcast_path, "<rss version=\"2.0\"/>").unwrap();
+    bundle.refused("appcast must have one RSS channel");
+
+    for surrounded in [format!("junk{feed}"), format!("{feed}junk")] {
+        fs::write(&appcast_path, surrounded).unwrap();
+        bundle.refused("appcast has text outside its RSS root");
+    }
+}

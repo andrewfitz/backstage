@@ -50,7 +50,11 @@ architecture. This example uses placeholders for the digest and signature.
 The Windows appcast uses item-level `sparkle:version` and enclosure fields
 `sparkle:os`, `sparkle:edSignature`, and `length`. The verifier requires
 one enclosure matching the signed version, native architecture, installer
-signature and length. The appcast URL and installer arguments are ignored.
+signature and length in a single RSS channel. Release enclosures must
+declare an HTTPS URL. The fixture command also accepts the signed
+installer's filename as a relative URL. The updater stages the local file
+named by the signed manifest independently of the enclosure URL. It ignores
+installer arguments.
 See the [WinSparkle publishing guide](https://winsparkle.org/guides/publishing-updates/).
 
 The same key signs both files. The manifest is limited to 64 KiB and the

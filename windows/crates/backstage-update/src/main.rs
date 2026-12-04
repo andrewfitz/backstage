@@ -93,9 +93,9 @@ fn run(args: Vec<OsString>) -> Result<()> {
         _ => return Err(usage().into()),
     };
 
-    let (public_key, bundle, stage) = match args {
+    let (public_key, bundle, stage, fixture) = match args {
         [command, bundle, stage] if command == "stage" => {
-            (RELEASE_PUBLIC_KEY.to_owned(), bundle, stage)
+            (RELEASE_PUBLIC_KEY.to_owned(), bundle, stage, false)
         }
         [command, key, bundle, stage] if command == "stage-fixture" => {
             let bytes = read_bounded(Path::new(key), MAX_KEY_OR_SIGNATURE_BYTES)?;
@@ -103,12 +103,19 @@ fn run(args: Vec<OsString>) -> Result<()> {
                 std::str::from_utf8(&bytes)?.trim().to_owned(),
                 bundle,
                 stage,
+                true,
             )
         }
         _ => return Err(usage().into()),
     };
     let key = VerifyingKey::from_bytes(&decode_base64(&public_key)?)?;
-    let staged = stage_update(&key, Path::new(bundle), Path::new(stage), architecture)?;
+    let staged = stage_update(
+        &key,
+        Path::new(bundle),
+        Path::new(stage),
+        architecture,
+        fixture,
+    )?;
     println!("{}", serde_json::to_string(&staged)?);
     Ok(())
 }
@@ -144,6 +151,7 @@ fn stage_update(
     bundle: &Path,
     staging_dir: &Path,
     architecture: Architecture,
+    fixture: bool,
 ) -> Result<Staged> {
     let manifest_bytes = read_bounded(&bundle.join("manifest.json"), MAX_MANIFEST_BYTES)?;
     let manifest_sig = read_bounded(
@@ -188,14 +196,15 @@ fn stage_update(
         return Err("manifest installer SHA-256 is invalid".into());
     }
     let appcast_bytes = read_bounded(&bundle.join("appcast-windows.xml"), appcast::MAX_BYTES)?;
+    let name = format!("Backstage-{}-{architecture}.exe", manifest.version);
     appcast::check(
         &appcast_bytes,
         &manifest.version,
         architecture,
         installer.size,
         &installer.ed_signature,
+        fixture.then_some(name.as_str()),
     )?;
-    let name = format!("Backstage-{}-{architecture}.exe", manifest.version);
     let installer_bytes = read_bounded(&bundle.join(&name), installer.size)?;
     if installer_bytes.len() as u64 != installer.size {
         return Err("installer size does not match the manifest".into());
