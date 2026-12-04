@@ -44,6 +44,11 @@ internal sealed class E5VisibleProofRequest
         RunnerSha256 = runnerSha256;
         Nonce = nonce;
     }
+
+    internal IE5ChildRendezvous OpenChildRendezvous()
+    {
+        return Viewer.OpenChildRendezvous(Child, Nonce, FixtureSha256);
+    }
 }
 
 internal interface IE5VisibleProofLauncher

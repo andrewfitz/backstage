@@ -252,10 +252,33 @@ install a Run entry.
 
 Include `E5VisibleProofProvider.cs` to use the visible provider. Construct it
 with an exact mapped region, the fixture and runner SHA-256 pins, and a trusted
-`IE5VisibleProofLauncher`. The launcher implementation still needs to open and
-hold the exact binaries in the protected kit, start the fixed fixture in the
-owned child, give the runner its exclusive pipe endpoints and restricted process
-handles, drop the unused endpoints, and retain both cleanup jobs. The provider
+`IE5VisibleProofLauncher`. Include `E5PendingChild.cs` and
+`E5ChildRendezvous.cs` for `request.OpenChildRendezvous()`. This entry requires
+the existing protected scheduled worker and a live child that matches the
+durable ownership record. It locks the digest-verified fixture in the protected
+kit and publishes `paint-pending.txt` in that run's recovery journal with read
+access for the selected account. The invitation contains the run, nonce,
+parent PID and creation FILETIME, child session and logon FILETIME, and an
+issue time and expiry. Its pipe name is derived from the run and nonce. Keep the
+lease and protected fixture lock open through runner completion.
+
+The endpoint rejects remote clients and listens for a single connection within
+3.5 seconds. It verifies the kernel-reported peer PID, the held fixture process
+and creation time, the protected image path, its same-user unelevated Medium
+token, and the active child logon against WTS and the protected record. It renames
+the invitation to `paint-claimed.txt` before sending `G`. A refusal or timeout
+closes the pipe and retires an unclaimed invitation as `paint-cancelled.txt`.
+The launcher polls this lease without blocking. After grant, it can borrow the
+verified process handle and connected duplex stream until the lease is disposed.
+[Named pipe client PID](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getnamedpipeclientprocessid),
+[Local pipe creation](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-createnamedpipea)
+
+The remaining launcher work is to start the fixed fixture consumer in the owned
+child and have it validate the exact invitation and server before accepting
+grant. Relay the authenticated overlapped duplex stream through a private,
+bounded bridge to the visible runner's exclusive synchronous pipe endpoints
+on the parent console. Keep the runner digest pin and cleanup job, and close or
+join owned endpoints and processes on failure. The provider
 supplies the single-use nonce and requires the held runner's zero exit and exact
 captured result. The native runner also checks that the fixture image is the
 fixed sibling of the runner in the kit and that its held PID, creation time,

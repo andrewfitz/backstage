@@ -1177,6 +1177,31 @@ internal static class ChildSessionProbe
         return id;
     }
 
+#if BACKSTAGE_E5_FRAME_HOLD
+    internal static bool E5ChildStillOwned(ChildOwnership child, string journal)
+    {
+        uint parent = ParentSession();
+        if (child == null || parent == 0 || WTSGetActiveConsoleSessionId() != parent ||
+            child.SessionId == 0 || child.SessionId == NoSession || child.SessionId == parent ||
+            child.LogonTime <= 0 || ChildId() != child.SessionId)
+            return false;
+        var recorded = ChildOwnership.Read(Path.Combine(journal, ChildIdFile));
+        if (recorded == null || recorded.SessionId != child.SessionId || recorded.LogonTime != child.LogonTime)
+            return false;
+        Dictionary<uint, int> current = Sessions();
+        int parentState, childState;
+        if (!current.TryGetValue(parent, out parentState) || parentState != WtsActive ||
+            !current.TryGetValue(child.SessionId, out childState) || childState != WtsActive)
+            return false;
+        foreach (var session in current)
+        {
+            if (session.Key != 0 && session.Key != parent && session.Key != child.SessionId && session.Value != WtsListen)
+                return false;
+        }
+        return SessionLogonTime(child.SessionId) == child.LogonTime;
+    }
+#endif
+
     private static long SessionLogonTime(uint session)
     {
         IntPtr buffer;

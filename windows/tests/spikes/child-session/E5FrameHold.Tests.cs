@@ -98,6 +98,38 @@ internal static class E5FrameHoldTests
         }
     }
 
+
+    private static void TestPendingChild()
+    {
+        const string run = "1234567890abcdef1234567890abcdef", nonce = "abcdef1234567890abcdef1234567890";
+        long issued = DateTime.UtcNow.ToFileTimeUtc();
+        var invitation = new E5PendingChild(run, nonce, 101, issued - 20, new ChildOwnership(3, issued - 10), issued);
+        string wire = invitation.Serialize();
+        var copy = E5PendingChild.Parse(wire);
+        Require(copy != null && copy.RunId == run && copy.Nonce == nonce && copy.ParentPid == 101 &&
+                copy.SessionId == 3 && copy.LogonTime == issued - 10 && copy.Issued == issued &&
+                copy.PipeName == @"\\.\pipe\Backstage.E5.ChildPaint." + run + "." + nonce);
+        Require(E5PendingChild.Parse(wire + "extra") == null);
+        Require(E5PendingChild.Parse(wire.Replace(run, run.ToUpperInvariant())) == null);
+        Require(E5PendingChild.Parse(wire.Replace("\n101\n", "\n0101\n")) == null);
+        Require(E5PendingChild.Parse(wire.Replace("\n3\n", "\n4294967295\n")) == null);
+        Require(E5PendingChild.Parse(wire.Replace("\n", "\r\n")) == null);
+        Require(!invitation.TryClaim(issued - 1, 102, issued - 1, 3, issued - 10));
+        Require(!invitation.TryClaim(invitation.Expires, 102, issued, 3, issued - 10));
+        Require(!invitation.TryClaim(issued + 1, 101, issued, 3, issued - 10));
+        Require(!invitation.TryClaim(issued + 1, 102, issued - 1, 3, issued - 10));
+        Require(!invitation.TryClaim(issued + 1, 102, issued + 2, 3, issued - 10));
+        Require(!invitation.TryClaim(issued + 1, 102, issued, 2, issued - 10));
+        Require(!invitation.TryClaim(issued + 1, 102, issued, 3, issued - 9));
+        int winners = 0;
+        System.Threading.Tasks.Parallel.For(0, 8, attempt =>
+        {
+            if (invitation.TryClaim(issued + 1, (uint)(102 + attempt), issued, 3, issued - 10))
+                System.Threading.Interlocked.Increment(ref winners);
+        });
+        Require(winners == 1 && !invitation.TryClaim(issued + 1, 102, issued, 3, issued - 10));
+    }
+
     public static void Main()
     {
         var descriptor = new byte[] { 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10, 0, 0, 4, 0, 0, 0, 3, 0, 0 };
@@ -150,6 +182,7 @@ internal static class E5FrameHoldTests
         expiredBeforeTarget.Stop();
         Require(noTarget.Target == null && noTarget.Stopped == 0);
         TestVisibleProvider(owner);
+        TestPendingChild();
         Console.WriteLine("E5 frame hold and visible provider tests passed.");
     }
 }
