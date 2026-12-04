@@ -65,6 +65,7 @@ mod engine {
         cleanup: BTreeSet<u32>,
         ambiguous: BTreeSet<u32>,
         default_home: bool,
+        allow_handoff: bool,
     }
 
     impl<D: Transport, J: Store> Engine<D, J> {
@@ -76,7 +77,18 @@ mod engine {
                 cleanup: BTreeSet::new(),
                 ambiguous: BTreeSet::new(),
                 default_home,
+                allow_handoff: true,
             }
+        }
+
+        #[cfg(any(test, feature = "e1-frame-probe"))]
+        pub(crate) fn without_handoff(mut self) -> Result<Self> {
+            ensure!(
+                self.records.is_empty() && self.cleanup.is_empty() && self.ambiguous.is_empty(),
+                "A fresh E1 lease journal is required"
+            );
+            self.allow_handoff = false;
+            Ok(self)
         }
 
         pub(crate) fn diagnostics(&self, state: &DriverState) -> Vec<SlotDiagnostic> {
@@ -241,7 +253,8 @@ mod engine {
             );
 
             let mut acquired = None;
-            if driver.is_lingering()
+            if self.allow_handoff
+                && driver.is_lingering()
                 && let Some(record) = self.records.get(&slot)
                 && record.session == session.process
                 && driver.owner_session_id == session.process
@@ -293,12 +306,14 @@ mod engine {
                         mode,
                     }),
                 )?;
-                let seconds = if self.default_home && slot == 1 {
-                    15
-                } else {
-                    0
-                };
-                self.device.set_linger(slot, seconds)?;
+                if self.allow_handoff {
+                    let seconds = if self.default_home && slot == 1 {
+                        15
+                    } else {
+                        0
+                    };
+                    self.device.set_linger(slot, seconds)?;
+                }
                 let state = self.device.state()?;
                 let driver = state.slot(slot)?;
                 ensure!(
@@ -360,7 +375,8 @@ mod engine {
         fn remove_owned(&self, slot: u32) -> Result<()> {
             // UNPLUG is authoritative. Also clear linger so a close during a
             // failed explicit removal will not leave an unmanaged monitor.
-            if let Err(error) = self.device.set_linger(slot, 0)
+            if self.allow_handoff
+                && let Err(error) = self.device.set_linger(slot, 0)
                 && error.is::<RequestPending>()
             {
                 return Err(error);
@@ -430,6 +446,13 @@ mod native {
             let device = DriverDevice::open(pin, true)?;
             let (journal, records) = Journal::open(home, device.identity().instance_id())?;
             Ok(Self(Engine::new(device, journal, records, default_home)))
+        }
+
+        /// Open a fresh E1 proof lease with the driver's zero-linger default.
+        /// The fixture keeps this handle for the entire proof and never hands it off.
+        #[cfg(feature = "e1-frame-probe")]
+        pub fn into_e1_without_handoff(self) -> Result<Self> {
+            Ok(Self(self.0.without_handoff()?))
         }
 
         pub fn identity(&self) -> &DriverIdentity {
@@ -645,6 +668,31 @@ mod tests {
             self.0.saved.replace(records.clone());
             Ok(())
         }
+    }
+
+    #[test]
+    fn e1_fresh_lease_skips_linger_on_acquire_and_unplug() {
+        let fixture = Fixture::new();
+        fixture.fail_linger.set(true);
+        let mut leases = fixture.engine(true).without_handoff().unwrap();
+        leases.ensure(1, MODE).unwrap();
+        assert_eq!(leases.owned_mode(1).unwrap(), Some(MODE));
+        leases.unplug(1).unwrap();
+        assert_eq!(*fixture.calls.borrow(), ["plug", "save", "unplug", "save"]);
+        assert!(fixture.saved.borrow().is_empty());
+        assert!(fixture.state.borrow().slot(1).unwrap().is_free());
+    }
+
+    #[test]
+    fn e1_fresh_lease_refuses_a_prior_handoff() {
+        let fixture = Fixture::new();
+        fixture.linger(1, SESSION, OLD);
+        assert!(fixture.engine(true).without_handoff().is_err());
+        fixture.saved.borrow_mut().clear();
+        let mut leases = fixture.engine(true).without_handoff().unwrap();
+        assert!(leases.ensure(1, MODE).is_err());
+        assert!(fixture.calls.borrow().is_empty());
+        assert!(fixture.state.borrow().slot(1).unwrap().is_lingering());
     }
 
     #[test]

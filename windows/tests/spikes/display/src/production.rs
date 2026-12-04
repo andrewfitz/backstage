@@ -568,6 +568,11 @@ mod native {
         };
         execute_trial(guest, pin, private_home_root, plug, |trial| {
             if let Some(proof) = q35 {
+                let owner = trial
+                    .primary
+                    .take()
+                    .context("Missing frame proof lease handle")?;
+                trial.primary = Some(owner.into_e1_without_handoff()?);
                 return e1_q35_frames(trial, capture, proof);
             }
             let driver = trial.inspector.identity();

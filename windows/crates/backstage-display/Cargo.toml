@@ -3,6 +3,9 @@ name = "backstage-display"
 version.workspace = true
 edition.workspace = true
 
+[features]
+e1-frame-probe = []
+
 [dependencies]
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }

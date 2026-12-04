@@ -172,6 +172,11 @@ onto a separate non-primary desktop region while preserving the active and
 saved original paths. The experiment does not change the guest layout to
 make a failed extension pass.
 
+The Q35 proof keeps one fresh lease handle through both frames and release.
+It uses the driver's zero-linger default because there is no ownership
+handoff. Its result covers frame delivery on that owned display. The normal
+daemon lease acquisition and restart handoff use the production linger path.
+
 ### First-party E1 with Windows doctor
 
 Pass both `-FirstPartyE1` and `-FirstPartyE1Doctor`. Add the ARM64 `backstage.exe`
