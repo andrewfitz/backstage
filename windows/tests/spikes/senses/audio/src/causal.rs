@@ -17,6 +17,8 @@ pub struct Window {
 pub struct Witness {
     pub pre_end_frame: u64,
     pub post_first_frame: u64,
+    pub post_tail_end_frame: u64,
+    pub first_suffix_break_frame: Option<u64>,
     pub pre_observed_qpc: i64,
     pub post_requested_qpc: i64,
     pub analysis_windows: u64,
@@ -36,6 +38,8 @@ pub struct CausalTrace {
     pub pre_end: u64,
     pub pre_dequeue_before: i64,
     post_first: u64,
+    post_tail_end: u64,
+    first_suffix_break: Option<u64>,
     post_dequeue_before: i64,
     sequence: usize,
     symbols: u8,
@@ -48,7 +52,7 @@ pub struct CausalTrace {
     frames: u64,
     windows: u64,
     tones: u64,
-    initial_discontinuity: u64,
+    discontinuities: u64,
     between_windows: u64,
     between_tones: u64,
 }
@@ -61,6 +65,8 @@ impl Default for CausalTrace {
             pre_end: 0,
             pre_dequeue_before: 0,
             post_first: 0,
+            post_tail_end: 0,
+            first_suffix_break: None,
             post_dequeue_before: 0,
             sequence: 0,
             symbols: 0,
@@ -73,7 +79,7 @@ impl Default for CausalTrace {
             frames: 0,
             windows: 0,
             tones: 0,
-            initial_discontinuity: 0,
+            discontinuities: 0,
             between_windows: 0,
             between_tones: 0,
         }
@@ -94,16 +100,17 @@ impl CausalTrace {
         before: i64,
         after: i64,
     ) {
-        // Only the startup discontinuity is outside the observed marker pair.
-        // SILENT remains valid. A timestamp-error flag is rejected even here.
+        let positioned = self.rate != 0;
+        let marked_break = flags & 1 != 0;
+        let position_break = positioned && position != self.next_packet;
         if frames == 0
             || !(8000..=192000).contains(&rate)
             || !rate.is_multiple_of(50)
             || before <= 0
             || after < before
             || before < self.previous_dequeue_after
-            || (self.rate != 0 && (position != self.next_packet || rate != self.rate))
-            || flags & !(if self.rate == 0 { 3 } else { 2 }) != 0
+            || (positioned && (position < self.next_packet || rate != self.rate))
+            || flags & !3 != 0
         {
             self.reject("invalid_causal_packet");
             return;
@@ -112,11 +119,22 @@ impl CausalTrace {
             self.reject("invalid_causal_packet");
             return;
         };
-        if self.rate == 0 {
+        if !positioned {
             self.first_packet = position;
             self.next_window = position;
-            self.initial_discontinuity = u64::from(flags & 1);
+        } else if marked_break || position_break {
+            // Both full codes and the intervening samples must be in the
+            // first span. A suffix break only starts a new analysis window.
+            if !matches!(self.phase, Phase::Complete)
+                || self.next_packet.saturating_sub(self.next_window) >= u64::from(rate / 50)
+            {
+                self.reject("invalid_causal_packet");
+                return;
+            }
+            self.first_suffix_break.get_or_insert(self.next_packet);
+            self.next_window = position;
         }
+        self.discontinuities += u64::from(marked_break);
         self.rate = rate;
         self.next_packet = end;
         self.previous_dequeue_after = after;
@@ -174,6 +192,7 @@ impl CausalTrace {
                         self.symbols = 0;
                         self.quiet = 0;
                     } else {
+                        self.post_tail_end = row.end;
                         self.phase = Phase::Complete;
                     }
                 }
@@ -198,7 +217,7 @@ impl CausalTrace {
         if frames != self.frames
             || windows != self.windows
             || tone_windows != self.tones
-            || breaks != self.initial_discontinuity
+            || breaks != self.discontinuities
             || self.next_packet.saturating_sub(self.next_window) >= u64::from(self.rate / 50)
         {
             self.reject("causal_summary_mismatch");
@@ -230,6 +249,8 @@ impl CausalTrace {
         Some(Witness {
             pre_end_frame: self.pre_end,
             post_first_frame: self.post_first,
+            post_tail_end_frame: self.post_tail_end,
+            first_suffix_break_frame: self.first_suffix_break,
             pre_observed_qpc: pre_observed,
             post_requested_qpc: post_requested,
             analysis_windows: self.between_windows,
@@ -331,5 +352,43 @@ mod tests {
             trace.packet(trace.next_packet, 960, 48_000, flags, 800, 801);
             assert_eq!(trace.fault, Some("invalid_causal_packet"));
         }
+    }
+
+    #[test]
+    fn flagged_fragment_and_forward_gap_after_the_complete_tail_leave_the_witness_intact() {
+        let mut trace = through_stimulus();
+        code(&mut trace, POST);
+        let first_suffix_frame = trace.next_packet;
+        trace.packet(first_suffix_frame, 96, 48_000, 1, 1000, 1001);
+        let after_gap = first_suffix_frame + 480;
+        trace.packet(after_gap, 960, 48_000, 0, 1002, 1003);
+        trace.window(
+            Window {
+                first: after_gap,
+                end: after_gap + 960,
+                marker: 0,
+                tone: false,
+            },
+            1002,
+        );
+        trace.summary(first_suffix_frame + 96 + 960, 38, 1, 1);
+        let witness = verify(&trace).unwrap();
+        assert_eq!(witness.post_tail_end_frame, first_suffix_frame);
+        assert_eq!(witness.first_suffix_break_frame, Some(first_suffix_frame));
+        assert_eq!(witness.tone_windows, 1);
+    }
+
+    #[test]
+    fn a_break_before_the_full_post_tail_is_inconclusive() {
+        let mut trace = through_stimulus();
+        for marker in POST {
+            for _ in 0..3 {
+                push(&mut trace, marker, false);
+            }
+        }
+        push(&mut trace, 0, false);
+        trace.packet(trace.next_packet, 96, 48_000, 1, 1000, 1001);
+        assert_eq!(trace.fault, Some("invalid_causal_packet"));
+        assert!(verify(&trace).is_none());
     }
 }

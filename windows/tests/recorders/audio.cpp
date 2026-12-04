@@ -176,6 +176,7 @@ struct Endpoint {
     ClockProbe silentClock;
     ULONGLONG lastAnchor{};
     unsigned long long packetsDrained{};
+    UINT64 nextPosition{};
     UINT32 windowFrames{};
     UINT32 bytesPerSample{};
     unsigned long long totalFrames{};
@@ -315,10 +316,14 @@ struct Endpoint {
     }
 
     void record(const BYTE* data, UINT32 frames, DWORD flags, UINT64 position) {
-        if (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) {
+        const bool discontinuity = (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) != 0;
+        if (discontinuity) {
             ++discontinuities;
+        }
+        if (discontinuity || (causal && totalFrames && position != nextPosition)) {
             resetWindow();
         }
+        nextPosition = position + frames;
         const bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
         totalFrames += frames;
         for (UINT32 frame = 0; frame < frames; ++frame) {
