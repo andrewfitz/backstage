@@ -42,8 +42,10 @@ impl Daemon {
         }
         let _mutation = self.mutation.lock().map_err(lock_error)?;
         let path = self.settings_path();
+        let mut registration_changed = false;
         let updated = Settings::update(&path, |settings| {
-            self.platform
+            registration_changed = self
+                .platform
                 .set_start_at_login(enabled)
                 .map_err(std::io::Error::other)?;
             settings.start_at_login = Some(enabled);
@@ -52,11 +54,9 @@ impl Daemon {
         match updated {
             Ok(settings) => self.settings_result(&settings),
             Err(failure) => {
-                let previous = Settings::load(&path)
-                    .ok()
-                    .and_then(|settings| settings.start_at_login)
-                    .unwrap_or(false);
-                let _ = self.platform.set_start_at_login(previous);
+                if registration_changed {
+                    let _ = self.platform.set_start_at_login(!enabled);
+                }
                 Err(error(failure))
             }
         }

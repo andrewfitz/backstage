@@ -11,6 +11,11 @@ mod wgc;
 pub use wgc::try_get_next_frame;
 
 #[cfg(windows)]
+mod run_entry;
+#[cfg(windows)]
+pub use run_entry::set_start_at_login;
+
+#[cfg(windows)]
 mod install_guard;
 #[cfg(windows)]
 pub use install_guard::{

@@ -14,17 +14,13 @@ use backstage_win::{InstalledMachine, MachineLaunchGateError};
 use windows_sys::{
     Wdk::System::SystemServices::RtlGetVersion,
     Win32::{
-        Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS},
+        Foundation::CloseHandle,
         Security::{
             GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation,
             TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel, TokenUIAccess,
         },
         System::{
             Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
-            Registry::{
-                HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
-                RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegSetValueExW,
-            },
             RemoteDesktop::ProcessIdToSessionId,
             StationsAndDesktops::{
                 GetProcessWindowStation, GetUserObjectInformationW, UOI_FLAGS, USEROBJECTFLAGS,
@@ -90,8 +86,8 @@ impl Platform for WindowsPlatform {
         shell_execute("open", OsStr::new(target), None, Some(cwd)).map_err(error)
     }
 
-    fn set_start_at_login(&self, enabled: bool) -> BackendResult<()> {
-        set_run_entry(&self.executable, enabled).map_err(error)
+    fn set_start_at_login(&self, enabled: bool) -> BackendResult<bool> {
+        backstage_win::set_start_at_login(&self.executable, enabled).map_err(error)
     }
 
     fn install_driver(&self) -> BackendResult<()> {
@@ -254,52 +250,6 @@ fn known_directory(query: unsafe extern "system" fn(*mut u16, u32) -> u32) -> io
         return Err(io::Error::last_os_error());
     }
     Ok(PathBuf::from(OsString::from_wide(&buffer[..length])))
-}
-
-fn set_run_entry(executable: &Path, enabled: bool) -> io::Result<()> {
-    let path = wide(OsStr::new(r"Software\Microsoft\Windows\CurrentVersion\Run"));
-    let name = wide(OsStr::new("Backstage"));
-    let mut key: HKEY = null_mut();
-    let status = unsafe {
-        RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            path.as_ptr(),
-            0,
-            null(),
-            REG_OPTION_NON_VOLATILE,
-            KEY_SET_VALUE,
-            null(),
-            &mut key,
-            null_mut(),
-        )
-    };
-    if status != ERROR_SUCCESS {
-        return Err(io::Error::from_raw_os_error(status as i32));
-    }
-    let result = if enabled {
-        let mut command = OsString::from("\"");
-        command.push(executable);
-        command.push("\"");
-        let words = wide(&command);
-        unsafe {
-            RegSetValueExW(
-                key,
-                name.as_ptr(),
-                0,
-                REG_SZ,
-                words.as_ptr().cast(),
-                size_of_val(words.as_slice()) as u32,
-            )
-        }
-    } else {
-        unsafe { RegDeleteValueW(key, name.as_ptr()) }
-    };
-    unsafe { RegCloseKey(key) };
-    if result == ERROR_SUCCESS || (!enabled && result == ERROR_FILE_NOT_FOUND) {
-        Ok(())
-    } else {
-        Err(io::Error::from_raw_os_error(result as i32))
-    }
 }
 
 fn shell_execute(

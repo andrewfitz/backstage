@@ -24,6 +24,7 @@ use crate::{Daemon, Output, Platform};
 struct TestPlatform {
     lease: Option<Arc<AtomicUsize>>,
     blocked: bool,
+    set_login: Option<Box<dyn Fn(bool) -> BackendResult<bool> + Send + Sync>>,
 }
 
 struct TestLease(Arc<AtomicUsize>);
@@ -53,8 +54,11 @@ impl Platform for TestPlatform {
         }
         Ok(())
     }
-    fn set_start_at_login(&self, _: bool) -> BackendResult<()> {
-        Ok(())
+    fn set_start_at_login(&self, enabled: bool) -> BackendResult<bool> {
+        match &self.set_login {
+            Some(update) => update(enabled),
+            None => Ok(true),
+        }
     }
     fn install_driver(&self) -> BackendResult<()> {
         Ok(())
@@ -231,6 +235,7 @@ fn launch_publishes_only_a_persisted_uncancelled_registration() {
             Arc::new(TestPlatform {
                 lease: Some(lease.clone()),
                 blocked: false,
+                ..TestPlatform::default()
             }),
             || {},
         )
@@ -277,6 +282,7 @@ fn setup_gate_blocks_managed_and_visible_launches_without_blocking_status() {
         Arc::new(TestPlatform {
             lease: None,
             blocked: true,
+            ..TestPlatform::default()
         }),
         || {},
     )
@@ -304,6 +310,7 @@ fn visible_launch_holds_the_shared_lease() {
         Arc::new(TestPlatform {
             lease: Some(lease.clone()),
             blocked: false,
+            ..TestPlatform::default()
         }),
         || {},
     )
@@ -373,6 +380,50 @@ fn dispatch(daemon: &Daemon, home: &Path, args: &[&str]) -> BackendResult<Value>
     match daemon.dispatch(&request(home, args), &|| false)? {
         Output::Json(value) => Ok(value),
         Output::Text(_) | Output::Log { .. } => panic!("unexpected text result"),
+    }
+}
+
+#[test]
+fn start_at_login_rolls_back_only_an_actual_registration_change() {
+    for platform_result in [
+        Err(BackendError::new("Run entry conflict")),
+        Ok(false),
+        Ok(true),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let settings_path = home.path().join("settings.json");
+        let require_rollback = matches!(platform_result, Ok(true));
+        let daemon = Daemon::new(
+            home.path().into(),
+            true,
+            None,
+            None,
+            Arc::new(TestPlatform {
+                set_login: Some(Box::new({
+                    let attempts = attempts.clone();
+                    move |enabled| {
+                        attempts.lock().unwrap().push(enabled);
+                        if !enabled && platform_result.is_ok() {
+                            // Block the settings file replacement after the platform call.
+                            std::fs::create_dir(&settings_path).unwrap();
+                        }
+                        platform_result.clone()
+                    }
+                })),
+                ..TestPlatform::default()
+            }),
+            || {},
+        )
+        .unwrap();
+
+        assert!(dispatch(&daemon, home.path(), &["settings", "start-at-login", "off"]).is_err());
+        let expected: &[bool] = if require_rollback {
+            &[false, true]
+        } else {
+            &[false]
+        };
+        assert_eq!(*attempts.lock().unwrap(), expected);
     }
 }
 
