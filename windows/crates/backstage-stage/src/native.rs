@@ -11,7 +11,15 @@ use backstage_launch::{
 };
 use backstage_senses::{QualifiedRoutes, Scene, Senses};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, ffi::OsStr, path::PathBuf, ptr, sync::Arc, time::Instant};
+use std::{
+    collections::BTreeMap,
+    ffi::OsStr,
+    io,
+    path::PathBuf,
+    ptr,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 use windows_sys::Win32::System::{
     RemoteDesktop::*,
     StationsAndDesktops::{
@@ -151,10 +159,36 @@ impl Stage {
         let exchange = |stage: &mut Self| -> std::io::Result<()> {
             stage.verify(cancellation).map_err(std::io::Error::other)?;
             let request = channel.receive_request(custody_cancelled)?;
-            let query = matches!(&request, Request::Query { .. });
-            let result = stage.execute(request, &custody_cancelled);
-            stage.verify(cancellation).map_err(std::io::Error::other)?;
-            if query {
+            // The reply may have won the race with cancellation. The parent
+            // sends the next command only after draining that reply.
+            if matches!(&request, Request::CancelQuery {}) {
+                return Ok(());
+            }
+            if matches!(&request, Request::Query { .. }) {
+                let control = Mutex::new(None);
+                let query_cancelled = || {
+                    if cancellation.is_cancelled() {
+                        return true;
+                    }
+                    let mut control = control.lock().expect("stage query control");
+                    if control.is_none() {
+                        *control = match channel.try_receive() {
+                            Ok(None) => None,
+                            Ok(Some(Request::CancelQuery {})) => Some(Ok(())),
+                            Ok(Some(_)) => Some(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "only cancellation may follow an in-flight isolated query",
+                            ))),
+                            Err(error) => Some(Err(error)),
+                        };
+                    }
+                    control.is_some()
+                };
+                let result = stage.execute(request, &query_cancelled);
+                if let Some(control) = control.into_inner().expect("stage query control") {
+                    control?;
+                }
+                stage.verify(cancellation).map_err(io::Error::other)?;
                 channel.send_or_fallback(&result, || {
                     let mut error =
                         BackendError::new("isolated query reply exceeds the 1 MiB limit");
@@ -164,6 +198,8 @@ impl Stage {
                     Err(error)
                 })
             } else {
+                let result = stage.execute(request, &custody_cancelled);
+                stage.verify(cancellation).map_err(io::Error::other)?;
                 channel.send(&result)
             }
         };
@@ -240,6 +276,9 @@ impl Stage {
                 )?
             }
             Request::Query { owner, app, argv } => self.query(&owner, app, argv, cancellation)?,
+            Request::CancelQuery {} => {
+                return Err(BackendError::new("unexpected stage query control"));
+            }
         };
         self.verify(cancellation)?;
         Ok(reply)

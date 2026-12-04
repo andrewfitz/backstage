@@ -4,6 +4,7 @@ use super::{
     pipe_descriptor, random_nonce, wide,
 };
 use crate::stage_grant::{Grant, STARTUP_MS, valid_run};
+use crate::stage_query::{StageQueryReply, await_reply};
 use crate::{encode_frame_or, read_frame, write_frame};
 use backstage_win::{known_folder, pin_installed_image};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -216,6 +217,22 @@ impl StageParent {
         self.channel.wait_for_frame(|| false, Some(deadline))?;
         self.channel
             .receive(FRAME_TIMEOUT.min(deadline.saturating_duration_since(Instant::now())))
+    }
+
+    pub fn receive_query<T: DeserializeOwned>(
+        &self,
+        deadline: Instant,
+        cancelled: impl Fn() -> bool,
+        cancel: &impl Serialize,
+    ) -> io::Result<StageQueryReply<T>> {
+        await_reply(
+            deadline,
+            IDLE_POLL,
+            cancelled,
+            || self.channel.has_frame_data(),
+            || self.channel.send(cancel),
+            || self.channel.receive(FRAME_TIMEOUT),
+        )
     }
 }
 
@@ -430,6 +447,30 @@ impl StagePipe {
         self.receive(FRAME_TIMEOUT)
     }
 
+    pub fn try_receive<T: DeserializeOwned>(&self) -> io::Result<Option<T>> {
+        if self.has_frame_data()? {
+            self.receive(FRAME_TIMEOUT).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn has_frame_data(&self) -> io::Result<bool> {
+        self.require_current()?;
+        let mut available = 0;
+        check(unsafe {
+            PeekNamedPipe(
+                self.0.pipe.as_raw_handle(),
+                null_mut(),
+                0,
+                null_mut(),
+                &mut available,
+                null_mut(),
+            )
+        })?;
+        Ok(available != 0)
+    }
+
     fn wait_for_frame(
         &self,
         cancelled: impl Fn() -> bool,
@@ -448,19 +489,7 @@ impl StagePipe {
                     "stage reply timed out",
                 ));
             }
-            self.require_current()?;
-            let mut available = 0;
-            check(unsafe {
-                PeekNamedPipe(
-                    self.0.pipe.as_raw_handle(),
-                    null_mut(),
-                    0,
-                    null_mut(),
-                    &mut available,
-                    null_mut(),
-                )
-            })?;
-            if available != 0 {
+            if self.has_frame_data()? {
                 return Ok(());
             }
             std::thread::sleep(IDLE_POLL);

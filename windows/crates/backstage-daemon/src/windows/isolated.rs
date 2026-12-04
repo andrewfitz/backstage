@@ -13,7 +13,7 @@ use backstage_backend::{
     LaunchRequest, LaunchTier, RequestedMode, Strictness,
 };
 use backstage_core::args::Args;
-use backstage_ipc::StageParent;
+use backstage_ipc::{StageParent, StageQueryReply};
 use backstage_launch::ProcessIdentity;
 use backstage_stage::Request;
 use serde_json::Value;
@@ -70,9 +70,9 @@ impl IsolatedBackend {
     ) -> BackendResult<Value> {
         cancellation.check()?;
         let peer = stage.as_ref().ok_or_else(unavailable)?;
-        // Once the frame is sent, consume its response even if the caller
-        // cancels. This preserves the reply boundary and allows daemon
-        // registration to roll back a launch using the confirmed app identity.
+        let deadline = Instant::now()
+            .checked_add(budget)
+            .ok_or_else(|| BackendError::new("invalid isolated operation timeout"))?;
         let sent = peer.send(request);
         if let Err(failure) = &sent
             && failure.kind() == std::io::ErrorKind::InvalidData
@@ -82,8 +82,23 @@ impl IsolatedBackend {
             // writes a byte. The current exchange boundary is still valid.
             return Err(error(failure));
         }
-        match sent.and_then(|()| peer.receive::<BackendResult<Value>>(budget)) {
-            Ok(response) => response,
+        let reply = sent.and_then(|()| {
+            if matches!(request, Request::Query { .. }) {
+                peer.receive_query(
+                    deadline,
+                    || cancellation.is_cancelled(),
+                    &Request::CancelQuery {},
+                )
+            } else {
+                // Effectful operations need their receipt even if the caller
+                // cancels so the daemon can compensate a completed launch.
+                peer.receive(budget).map(StageQueryReply::Complete)
+            }
+        });
+        match reply {
+            Ok(StageQueryReply::Complete(response)) => response,
+            Ok(StageQueryReply::Cancelled) => Err(BackendError::new("command cancelled")),
+            Ok(StageQueryReply::TimedOut) => Err(BackendError::new("isolated query timed out")),
             Err(failure) => {
                 // A partial write or a late reply's boundary is ambiguous.
                 // Closing this connection also revokes the stage's job custody.

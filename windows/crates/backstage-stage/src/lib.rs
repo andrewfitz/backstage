@@ -45,6 +45,8 @@ pub enum Request {
         app: ProcessIdentity,
         argv: Vec<String>,
     },
+    /// Cancel the only in-flight query. This transport control has no reply.
+    CancelQuery {},
 }
 
 #[cfg(any(windows, test))]
@@ -131,5 +133,17 @@ mod tests {
         assert!(serde_json::from_value::<Request>(screenshot.clone()).is_ok());
         screenshot["source"] = json!("windowsGraphicsCapture");
         assert!(serde_json::from_value::<Request>(screenshot).is_err());
+    }
+
+    #[test]
+    fn query_cancel_has_no_app_or_operation_parameters() {
+        assert!(matches!(
+            serde_json::from_value::<Request>(json!({"operation":"cancelQuery"})),
+            Ok(Request::CancelQuery {})
+        ));
+        assert!(
+            serde_json::from_value::<Request>(json!({"operation":"cancelQuery","owner":"agent"}))
+                .is_err()
+        );
     }
 }

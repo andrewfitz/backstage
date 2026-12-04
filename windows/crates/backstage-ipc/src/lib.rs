@@ -7,6 +7,10 @@ use std::path::PathBuf;
 
 #[cfg(any(windows, test))]
 mod stage_grant;
+#[cfg(any(windows, test))]
+mod stage_query;
+#[cfg(windows)]
+pub use stage_query::StageQueryReply;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]

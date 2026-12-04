@@ -34,6 +34,12 @@ or losing custody drops the stage and terminates its remaining jobs.
 Each operation frame carries a `Request` and receives a
 `Result<serde_json::Value, BackendError>`.
 
+Stage protocol version 4 lets the authenticated parent cancel its one
+in-flight read-only query. The control frame carries no app identity and
+has no reply of its own. The parent drains the query reply before forwarding
+another command. A cancellation arriving after the query reply is
+discarded at the next request boundary. Both peers must support version 4.
+
 The requests are launch, list, windows, quit, screenshot and query. Query
 supports tree, find and wait. The daemon must authenticate the requesting agent and choose
 the corresponding owner before forwarding a frame. The stage independently

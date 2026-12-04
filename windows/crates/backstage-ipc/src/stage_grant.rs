@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 pub(crate) const STARTUP_MS: u64 = 3_500;
+const STAGE_PROTOCOL_VERSION: u32 = 4;
 const FILETIME_TICKS_PER_MS: u64 = 10_000;
 const STARTUP_TICKS: u64 = STARTUP_MS * FILETIME_TICKS_PER_MS;
 
@@ -31,7 +32,7 @@ impl Grant {
         now: u64,
     ) -> Option<Self> {
         Some(Self {
-            version: 3,
+            version: STAGE_PROTOCOL_VERSION,
             run,
             parent_pid,
             parent_birth,
@@ -48,7 +49,7 @@ impl Grant {
 
 impl Grant {
     pub fn authorizes(&self, run: &str, child_pid: u32, child_birth: u64, now: u64) -> bool {
-        self.version == 3
+        self.version == STAGE_PROTOCOL_VERSION
             && valid_run(run)
             && self.run == run
             && self.parent_pid != 0
@@ -86,7 +87,7 @@ mod tests {
         let pid = 73;
         let run = "00112233445566778899aabbccddeeff";
         let mut grant = Grant {
-            version: 3,
+            version: STAGE_PROTOCOL_VERSION,
             run: run.into(),
             parent_pid: 43,
             parent_birth: issued - 10_000,
@@ -99,9 +100,9 @@ mod tests {
             owned_window_capture: false,
         };
         assert!(grant.authorizes(run, pid, issued, issued));
-        grant.version = 2;
-        assert!(!grant.authorizes(run, pid, issued, issued));
         grant.version = 3;
+        assert!(!grant.authorizes(run, pid, issued, issued));
+        grant.version = STAGE_PROTOCOL_VERSION;
         assert!(!grant.authorizes(run, pid, issued, grant.expires));
         assert!(!grant.authorizes(run, pid, grant.child_logon - 1, issued));
         assert!(!grant.authorizes(run, pid, issued + 1, issued));
