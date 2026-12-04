@@ -47,6 +47,10 @@ pub struct FixtureHook {
     request: Request,
     thread: ThreadId,
     released: bool,
+    // A release is irreversible once the native hook has accepted it.  If
+    // writing its acknowledgement fails, keep the connection terminal rather
+    // than allowing a later poll to treat the fixture as still armed.
+    poisoned: bool,
 }
 
 impl FixtureHook {
@@ -104,6 +108,7 @@ impl FixtureHook {
             request,
             thread: thread::current().id(),
             released: false,
+            poisoned: false,
         };
         if let Err(error) = connection.acknowledge(&ready, Phase::Ready) {
             let _ = connection.release_hook();
@@ -123,6 +128,12 @@ impl FixtureHook {
         if self.released {
             return Ok(true);
         }
+        if self.poisoned {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "fixture hook release acknowledgement failed",
+            ));
+        }
         match bytes_available(&self.command)? {
             0 => Ok(false),
             1 => {
@@ -131,8 +142,17 @@ impl FixtureHook {
                 if opcode[0] != RELEASE {
                     return Err(invalid_channel());
                 }
-                let response = self.release_hook()?;
-                self.acknowledge(&response, Phase::Released)?;
+                let response = match self.release_hook() {
+                    Ok(response) => response,
+                    Err(error) => {
+                        self.poisoned = true;
+                        return Err(error);
+                    }
+                };
+                if let Err(error) = self.acknowledge(&response, Phase::Released) {
+                    self.poisoned = true;
+                    return Err(error);
+                }
                 self.released = true;
                 Ok(true)
             }
