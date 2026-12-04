@@ -59,13 +59,18 @@ def stage(args):
         "backstage-install-guard.exe": read_payload(
             args.product / "backstage-install-guard.exe", args.guard_sha256, machine),
     }
+    if args.updater_sha256 is not None:
+        files["backstage-update.exe"] = read_payload(
+            args.product / "backstage-update.exe", args.updater_sha256, machine)
     script = (INSTALLER_DIR / "Backstage.iss.in").read_text(encoding="ascii")
     script = (script.replace("@VERSION@", version)
               .replace("@ARCH@", args.arch)
               .replace("@NATIVE_ARCH@", native_arch)
               .replace("@GUARD_SHA256@", args.guard_sha256)
               .replace("@CLI_SHA256@", args.cli_sha256)
-              .replace("@TRAY_SHA256@", args.tray_sha256))
+              .replace("@TRAY_SHA256@", args.tray_sha256)
+              .replace("@WITH_UPDATER@", "1" if args.updater_sha256 is not None else "0")
+              .replace("@UPDATER_SHA256@", args.updater_sha256 or ""))
 
     # Reserve a fresh directory. The compiler reads these verified copies.
     args.stage.mkdir()
@@ -86,6 +91,7 @@ def package_arguments(description):
     parser.add_argument("--cli-sha256", required=True, help="trusted build digest for backstage.exe")
     parser.add_argument("--tray-sha256", required=True, help="trusted build digest for backstage-tray.exe")
     parser.add_argument("--guard-sha256", required=True, help="trusted build digest for backstage-install-guard.exe")
+    parser.add_argument("--updater-sha256", help="trusted build digest to include backstage-update.exe")
     parser.add_argument("--stage", required=True, type=Path, help="new staging directory")
     return parser
 

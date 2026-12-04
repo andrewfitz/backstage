@@ -8,6 +8,10 @@ Inno Setup, the MSVC linker, and the requested Rust target installed.
 python windows/installer/compose.py --arch arm64 --version 0.1.0 --product <build-directory> --cli-sha256 <cli-digest> --tray-sha256 <tray-digest> --guard-sha256 <guard-digest> --stage <new-directory>
 ```
 
+Add `--updater-sha256 <updater-digest>` to compose a package that includes
+the native, pinned `backstage-update.exe`. The launcher uses the same staged
+payload as the inner installer.
+
 Use `--arch x64` for the x64 package. If `ISCC.exe` is outside PATH, pass
 `--iscc <compiler-path>`. The compose command stages the pinned, native
 executables, compiles the matching Inno package in that fresh directory, and

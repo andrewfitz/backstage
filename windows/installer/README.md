@@ -17,6 +17,13 @@ before writing a fresh directory.
 python windows/installer/stage.py --arch arm64 --version 0.1.0 --product <build-directory> --cli-sha256 <cli-digest> --tray-sha256 <tray-digest> --guard-sha256 <guard-digest> --stage <new-directory>
 ```
 
+Add the native `backstage-update.exe` from the same build to the product
+directory and pass `--updater-sha256 <updater-digest>` to include it. Supply
+its SHA-256 from the same trusted build records. A package staged without the
+option uses the three required executables. Setup installs the updater in
+the protected app directory for explicit invocation. This package does not
+ship WinSparkle or configure a feed or background checks.
+
 Use `--arch x64` with the x64 build. On a Windows machine that already has
 Inno Setup and its preprocessor, compile from the staged directory:
 
@@ -47,8 +54,14 @@ Capture the setup log and installed file hashes.
    install it, and confirm the earlier package is refused.
 4. Before uninstall, verify that the installed daemon blocks repair and
    uninstall without stopping that daemon. After closing it normally, use
-   Apps & features to uninstall. Check the three files, version receipt and
+   Apps & features to uninstall. Check the app files, version receipt and
    uninstaller registration against the initial snapshot.
+5. For a package that includes the updater, compare the installed updater's
+   digest to the trusted build record. Repair with the same package. Then
+   apply an equal or newer package built without the updater option and
+   verify the managed updater is removed. Repeat with the updater included
+   and verify generated uninstall removes it. If an updater process prevents
+   removal, close it and retry the reported setup or uninstall failure.
 
 To include machine PATH in the qualification, first snapshot the raw registry
 value and its type. Add `/MACHINEPATH=1` to the setup arguments alongside

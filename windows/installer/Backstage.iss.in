@@ -1,4 +1,5 @@
 ; Internal app-files qualification package.
+#define WithUpdater @WITH_UPDATER@
 #if LowerCase(GetSHA256OfFile("payload\backstage.exe")) != "@CLI_SHA256@"
   #error CLI payload does not match the pinned SHA-256
 #endif
@@ -7,6 +8,12 @@
 #endif
 #if LowerCase(GetSHA256OfFile("payload\backstage-install-guard.exe")) != "@GUARD_SHA256@"
   #error Machine guard does not match the pinned SHA-256
+#endif
+
+#if WithUpdater
+  #if LowerCase(GetSHA256OfFile("payload\backstage-update.exe")) != "@UPDATER_SHA256@"
+    #error Updater payload does not match the pinned SHA-256
+  #endif
 #endif
 
 [Setup]
@@ -35,23 +42,50 @@ Source: "payload\backstage-install-guard.exe"; DestDir: "{app}"; Flags: ignoreve
 Source: "payload\backstage.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "payload\backstage-tray.exe"; DestDir: "{app}"; Flags: ignoreversion
 
+#if WithUpdater
+Source: "payload\backstage-update.exe"; DestDir: "{app}"; Flags: ignoreversion
+#endif
+
 [Registry]
 Root: HKLM64; Subkey: "Software\Backstage\AppFiles"; ValueType: string; ValueName: "Version"; ValueData: "@VERSION@.0"; Flags: uninsdeletevalue uninsdeletekeyifempty
+
+#if WithUpdater
+Root: HKLM64; Subkey: "Software\Backstage\AppFiles"; ValueType: dword; ValueName: "UpdaterOwned"; ValueData: "1"
+#endif
 
 [Code]
 const
   AppFilesKey = 'Software\Backstage\AppFiles';
   GuardName = 'backstage-install-guard.exe';
   GuardDigest = '@GUARD_SHA256@';
+  UpdaterName = 'backstage-update.exe';
+  UpdaterOwnershipValue = 'UpdaterOwned';
 
 var
   InstallationPrepared: Boolean;
   LeaseArguments: String;
   PathRegistrationFailed: Boolean;
+  UpdaterRemovalFailed: Boolean;
 
 function FixedAppDir: String;
 begin
   Result := ExpandConstant('{commonpf64}\Backstage');
+end;
+
+// A package without the updater replaces the prior uninstall log. Keep the
+// ownership receipt until setup or uninstall has removed the owned executable.
+function RemoveOwnedUpdater: Boolean;
+var
+  Filename: String;
+begin
+  Result := True;
+  if not RegValueExists(HKLM64, AppFilesKey, UpdaterOwnershipValue) then
+    Exit;
+  Filename := FixedAppDir + '\' + UpdaterName;
+  if DirExists(Filename) or (FileExists(Filename) and not DeleteFile(Filename)) then
+    Result := False
+  else
+    Result := RegDeleteValue(HKLM64, AppFilesKey, UpdaterOwnershipValue);
 end;
 
 function QualificationSelected: Boolean;
@@ -122,6 +156,13 @@ var
   InstalledVersion, PackageVersion: Int64;
 begin
   Result := '';
+  if DirExists(FixedAppDir + '\' + UpdaterName) or
+     (FileExists(FixedAppDir + '\' + UpdaterName) and
+      not RegValueExists(HKLM64, AppFilesKey, UpdaterOwnershipValue)) then
+  begin
+    Result := 'The install directory already contains an updater of unknown ownership.';
+    Exit;
+  end;
   if not RegValueExists(HKLM64, AppFilesKey, 'Version') then
   begin
     if FileExists(FixedAppDir + '\backstage.exe') or
@@ -180,6 +221,16 @@ procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep <> ssDone then
     Exit;
+#if !WithUpdater
+  if not RemoveOwnedUpdater then
+  begin
+    UpdaterRemovalFailed := True;
+    Log('Backstage could not remove its previously installed updater. Close the updater and retry setup.');
+    if not WizardSilent then
+      MsgBox('Backstage could not remove its previously installed updater. Close the updater and retry setup.', mbError, MB_OK);
+    Exit;
+  end;
+#endif
   if ExpandConstant('{param:MACHINEPATH|0}') = '1' then
   begin
     PathRegistrationFailed := not ApplyMachinePath(ExpandConstant('{tmp}\') + GuardName, 'register-path');
@@ -197,7 +248,9 @@ end;
 function GetCustomSetupExitCode: Integer;
 begin
   Result := 0;
-  if PathRegistrationFailed then
+  if UpdaterRemovalFailed then
+    Result := 1
+  else if PathRegistrationFailed then
     Result := 24;
 end;
 
@@ -218,6 +271,9 @@ begin
     IncompleteUninstall('Backstage files remain on disk. Retry uninstall before removing its machine PATH.');
   if RegValueExists(HKLM64, AppFilesKey, 'Version') then
     IncompleteUninstall('The installed Backstage version receipt remains. Retry uninstall.');
+
+  if not RemoveOwnedUpdater then
+    IncompleteUninstall('The owned Backstage updater could not be removed. Close it and retry uninstall.');
 
   GuardPath := FixedAppDir + '\' + GuardName;
   if RegValueExists(HKLM64, AppFilesKey, 'PathOwner') and not ApplyMachinePath(GuardPath, 'remove-path') then
