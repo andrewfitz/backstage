@@ -584,6 +584,11 @@ fn run(mode: &str, endpoint: &str, output: PathBuf) -> Result<()> {
     if let Some(job) = job {
         let mut guard =
             product_guard::Guard::start(job.clone(), &output.join("product-mute-journal.json"))?;
+        if sessions.find_owned(pid)?.is_some() || notices.receiver.try_recv().is_ok() {
+            return Err(
+                "fixture created a session before the production arm acknowledgement".into(),
+            );
+        }
         let tone = play(pid, &first.name, qpc_frequency, approved)?;
         let evidence = (|| -> Result<_> {
             let notice = notices.receiver.recv_timeout(Duration::from_secs(2))?;

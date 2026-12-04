@@ -122,10 +122,35 @@ impl Guard {
             .spawn(move || {
                 let mut audio = Audio::open(&worker_journal).map_err(|error| error.to_string())?;
                 let authorize = |identity| owner.authorizes(identity);
-                let mut armed = false;
+                let mut first_refresh = true;
                 let mut seen = false;
                 let passes = (|| -> Result<()> {
-                    loop {
+                    let wrong_birth = ProcessIdentity {
+                        created_at: identity.created_at ^ 1,
+                        ..identity
+                    };
+                    if audio.arm(wrong_birth, authorize)? {
+                        return Err("production arm accepted a stale process birth".into());
+                    }
+                    let before = qpc()?;
+                    if !audio.arm(identity, authorize)? {
+                        return Err("production arm refused the exact fixture identity".into());
+                    }
+                    let after = qpc()?;
+                    if worker_journal.exists() {
+                        return Err("production arm unexpectedly wrote a mute journal".into());
+                    }
+                    emit(
+                        json!({"event":"product_guard_armed","fixture_pid":identity.pid,
+                        "fixture_birth":identity.created_at,"arm_qpc":[before, after],
+                        "wrong_birth_rejected":true,"journal_written":false,"refresh_pause_ms":50}),
+                    )?;
+                    ready.send(())?;
+                    // The display daemon sleeps 50 ms after maintenance completes.
+                    while matches!(
+                        stopping.recv_timeout(Duration::from_millis(50)),
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                    ) {
                         let before = qpc()?;
                         let report = audio.guard(identity, authorize)?;
                         let after = qpc()?;
@@ -138,30 +163,14 @@ impl Guard {
                                 "production audio guard reported ambiguous or lost coverage".into(),
                             );
                         }
-                        if !armed {
-                            if report.muted != 0 || worker_journal.exists() {
-                                return Err(
-                                    "product guard encountered a session before stimulus".into()
-                                );
-                            }
-                            emit(
-                                json!({"event":"product_guard_armed","fixture_pid":identity.pid,
-                                "fixture_birth":identity.created_at,"guard_qpc":[before, after],
-                                "refresh_pause_ms":50}),
-                            )?;
-                            ready.send(())?;
-                            armed = true;
+                        if first_refresh {
+                            emit(json!({"event":"product_guard_first_refresh",
+                                "guard_qpc":[before, after],"muted":report.muted}))?;
+                            first_refresh = false;
                         }
                         if report.muted == 1 && !seen {
                             observed.send([before, after])?;
                             seen = true;
-                        }
-                        // The display daemon sleeps 50 ms after maintenance completes.
-                        if !matches!(
-                            stopping.recv_timeout(Duration::from_millis(50)),
-                            Err(mpsc::RecvTimeoutError::Timeout)
-                        ) {
-                            break;
                         }
                     }
                     Ok(())
