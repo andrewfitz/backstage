@@ -3,9 +3,11 @@
 
 use backstage_backend::LaunchRequest;
 #[cfg(any(windows, test))]
-use backstage_backend::{BackendError, BackendResult};
+use backstage_backend::{AppTarget, BackendError, BackendResult, LaunchOutcome};
 use backstage_launch::ProcessIdentity;
 use serde::{Deserialize, Serialize};
+#[cfg(any(windows, test))]
+use serde_json::{Value, json};
 use std::path::PathBuf;
 
 #[cfg(windows)]
@@ -60,6 +62,36 @@ fn validate_query(command: &str, sound: bool) -> BackendResult<()> {
 }
 
 #[cfg(any(windows, test))]
+fn launch_reply(app: &AppTarget, windows: Vec<Value>) -> BackendResult<Value> {
+    let mut reply = json!(LaunchOutcome {
+        app: app.clone(),
+        result: json!({
+            "windows": windows,
+            "capabilities": {"realInput": false, "audioMeasurement": false}
+        })
+    });
+    if backstage_ipc::encode_frame(&Ok::<_, BackendError>(&reply)).is_err() {
+        // Window discovery is supplemental to the exact launch identity.
+        reply["result"]["windows"] = json!([]);
+        reply["result"]["windowsOmitted"] = json!(true);
+        backstage_ipc::encode_frame(&Ok::<_, BackendError>(&reply))
+            .map_err(|error| BackendError::new(error.to_string()))?;
+    }
+    Ok(reply)
+}
+
+#[cfg(any(windows, test))]
+fn oversized_read_reply(operation: &str) -> BackendResult<Value> {
+    let mut error = BackendError::new(format!(
+        "isolated {operation} reply exceeds the 1 MiB limit"
+    ));
+    error
+        .details
+        .insert("maxBytes".into(), json!(backstage_ipc::MAX_FRAME_BYTES));
+    Err(error)
+}
+
+#[cfg(any(windows, test))]
 fn owned<T>(
     stored_owner: &str,
     stored_identity: ProcessIdentity,
@@ -78,7 +110,45 @@ fn owned<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+
+    #[test]
+    fn oversized_launch_keeps_identity_and_explicitly_omits_the_window_list() {
+        let target = AppTarget {
+            pid: 32,
+            birth: 101,
+            name: "Fixture".into(),
+            executable: PathBuf::from("Fixture.exe"),
+            app_id: None,
+            display: None,
+            user_owned: false,
+        };
+        let receipt = |title| {
+            let reply = launch_reply(&target, vec![json!({"title": title})]);
+            let frame = backstage_ipc::encode_frame(&reply).unwrap();
+            let decoded: BackendResult<Value> = backstage_ipc::read_frame(&frame[..]).unwrap();
+            let outcome = serde_json::from_value::<LaunchOutcome>(decoded.unwrap()).unwrap();
+            assert_eq!(outcome.app, target);
+            outcome.result
+        };
+        let normal = receipt("Owned window".into());
+        assert_eq!(normal["windows"], json!([{"title":"Owned window"}]));
+        assert!(normal.get("windowsOmitted").is_none());
+        let oversized = receipt("x".repeat(backstage_ipc::MAX_FRAME_BYTES));
+        assert_eq!(oversized["windows"], json!([]));
+        assert_eq!(oversized["windowsOmitted"], true);
+        assert_eq!(oversized["capabilities"]["realInput"], false);
+    }
+
+    #[test]
+    fn read_reply_errors_keep_the_operation_and_frame_limit() {
+        for operation in ["query", "list", "windows"] {
+            let frame = backstage_ipc::encode_frame(&oversized_read_reply(operation)).unwrap();
+            let reply: BackendResult<Value> = backstage_ipc::read_frame(&frame[..]).unwrap();
+            let error = reply.unwrap_err();
+            assert!(error.error.contains(operation));
+            assert_eq!(error.details["maxBytes"], backstage_ipc::MAX_FRAME_BYTES);
+        }
+    }
 
     #[test]
     fn apps_require_the_owner_and_full_process_identity() {

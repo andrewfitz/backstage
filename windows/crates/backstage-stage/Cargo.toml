@@ -9,6 +9,7 @@ backstage-launch = { path = "../backstage-launch" }
 serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
+backstage-ipc = { path = "../backstage-ipc" }
 serde_json = "1"
 
 [target.'cfg(windows)'.dependencies]

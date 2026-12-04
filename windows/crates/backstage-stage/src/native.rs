@@ -1,7 +1,6 @@
 use super::*;
 use backstage_backend::{
-    AppTarget, Cancellation, CommandRequest, LaunchOutcome, OperationContext, RequestedMode,
-    Strictness,
+    Cancellation, CommandRequest, OperationContext, RequestedMode, Strictness,
 };
 use backstage_capture::CaptureSource;
 use backstage_core::args::Args;
@@ -189,18 +188,21 @@ impl Stage {
                     control?;
                 }
                 stage.verify(cancellation).map_err(io::Error::other)?;
-                channel.send_or_fallback(&result, || {
-                    let mut error =
-                        BackendError::new("isolated query reply exceeds the 1 MiB limit");
-                    error
-                        .details
-                        .insert("maxBytes".into(), json!(backstage_ipc::MAX_FRAME_BYTES));
-                    Err(error)
-                })
+                channel.send_or_fallback(&result, || oversized_read_reply("query"))
             } else {
+                let operation = match &request {
+                    Request::List { .. } => Some("list"),
+                    Request::Windows { .. } => Some("windows"),
+                    _ => None,
+                };
                 let result = stage.execute(request, &custody_cancelled);
                 stage.verify(cancellation).map_err(io::Error::other)?;
-                channel.send(&result)
+                match operation {
+                    Some(operation) => {
+                        channel.send_or_fallback(&result, || oversized_read_reply(operation))
+                    }
+                    None => channel.send(&result),
+                }
             }
         };
         loop {
@@ -404,13 +406,8 @@ impl Stage {
             user_owned: false,
         };
         let windows = window_rows(&process.windows().map_err(launch_error)?);
-        let reply = Ok::<_, BackendError>(json!(LaunchOutcome {
-            app: target.clone(),
-            result: json!({"windows": windows, "capabilities": {"realInput": false, "audioMeasurement": false}})
-        }));
         // A launch must be reportable before the stage retains the job.
-        backstage_ipc::write_frame(std::io::sink(), &reply)
-            .map_err(|failure| BackendError::new(failure.to_string()))?;
+        let reply = launch_reply(&target, windows)?;
         self.verify(cancellation)?;
         self.apps.insert(
             identity.pid,
@@ -420,7 +417,7 @@ impl Stage {
                 process,
             },
         );
-        reply
+        Ok(reply)
     }
 
     fn query(
