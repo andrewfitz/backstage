@@ -3,6 +3,7 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
@@ -116,6 +117,7 @@ internal sealed partial class LimitedNativeViewer
                     waiting = null;
                     if (!GetNamedPipeClientProcessId(channel.SafePipeHandle, out peerPid) || peerPid == 0)
                         throw LastCallFailure("e5_child_rendezvous_peer");
+                    VerifyPipeSession();
                     process = OpenProcess(QueryLimitedAndSynchronize, false, peerPid);
                     if (process.IsInvalid)
                         throw LastCallFailure("e5_child_rendezvous_process");
@@ -159,6 +161,7 @@ internal sealed partial class LimitedNativeViewer
 
         private void VerifyPeer()
         {
+            VerifyPipeSession();
             uint currentPeer;
             if (!Live() || !ChildSessionProbe.E5ChildStillOwned(child, journal) ||
                 !GetNamedPipeClientProcessId(channel.SafePipeHandle, out currentPeer) || currentPeer != peerPid ||
@@ -174,6 +177,18 @@ internal sealed partial class LimitedNativeViewer
                     throw new InvalidOperationException("The child rendezvous peer is not the same unelevated user in the owned child.");
             }
         }
+
+        private void VerifyPipeSession()
+        {
+            uint peerSession;
+            if (!GetNamedPipeClientSessionId(channel.SafePipeHandle, out peerSession))
+                throw LastCallFailure("e5_child_rendezvous_session");
+            if (peerSession != child.SessionId)
+                throw new InvalidOperationException("The local pipe peer is outside the owned child session.");
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetNamedPipeClientSessionId(SafePipeHandle pipe, out uint session);
 
         public void Dispose()
         {
