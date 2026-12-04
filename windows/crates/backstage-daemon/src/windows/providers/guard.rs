@@ -3,6 +3,7 @@
 use backstage_backend::{BackendError, BackendResult};
 use backstage_guard::{
     Guard, GuardActor, GuardActorStatus, GuardDecision, GuardLease, GuardScope, GuardSlot,
+    PauseReason,
 };
 use backstage_launch::Monitor;
 
@@ -116,19 +117,30 @@ impl ActiveGuard {
         &self,
         verify_output: impl FnOnce() -> BackendResult<Output>,
     ) -> BackendResult<&Output> {
-        let valid = self.private_session.is_live()
-            && self.console_lease.is_live()
-            && verify_output().is_ok_and(|current| current == self.output)
-            && self.actor.status() == GuardActorStatus::Active
-            && self.console_lease.is_live()
-            && self.private_session.is_live();
-        if !valid {
-            self.console_lease.revoke();
-            return Err(guard_error(
-                "the native guard lost its qualified output scope",
-            ));
-        }
-        Ok(&self.output)
+        let live = || {
+            self.actor.status() == GuardActorStatus::Active
+                && self.console_lease.is_live()
+                && self.private_session.is_live()
+        };
+        let lost_scope = || guard_error("the native guard lost its qualified output scope");
+        let failure = if live() {
+            // The worker's last sample may predate a desktop or focus change.
+            // Observe on both sides of the exact output-authority check.
+            let decision = Guard::default().check(&[], &[self.output.bounds], || {
+                verify_output().is_ok_and(|current| current == self.output) && live()
+            });
+            match decision {
+                GuardDecision::Allow if live() => return Ok(&self.output),
+                GuardDecision::Allow | GuardDecision::Pause(PauseReason::SafetyUnproven) => {
+                    lost_scope()
+                }
+                GuardDecision::Pause(reason) => guard_error(reason),
+            }
+        } else {
+            lost_scope()
+        };
+        self.revoke();
+        Err(failure)
     }
 
     pub fn revoke(&self) {
