@@ -33,6 +33,10 @@ pub struct FixtureJob {
 }
 
 impl FixtureJob {
+    pub fn identity(&self) -> ProcessIdentity {
+        self.identity
+    }
+
     pub fn own(child: &Child) -> Result<Self> {
         let native = unsafe { CreateJobObjectW(None, None)? };
         let job = unsafe { OwnedHandle::from_raw_handle(native.0) };

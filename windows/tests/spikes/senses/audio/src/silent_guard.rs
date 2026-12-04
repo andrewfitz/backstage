@@ -117,7 +117,13 @@ pub fn run(pins: [&OsStr; 3], endpoint: &str, output: &Path) -> Result<()> {
             .spawn()?,
     );
     let owner = Arc::new(FixtureJob::own(&child.0)?);
-    let pid = child.0.id();
+    let identity = owner.identity();
+    let pid = identity.pid;
+    let frequency = sessions::qpc_frequency()?;
+    emit(
+        json!({"event":"ready","mode":"guard-silent","fixture_pid":pid,
+        "fixture_birth":identity.created_at,"qpc_frequency":frequency,"audio_capture":false}),
+    )?;
     let mut input = child.0.stdin.take().ok_or("missing silent worker input")?;
     let lines = ChildLines::new(
         child
@@ -133,8 +139,7 @@ pub fn run(pins: [&OsStr; 3], endpoint: &str, output: &Path) -> Result<()> {
         return Err("silent worker had a session before its arm acknowledgement".into());
     }
 
-    emit(json!({"event":"silent_guard_ready","fixture_pid":pid,
-        "qpc_frequency":sessions::qpc_frequency()?,"audio_capture":false}))?;
+    emit(json!({"event":"silent_guard_ready","fixture_pid":pid,"audio_capture":false}))?;
     sessions.require_sole_endpoint(endpoint)?;
     let dispatch = qpc()?;
     input.write_all(b"start\n")?;
