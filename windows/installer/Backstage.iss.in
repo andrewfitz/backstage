@@ -1,0 +1,37 @@
+; Generated staging input. Do not ship this package.
+#if LowerCase(GetSHA256OfFile("payload\backstage.exe")) != "@CLI_SHA256@"
+  #error CLI payload does not match the pinned SHA-256
+#endif
+#if LowerCase(GetSHA256OfFile("payload\backstage-tray.exe")) != "@TRAY_SHA256@"
+  #error Tray payload does not match the pinned SHA-256
+#endif
+
+[Setup]
+AppId={{9C2C288C-AF1D-4D09-9C7F-44409CFDA606}
+AppName=Backstage (staging only)
+AppVersion=@VERSION@
+VersionInfoVersion=@VERSION@.0
+MinVersion=10.0.26100
+ArchitecturesAllowed=@NATIVE_ARCH@
+ArchitecturesInstallIn64BitMode=@NATIVE_ARCH@
+PrivilegesRequired=admin
+DefaultDirName={commonpf64}\Backstage
+DisableDirPage=yes
+UsePreviousAppDir=no
+OutputDir=output
+OutputBaseFilename=Backstage-staging-@VERSION@-@ARCH@
+CloseApplications=no
+RestartApplications=no
+
+[Files]
+Source: "payload\backstage.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "payload\backstage-tray.exe"; DestDir: "{app}"; Flags: ignoreversion
+
+[Code]
+function InitializeSetup: Boolean;
+begin
+  Log('Backstage staging package: the machine installer coordinator is required.');
+  if not WizardSilent then
+    MsgBox('This Backstage staging package is for build validation only.', mbError, MB_OK);
+  Result := False;
+end;
