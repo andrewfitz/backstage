@@ -6,6 +6,7 @@ use backstage_backend::LaunchRequest;
 use backstage_backend::{BackendError, BackendResult};
 use backstage_launch::ProcessIdentity;
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 #[cfg(windows)]
 mod native;
@@ -29,6 +30,12 @@ pub enum Request {
         owner: String,
         app: ProcessIdentity,
         force: bool,
+    },
+    Screenshot {
+        owner: String,
+        app: ProcessIdentity,
+        cwd: PathBuf,
+        argv: Vec<String>,
     },
     Query {
         owner: String,
@@ -104,5 +111,12 @@ mod tests {
             assert!(validate_query(command, false).is_err());
         }
         assert!(validate_query("wait", true).is_err());
+        let mut screenshot = json!({
+            "operation": "screenshot", "owner": "agent", "app": app,
+            "cwd": ".", "argv": ["screenshot", "--window", "w56"]
+        });
+        assert!(serde_json::from_value::<Request>(screenshot.clone()).is_ok());
+        screenshot["source"] = json!("windowsGraphicsCapture");
+        assert!(serde_json::from_value::<Request>(screenshot).is_err());
     }
 }

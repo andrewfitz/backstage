@@ -16,6 +16,7 @@ pub(crate) struct Grant {
     pub child_logon: u64,
     pub issued: u64,
     pub expires: u64,
+    pub owned_window_capture: bool,
 }
 
 #[cfg(windows)]
@@ -29,7 +30,7 @@ impl Grant {
         now: u64,
     ) -> Option<Self> {
         Some(Self {
-            version: 1,
+            version: 2,
             run,
             parent_pid,
             parent_birth,
@@ -37,13 +38,14 @@ impl Grant {
             child_logon,
             issued: now,
             expires: now.checked_add(STARTUP_TICKS)?,
+            owned_window_capture: false,
         })
     }
 }
 
 impl Grant {
     pub fn authorizes(&self, run: &str, child_birth: u64, now: u64) -> bool {
-        self.version == 1
+        self.version == 2
             && valid_run(run)
             && self.run == run
             && self.parent_pid != 0
@@ -77,7 +79,7 @@ mod tests {
         let issued = 10 * EARLY_START_TICKS;
         let run = "00112233445566778899aabbccddeeff";
         let mut grant = Grant {
-            version: 1,
+            version: 2,
             run: run.into(),
             parent_pid: 43,
             parent_birth: issued - 10_000,
@@ -85,8 +87,12 @@ mod tests {
             child_logon: issued - 1_000,
             issued,
             expires: issued + STARTUP_TICKS,
+            owned_window_capture: false,
         };
         assert!(grant.authorizes(run, issued, issued));
+        grant.version = 1;
+        assert!(!grant.authorizes(run, issued, issued));
+        grant.version = 2;
         assert!(!grant.authorizes(run, issued, grant.expires));
         assert!(!grant.authorizes(run, grant.child_logon - 1, issued));
         assert!(!grant.authorizes(run, issued + 1, issued));

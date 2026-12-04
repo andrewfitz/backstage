@@ -3,12 +3,13 @@ use backstage_backend::{
     AppTarget, Cancellation, CommandRequest, LaunchOutcome, OperationContext, RequestedMode,
     Strictness,
 };
+use backstage_capture::CaptureSource;
 use backstage_core::args::Args;
 use backstage_launch::{
     Eligibility, IsolatedProcess, LaunchError, LaunchOptions, Monitor, Target, Window,
     launch_isolated_guarded, process_is_elevated, resolve, user_environment,
 };
-use backstage_senses::{Scene, Senses};
+use backstage_senses::{QualifiedRoutes, Scene, Senses};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, ffi::OsStr, path::PathBuf, ptr, sync::Arc};
 use windows_sys::Win32::System::{
@@ -18,8 +19,12 @@ use windows_sys::Win32::System::{
     },
     Threading::{GetCurrentProcessId, GetCurrentThreadId},
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SM_CMONITORS, SM_CXSCREEN, SM_CYSCREEN,
+use windows_sys::Win32::UI::{
+    HiDpi::{
+        DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        SetThreadDpiAwarenessContext,
+    },
+    WindowsAndMessaging::{GetSystemMetrics, SM_CMONITORS, SM_CXSCREEN, SM_CYSCREEN},
 };
 
 struct App {
@@ -56,6 +61,20 @@ impl Child {
     }
 }
 
+struct CaptureRoutes {
+    owned_window_capture: bool,
+}
+
+impl QualifiedRoutes for CaptureRoutes {
+    fn capture_source(&self, scene: &Scene) -> CaptureSource {
+        if self.owned_window_capture && (scene.snapshot_valid)() {
+            CaptureSource::WindowsGraphicsCapture
+        } else {
+            CaptureSource::Unavailable
+        }
+    }
+}
+
 pub struct Stage {
     child: Arc<Child>,
     apps: BTreeMap<u32, App>,
@@ -72,6 +91,16 @@ impl Stage {
         child_logon: i64,
         peer_is_current: impl Fn() -> bool + Send + Sync + 'static,
     ) -> BackendResult<Self> {
+        Self::with_capture(home, child_session, child_logon, peer_is_current, false)
+    }
+
+    fn with_capture(
+        home: PathBuf,
+        child_session: u32,
+        child_logon: i64,
+        peer_is_current: impl Fn() -> bool + Send + Sync + 'static,
+        owned_window_capture: bool,
+    ) -> BackendResult<Self> {
         let child = Arc::new(Child {
             session: child_session,
             logon: child_logon,
@@ -81,7 +110,12 @@ impl Stage {
         Ok(Self {
             child,
             apps: BTreeMap::new(),
-            senses: Senses::new(home),
+            senses: Senses::with_routes(
+                home,
+                Arc::new(CaptureRoutes {
+                    owned_window_capture,
+                }),
+            ),
         })
     }
 
@@ -92,12 +126,14 @@ impl Stage {
         activation: backstage_ipc::StageActivation,
         cancellation: &dyn Cancellation,
     ) -> std::io::Result<()> {
+        let _dpi = PhysicalDpi::enter()?;
         let (child_session, child_logon) = activation.child_identity();
-        let stage = Self::new(
+        let stage = Self::with_capture(
             activation.home().to_owned(),
             child_session,
             child_logon,
             activation.peer_check(),
+            activation.owned_window_capture_qualified(),
         )
         .map_err(std::io::Error::other)?;
         let channel = activation.acknowledge()?;
@@ -148,6 +184,29 @@ impl Stage {
                     .quit(force, &|| self.verify_launch(cancellation))
                     .map_err(launch_error)?;
                 json!({"ok": true, "pid": app.target.pid})
+            }
+            Request::Screenshot {
+                owner,
+                app,
+                cwd,
+                argv,
+            } => {
+                let app = self.app(&owner, app)?;
+                self.senses.capture_isolated_window(
+                    &CommandRequest {
+                        context: OperationContext {
+                            session: owner,
+                            cwd,
+                            ..Default::default()
+                        },
+                        command: "screenshot".into(),
+                        argv,
+                        targets: vec![app.target.clone()],
+                        display: None,
+                    },
+                    &self.scene(app)?,
+                    cancellation,
+                )?
             }
             Request::Query { owner, app, argv } => self.query(&owner, app, argv, cancellation)?,
         };
@@ -276,11 +335,28 @@ impl Stage {
         let args = Args::parse(&argv).map_err(|err| BackendError::new(err.to_string()))?;
         validate_query(&args.command, args.has("sound"))?;
         let app = self.app(owner, identity)?;
+        self.senses.execute(
+            &CommandRequest {
+                context: OperationContext {
+                    session: owner.to_owned(),
+                    ..Default::default()
+                },
+                command: args.command,
+                argv,
+                targets: vec![app.target.clone()],
+                display: None,
+            },
+            &self.scene(app)?,
+            cancellation,
+        )
+    }
+
+    fn scene(&self, app: &App) -> BackendResult<Scene> {
         let child = self.child.clone();
         let ownership = app.process.ownership();
         let monitor = desktop_bounds()?;
         let windows = app.process.windows().map_err(launch_error)?;
-        let scene = Scene {
+        Ok(Scene {
             monitor,
             windows,
             in_scope: Arc::new({
@@ -301,21 +377,26 @@ impl Stage {
                 child.verify().is_ok() && desktop_bounds().ok() == Some(monitor)
             }),
             refresh: Arc::new(move || ownership.windows().map_err(launch_error)),
-        };
-        self.senses.execute(
-            &CommandRequest {
-                context: OperationContext {
-                    session: owner.to_owned(),
-                    ..Default::default()
-                },
-                command: args.command,
-                argv,
-                targets: vec![app.target.clone()],
-                display: None,
-            },
-            &scene,
-            cancellation,
-        )
+        })
+    }
+}
+
+struct PhysicalDpi(DPI_AWARENESS_CONTEXT);
+
+impl PhysicalDpi {
+    fn enter() -> std::io::Result<Self> {
+        let previous =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        if previous.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self(previous))
+    }
+}
+
+impl Drop for PhysicalDpi {
+    fn drop(&mut self) {
+        unsafe { SetThreadDpiAwarenessContext(self.0) };
     }
 }
 

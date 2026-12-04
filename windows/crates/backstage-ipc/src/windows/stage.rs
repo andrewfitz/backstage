@@ -115,6 +115,14 @@ impl StageListener {
         })
     }
 
+    /// Enable only with qualification for per-window WGC in this exact child
+    /// environment. The live custody callback must end the connection if the
+    /// granted capture qualification no longer holds.
+    pub fn with_qualified_owned_window_capture(mut self) -> Self {
+        self.grant.owned_window_capture = true;
+        self
+    }
+
     pub fn run_id(&self) -> &str {
         &self.grant.run
     }
@@ -227,6 +235,10 @@ impl StageActivation {
 
     pub fn child_identity(&self) -> (u32, i64) {
         (self.child.session, self.child.logon as i64)
+    }
+
+    pub fn owned_window_capture_qualified(&self) -> bool {
+        self.grant.owned_window_capture
     }
 
     pub fn peer_check(&self) -> impl Fn() -> bool + Send + Sync + 'static {

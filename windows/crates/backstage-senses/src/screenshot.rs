@@ -1,5 +1,5 @@
 use super::{QualifiedRoutes, Scene, window_by_selector};
-use backstage_backend::{BackendError, BackendResult, Cancellation, CommandRequest};
+use backstage_backend::{BackendError, BackendMode, BackendResult, Cancellation, CommandRequest};
 use backstage_capture::{CaptureSource, ImageFormat, capture_as};
 use backstage_core::{args::Args, session::Session};
 use backstage_launch::{Monitor, Window};
@@ -14,20 +14,9 @@ pub(super) fn execute(
     request: &CommandRequest,
     routes: &dyn QualifiedRoutes,
     cancellation: &dyn Cancellation,
+    mode: BackendMode,
 ) -> BackendResult<Value> {
-    let slot = request
-        .display
-        .filter(|slot| (1..=8).contains(slot))
-        .ok_or_else(|| BackendError::new("capture requires an owned hidden display"))?;
-    if request
-        .targets
-        .iter()
-        .any(|target| target.display != Some(slot))
-    {
-        return Err(BackendError::new(
-            "capture targets span more than one display",
-        ));
-    }
+    let slot = capture_slot(mode, request, args)?;
     let (bounds, mut windows) = composition(args, scene)?;
     // EnumWindows enumerates front to back. The compositor paints back to front.
     windows.reverse();
@@ -108,8 +97,11 @@ pub(super) fn execute(
         "path": path, "width": image.width, "height": image.height, "scale": image.scale,
         "origin": {"x": i64::from(image.origin.0) - i64::from(scene.monitor.left),
                    "y": i64::from(image.origin.1) - i64::from(scene.monitor.top)},
-        "display": slot, "mode": "display",
+        "mode": mode,
     });
+    if let Some(slot) = slot {
+        result["display"] = json!(slot);
+    }
     if args.has("full") {
         result["pids"] = json!(
             request
@@ -122,6 +114,41 @@ pub(super) fn execute(
         result["pid"] = json!(request.targets[0].pid);
     }
     Ok(result)
+}
+
+fn capture_slot(
+    mode: BackendMode,
+    request: &CommandRequest,
+    args: &Args,
+) -> BackendResult<Option<u32>> {
+    let slot = match mode {
+        BackendMode::Display => Some(
+            request
+                .display
+                .filter(|slot| (1..=8).contains(slot))
+                .ok_or_else(|| BackendError::new("capture requires an owned hidden display"))?,
+        ),
+        BackendMode::Isolated => {
+            if args.has("full")
+                || args.used("display")
+                || args.opt("mode").is_some_and(|mode| mode != "isolated")
+                || request.display.is_some()
+                || request.targets.len() != 1
+                || request.targets[0].user_owned
+            {
+                return Err(BackendError::new(
+                    "isolated capture requires one managed app in the child desktop",
+                ));
+            }
+            None
+        }
+    };
+    if request.targets.iter().any(|target| target.display != slot) {
+        return Err(BackendError::new(
+            "capture targets span more than one display",
+        ));
+    }
+    Ok(slot)
 }
 
 fn source_valid(chosen: CaptureSource, routes: &dyn QualifiedRoutes, scene: &Scene) -> bool {
@@ -203,6 +230,50 @@ mod tests {
         assert!(source_valid(chosen, &policy, &scene));
         policy.0.store(false, std::sync::atomic::Ordering::Release);
         assert!(!source_valid(chosen, &policy, &scene));
+    }
+
+    #[test]
+    fn isolated_capture_refuses_other_desktops_and_foreign_windows() {
+        let request = crate::tests::request;
+        let mode = BackendMode::Isolated;
+        let mut isolated = request(&["screenshot"]);
+        let args = Args::parse(&isolated.argv).unwrap();
+        assert!(capture_slot(mode, &isolated, &args).is_err());
+        isolated.display = None;
+        assert!(capture_slot(mode, &isolated, &args).is_err());
+        isolated.targets[0].display = None;
+        assert_eq!(capture_slot(mode, &isolated, &args).unwrap(), None);
+
+        for invocation in [
+            request(&["screenshot", "--full"]),
+            request(&["screenshot", "--full", "--display", "2"]),
+            request(&["screenshot", "--full", "--mode", "isolated"]),
+        ] {
+            let args = Args::parse(&invocation.argv).unwrap();
+            assert!(capture_slot(mode, &isolated, &args).is_err());
+        }
+        let home = tempfile::tempdir().unwrap();
+        let provider = crate::Senses::new(home.path().into());
+        let mut scene = crate::tests::scene();
+        assert!(
+            provider
+                .capture_isolated_window(&isolated, &scene, &|| false)
+                .unwrap_err()
+                .error
+                .contains("capture unavailable")
+        );
+        assert!(!home.path().join("shots").exists());
+        scene.in_scope = std::sync::Arc::new(|_| false);
+        assert!(
+            provider
+                .capture_isolated_window(&isolated, &scene, &|| false)
+                .unwrap_err()
+                .error
+                .contains("outside the owned display or session")
+        );
+        assert!(!home.path().join("shots").exists());
+        isolated.targets[0].user_owned = true;
+        assert!(capture_slot(mode, &isolated, &args).is_err());
     }
 
     #[test]

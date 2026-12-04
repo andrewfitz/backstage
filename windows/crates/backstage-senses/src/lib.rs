@@ -3,7 +3,7 @@ mod accessibility;
 mod gestures;
 mod screenshot;
 
-use backstage_backend::{BackendError, BackendResult, Cancellation, CommandRequest};
+use backstage_backend::{BackendError, BackendMode, BackendResult, Cancellation, CommandRequest};
 use backstage_capture::CaptureSource;
 use backstage_core::args::Args;
 use backstage_input::Operation;
@@ -66,7 +66,7 @@ impl Scene {
 /// Native experiment results and live guard checks supplied by the display
 /// host. These decisions are never read from CLI flags or request settings.
 pub trait QualifiedRoutes: Send + Sync {
-    /// E6 must cover the requested window surfaces and desktop condition.
+    /// Captures require qualification for the requested window surfaces and desktop condition.
     fn capture_source(&self, _scene: &Scene) -> CaptureSource {
         CaptureSource::Unavailable
     }
@@ -142,6 +142,7 @@ impl Senses {
                 request,
                 self.routes.as_ref(),
                 cancellation,
+                BackendMode::Display,
             );
         }
         if matches!(args.command.as_str(), "tree" | "find" | "wait") {
@@ -198,6 +199,32 @@ impl Senses {
                 self.routes.permits_post(window, op)
             })
         }
+    }
+
+    /// Capture the single app already authenticated and scoped by the child host.
+    pub fn capture_isolated_window(
+        &self,
+        request: &CommandRequest,
+        scene: &Scene,
+        cancellation: &dyn Cancellation,
+    ) -> BackendResult<Value> {
+        cancellation.check()?;
+        scene.validate()?;
+        let args = Args::parse(&request.argv).map_err(|err| BackendError::new(err.to_string()))?;
+        if request.command != "screenshot" || args.command != request.command {
+            return Err(BackendError::new(
+                "an isolated capture requires a screenshot request",
+            ));
+        }
+        screenshot::execute(
+            &self.home,
+            &args,
+            scene,
+            request,
+            self.routes.as_ref(),
+            cancellation,
+            BackendMode::Isolated,
+        )
     }
 }
 
@@ -261,7 +288,7 @@ mod tests {
         }
     }
 
-    fn request(args: &[&str]) -> CommandRequest {
+    pub(super) fn request(args: &[&str]) -> CommandRequest {
         CommandRequest {
             command: args[0].into(),
             argv: args.iter().map(|s| (*s).into()).collect(),

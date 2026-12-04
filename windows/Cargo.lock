@@ -214,6 +214,7 @@ name = "backstage-stage"
 version = "0.1.0"
 dependencies = [
  "backstage-backend",
+ "backstage-capture",
  "backstage-core",
  "backstage-ipc",
  "backstage-launch",
