@@ -118,6 +118,13 @@ class PreventionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "run nonce mismatch"):
             self.run_checker()
 
+    def test_rejects_dropped_event_from_another_run(self):
+        self.phases["unguarded"]["events"].insert(1, {
+            "event": "cursor", "qpc": 20, "run_nonce": "0" * 32,
+        })
+        with self.assertRaisesRegex(ValueError, "run nonce mismatch"):
+            self.run_checker()
+
     def test_rejects_foreground_observation_for_a_different_owned_window(self):
         self.phases["unguarded"]["events"][1]["fixture_window"] = "0x99"
         with self.assertRaisesRegex(ValueError, "different challenger window"):

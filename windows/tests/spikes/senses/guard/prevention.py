@@ -36,17 +36,14 @@ def window_handle(row: dict[str, Any], field: str, minimum: int) -> int:
 
 def bound_log(path: Path, nonce: str, *, foreground_only: bool = False) -> list[dict[str, Any]]:
     rows = object_log(path)
+    require(all(row.get("run_nonce") == nonce for row in rows),
+            f"{path}: run nonce mismatch")
     if foreground_only:
         require(all(row.get("event") in {
             "ready", "done", "foreground", "cursor", "window_create",
             "window_destroy", "window_show", "window_hide", "window_move",
         } for row in rows), f"{path}: unknown event")
         rows = [rows[0], *(row for row in rows[1:-1] if row["event"] == "foreground"), rows[-1]]
-        identity_rows = rows
-    else:
-        identity_rows = rows
-    require(all(row.get("run_nonce") == nonce for row in identity_rows),
-            f"{path}: run nonce mismatch")
     timestamps = [number(row, "qpc", 1) for row in rows]
     require(timestamps == sorted(timestamps) and timestamps[0] < timestamps[-1],
             f"{path}: invalid QPC order")
