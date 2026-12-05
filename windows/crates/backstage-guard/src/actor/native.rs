@@ -337,6 +337,12 @@ impl Session {
         {
             return GuardActorStatus::Paused(PauseReason::ForegroundChanged);
         }
+        if self
+            .known_focus
+            .is_some_and(|known| known != (observed.foreground, observed.focus))
+        {
+            return GuardActorStatus::Paused(PauseReason::ForegroundChanged);
+        }
         for slot in &self.slots {
             if let Err(reason) = observed.check(&slot.windows, &[slot.bounds]) {
                 return GuardActorStatus::Paused(reason);
