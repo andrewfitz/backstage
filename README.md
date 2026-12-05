@@ -26,7 +26,8 @@ backstage show                        # you asked to see it: handed over, state 
 ```
 
 It ships with an [agent skill](dist/skills/backstage/SKILL.md) and an optional hook for
-**Claude Code, Codex, Grok Build and OpenCode**, which teach agents to keep their own testing
+**Claude Code, Codex, Grok Build, OpenCode, Google Antigravity, GitHub Copilot CLI, Kiro, Mistral Vibe,
+Qwen Code, Kimi Code and DeepSeek Harness (skill only)**, which teach agents to keep their own testing
 hidden and to put things on your screen only when you ask.
 
 <p align="center">
@@ -77,8 +78,9 @@ Then:
    app links it into `/opt/homebrew/bin` or `/usr/local/bin` when it starts, if it can do that
    without an administrator password. Otherwise choose **Install Command-Line Tool…** in the menu.
    The link leads into the app, so updates keep it current.
-4. **Your coding agents:** `backstage install --hooks` adds the skill and hook for Claude Code,
-   Codex, Grok Build and OpenCode.
+4. **Your coding agents:** `backstage install --hooks` adds the skill and hook for every coding
+   agent it finds: Claude Code, Codex, Grok Build, OpenCode, Antigravity, Copilot CLI, Kiro, Vibe,
+   Qwen Code, Kimi Code and DeepSeek Harness (the skill: it has no hook of its own).
 
 Everything agents run goes through the app, so the permissions belong to Backstage alone, never to
 each terminal or agent host.
@@ -230,12 +232,14 @@ apply from the moment you log in.
 ### Installing the skill and hook
 
 ```bash
-backstage install --hooks     # every agent found (or pick: --claude --codex --grok --opencode)
+backstage install --hooks     # every agent found (or pick: --claude --codex --grok --opencode
+                              #   --antigravity --copilot --kiro --vibe --qwen --kimi --deepseek)
 backstage uninstall
 ```
 
 - **Skill:** written to `skills/backstage/SKILL.md` in `~/.claude`, `~/.codex`, `~/.grok`,
-  `~/.cursor` (the Grok Build app) and `~/.config/opencode`. Grok Build and OpenCode also read
+  `~/.cursor` (the Grok Build app), `~/.config/opencode`, `~/.gemini/config` (Antigravity, app and
+  `agy`), `~/.copilot`, `~/.kiro`, `~/.vibe`, `~/.qwen`, `~/.kimi-code` and `~/.dsh` (DeepSeek Harness). Grok Build and OpenCode also read
   `~/.claude/skills`, so with Claude installed they see the skill more than once (the copies are
   identical). After upgrading
   backstage, run `backstage install` again to refresh it.
@@ -243,7 +247,10 @@ backstage uninstall
   `hooks.json` (`PreToolUse`) and the Grok Build app's `~/.cursor/hooks.json`
   (`beforeShellExecution`). For Grok Build's `grok` it's a file of its own,
   `~/.grok/hooks/backstage.json`. For OpenCode it's a plugin, `~/.config/opencode/plugins/backstage.js`,
-  that runs the same check. Your existing entries are kept, a `.backstage-bak` backup is made,
+  that runs the same check. Antigravity gets a `backstage` entry in `~/.gemini/config/hooks.json`,
+  Qwen Code a `PreToolUse` entry in `~/.qwen/settings.json`, Copilot CLI and Kiro a file of their
+  own (`~/.copilot/hooks/backstage.json`, `~/.kiro/hooks/backstage.json`), and Vibe and Kimi Code
+  a `[[hooks]]` table in `~/.vibe/hooks.toml` and `~/.kimi-code/config.toml`. Your existing entries are kept, a `.backstage-bak` backup is made,
   and running install again is safe. Restart agent sessions afterwards. Codex asks you to review
   a new or changed hook when the next session starts, and runs it only once you trust it; Grok
   Build runs your hooks only in folders you've trusted (`/hooks-trust`).
@@ -262,9 +269,11 @@ The agent decides, because it knows what you asked for. The hook makes sure it d
 
 The hook blocks the raw ways of popping things onto your screen and points the agent to `launch`
 or `show`: `open …`, running `Foo.app/Contents/MacOS/Foo`, and `osascript` that activates or
-opens an app, also inside `bash -c` and past `sudo`/`env`. Claude Code, Codex and Grok Build's `grok` get
-exit code 2 with the reason ("deny and tell the model"); the Grok Build app gets
-`{"permission": "deny"}` with the reason; OpenCode's plugin denies the permission with it.
+opens an app, also inside `bash -c` and past `sudo`/`env`. Claude Code, Codex, Grok Build's `grok`,
+Kiro, Qwen Code and Kimi Code get exit code 2 with the reason ("deny and tell the model"); the
+Grok Build app gets `{"permission": "deny"}`, Antigravity and Vibe `{"decision": "deny"}`, and
+Copilot `{"permissionDecision": "deny"}`, each with the reason; OpenCode's plugin denies the
+permission with it.
 
 - To get past the hook for something you asked for: `BACKSTAGE_SHOW=1 <command>`.
 - To turn it off: `BACKSTAGE_HOOK=off`.

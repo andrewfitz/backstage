@@ -397,7 +397,7 @@ Every public command and option not listed is the same as on the Mac, with the s
 | `tree`, `find`, `action` | UIA control types and pattern names (`invoke`, `toggle`, `expand`, `select`, `scroll-into-view`, …) |
 | `click x y`, `drag`, `hover`, `key`, `type` | Display: posted messages; may answer `needs: real-input`. Isolated: real input |
 | Input results | Add `via` and `delivery` |
-| `install` | Same four agents (`--claude`, `--codex`, `--grok`, `--opencode`). Adds `--codex --host-rule`. `hook pre-tool-use` adds `--json --host <name>` |
+| `install` | Same eleven agents (`--claude`, `--codex`, `--grok`, `--opencode`, `--antigravity`, `--copilot`, `--kiro`, `--vibe`, `--qwen`, `--kimi`, `--deepseek`). Adds `--codex --host-rule`. `hook pre-tool-use` adds `--json --host <name>` |
 | `BACKSTAGE_SHOW=1` | Also `$env:BACKSTAGE_SHOW=1; …` and `set "BACKSTAGE_SHOW=1" && …` |
 | Environment | `BACKSTAGE_HOME` defaults to `%LOCALAPPDATA%\Backstage`; `BACKSTAGE_SCALE` defaults to 1; `BACKSTAGE_MENUBAR` becomes `BACKSTAGE_TRAY`; adds `BACKSTAGE_MODE`, `BACKSTAGE_SUSPEND_TIMEOUT` |
 | Tray | The app count is drawn into the icon. Preview is a small window first, in the menu later. Adds a Mode submenu, Install Display Driver, Open Isolated Desktop, Quit Backstage. Force Quit is its own item |
@@ -556,7 +556,7 @@ Each step ships as its own preview.
 | 5d | Several displays: `--display`, `move`, `close-display`, reservations | Ports of `tests/multidisplay.sh`, `displays.sh`, `strays.sh` |
 | 5e | Sound measuring: `--audio`, `audio`, `wait --sound`, `audio record`, the tray meter | Port of `tests/audio.sh`: levels within 1 dB |
 | 5f | Preview picture in the menu, send cue, screen-reader notifications | Menu-model tests |
-| 5g | Grok Build and OpenCode | Hook cases in each payload shape; one scripted session each |
+| 5g | Grok Build, OpenCode, Antigravity, Copilot CLI, Kiro, Vibe, Qwen Code, Kimi Code | Hook cases in each payload shape; one scripted session each |
 | 5h | The remaining display-change handling: Remote Desktop, user switching, graphics resets | No managed window on a user's or remote viewer's output in any of them |
 
 ### Phase 6: hardening
@@ -671,8 +671,9 @@ Backstage turned it on and nothing else uses it, and delete the files.
 
 ## 9. Agent integrations
 
-Four agents, as in the Mac's current tree: Claude Code, Codex, Grok Build and OpenCode. Only
-the current version of each. `install` writes the skill and, with `--hooks`, merges one hook
+Eleven agents, as in the Mac's current tree: Claude Code, Codex, Grok Build, OpenCode, Google
+Antigravity (app and `agy` CLI), GitHub Copilot CLI, Kiro CLI, Mistral Vibe, Qwen Code, Kimi
+Code and DeepSeek Harness (skill only, `%USERPROFILE%\.dsh\skills`). Only the current version of each (Gemini CLI, which Antigravity CLI replaced for free-tier users, is not covered). `install` writes the skill and, with `--hooks`, merges one hook
 entry into the agent's own configuration; `uninstall` removes exactly what `installed.json`
 recorded and leaves everything else.
 
@@ -687,6 +688,12 @@ install targets: its terminal agent `grok`, and its desktop app, which still use
 | Grok Build, `grok` | `%USERPROFILE%\.grok\skills\backstage\` | Its own file `%USERPROFILE%\.grok\hooks\backstage.json`, `PreToolUse`, matcher `Bash` |
 | Grok Build, desktop app | `%USERPROFILE%\.cursor\skills\backstage\` | `%USERPROFILE%\.cursor\hooks.json`, `beforeShellExecution`, PowerShell form |
 | OpenCode 2 | `%USERPROFILE%\.config\opencode\skills\backstage\` | A plugin file that calls `backstage.exe hook pre-tool-use` directly |
+| Antigravity | `%USERPROFILE%\.gemini\config\skills\backstage\` | `%USERPROFILE%\.gemini\config\hooks.json`, a top-level `backstage` entry, `PreToolUse`, matcher `^run_command$` (command in `toolCall.args.CommandLine`), timeout 5 s |
+| Copilot CLI | `%USERPROFILE%\.copilot\skills\backstage\` | Its own file `%USERPROFILE%\.copilot\hooks\backstage.json`, `version: 1`, `preToolUse`, matcher `powershell`, `timeoutSec: 5` (a timeout fails open; any other hook failure denies, so the command must step aside when backstage is missing). The Windows command field (`powershell` or the cross-platform `command`) is for E12 to confirm |
+| Kiro CLI | `%USERPROFILE%\.kiro\skills\backstage\` | Its own file `%USERPROFILE%\.kiro\hooks\backstage.json`, `version: "v1"`, trigger `PreToolUse`, matcher `^execute_pwsh$` |
+| Mistral Vibe | `%USERPROFILE%\.vibe\skills\backstage\` | A `[[hooks]]` table named `backstage` in `%USERPROFILE%\.vibe\hooks.toml`, `type = "pre_tool"`; its Windows shell tool's name is for E12 to confirm |
+| Qwen Code | `%USERPROFILE%\.qwen\skills\backstage\` | `%USERPROFILE%\.qwen\settings.json`, `PreToolUse`, matcher `^run_shell_command$` |
+| Kimi Code | `%USERPROFILE%\.kimi-code\skills\backstage\` | A `[[hooks]]` table in `%USERPROFILE%\.kimi-code\config.toml` with only `event`, `matcher`, `command`, `timeout` (other keys stop Kimi loading its config); its Windows shell tool's name is for E12 to confirm |
 
 Every hook command names the installed `backstage.exe` by absolute path, in the form the
 host's shell needs: exec form where there is one; `& 'C:\Program Files\Backstage\backstage.exe' …`
@@ -700,6 +707,10 @@ runs with a repository as its working directory.
 | `claude`, `codex` | `{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "…"}}` |
 | `grok` | `{"decision": "deny", "reason": "…"}` [12] |
 | `grok-app` | `{"permission": "deny", "user_message": "…", "agent_message": "…"}`; allows with `{"permission": "allow"}` |
+| `antigravity` | `{"decision": "deny", "reason": "…"}`; allows with `{"decision": "allow"}` (a decision is required) |
+| `vibe` | `{"decision": "deny", "reason": "…"}` (Vibe treats a non-zero exit as a hook failure, not a deny) |
+| `copilot` | `{"permissionDecision": "deny", "permissionDecisionReason": "…"}` |
+| `kiro`, `qwen`, `kimi` | `{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "…"}}` (Kiro 3.4+; Kiro's exact nesting is for E12 to confirm); exit 2 with stderr also works for all three |
 | OpenCode's plugin | Exit status 2 and stderr (no shell in between) |
 
 The hook fails open: a missing or crashed hook must not stop every shell command. Where and
@@ -806,7 +817,7 @@ on real hardware.
 ## 12. What I need from the user
 
 - The two Windows VMs in UTM: let me create them, or create them and tell me their names.
-- Sign Claude Code and Codex in once inside the ARM64 VM (Grok Build and OpenCode later).
+- Sign Claude Code and Codex in once inside the ARM64 VM (the other agents later).
 - The Sparkle key: sign each release's installers and manifest on this Mac, or let me run
   `sign_update` here.
 - Say when to push, tag and release. A standing yes to pushing work branches would let CI run

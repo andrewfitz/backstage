@@ -2,6 +2,12 @@
 
 ## 1.5.2
 
+- **More agents:** `backstage install` now covers Google Antigravity (its app and `agy` CLI,
+  `~/.gemini/config`), GitHub Copilot CLI, Kiro CLI, Mistral Vibe, Qwen Code, Kimi Code and DeepSeek Harness (the
+  skill only, in `~/.dsh/skills`: it has no hook of its own), and
+  `--hooks` adds the hook for each (`--antigravity`, `--copilot`, `--kiro`, `--vibe`, `--qwen`,
+  `--kimi`, `--deepseek` pick them). Each gets the deny in the form it reads: exit 2 for Kiro, Qwen Code and
+  Kimi Code, JSON for Antigravity, Copilot and Vibe. Sessions started by them are named in the menu.
 - **Grok Build** (which replaced Cursor on 30 November) is one agent: `backstage install --grok`
   covers its terminal agent, `grok`, and its desktop app. `grok`'s hook is now a file of its own,
   `~/.grok/hooks/backstage.json`, instead of a block in `~/.grok/config.toml` (Grok rewrites

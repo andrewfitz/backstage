@@ -15,8 +15,34 @@ echo "== hook decisions"
 # expect: 2 = blocked, 0 = allowed
 check() {
     local expect=$1 cmd=$2 code payload
-    for shape in claude codex-cmd codex-argv grok cursor-tool cursor-shell; do
+    for shape in claude codex-cmd codex-argv grok cursor-tool cursor-shell qwen kimi kiro antigravity copilot copilot-string vibe vibe-bg; do
         case $shape in
+            antigravity|copilot|copilot-string|vibe|vibe-bg)
+                # These read a JSON decision on stdout (exit 0); the installed command names the agent.
+                case $shape in
+                    antigravity) agent=antigravity; payload=$(jq -n --arg c "$cmd" '{hookEventName:"PreToolUse",stepIdx:3,toolCall:{id:"toolu_01",name:"run_command",args:{CommandLine:$c,WaitMsBeforeAsync:5000}}}') ;;
+                    copilot) agent=copilot; payload=$(jq -n --arg c "$cmd" '{timestamp:1704614400000,cwd:"/tmp",toolName:"bash",toolArgs:{command:$c}}') ;;
+                    copilot-string) agent=copilot; payload=$(jq -n --arg c "$cmd" '{timestamp:1704614400000,cwd:"/tmp",toolName:"bash",toolArgs:({command:$c}|tostring)}') ;;
+                    vibe) agent=vibe; payload=$(jq -n --arg c "$cmd" '{hook_event_name:"pre_tool",tool_name:"file_system.bash",tool_call_id:"call_42",tool_input:{command:$c}}') ;;
+                    vibe-bg) agent=vibe; payload=$(jq -n --arg c "$cmd" '{hook_event_name:"pre_tool",tool_name:"process.start",tool_call_id:"call_43",tool_input:{command:$c}}') ;;
+                esac
+                code=0
+                printf '%s' "$payload" | "$bin" hook pre-tool-use "$agent" > "$scratch/hook.out" 2>/dev/null || code=$?
+                case $agent in
+                    copilot) got=$(jq -r '.permissionDecision // "allow"' "$scratch/hook.out" 2>/dev/null); why=$(jq -r '.permissionDecisionReason // ""' "$scratch/hook.out" 2>/dev/null) ;;
+                    vibe) got=$(jq -r '.decision // "allow"' "$scratch/hook.out" 2>/dev/null); why=$(jq -r '.reason // ""' "$scratch/hook.out" 2>/dev/null) ;;
+                    # Antigravity requires a decision, allow included.
+                    antigravity) got=$(jq -r '.decision' "$scratch/hook.out" 2>/dev/null); why=$(jq -r '.reason // ""' "$scratch/hook.out" 2>/dev/null) ;;
+                esac
+                # Copilot and Vibe read no output as no objection.
+                [ -s "$scratch/hook.out" ] || [ "$agent" = antigravity ] || got=allow
+                want=$([ "$expect" = 2 ] && echo deny || echo allow)
+                if [ "$code" != 0 ] || [ "$got" != "$want" ]; then bad "[$shape] expected $want (exit 0), got '$got' (exit $code): $cmd"; return; fi
+                if [ "$expect" = 2 ] && ! printf '%s' "$why" | grep -q "backstage launch"; then bad "[$shape] no guidance in the reason"; return; fi
+                continue ;;
+            qwen)       payload=$(jq -n --arg c "$cmd" '{hook_event_name:"PreToolUse",tool_name:"run_shell_command",tool_input:{command:$c,is_background:false}}') ;;
+            kimi)       payload=$(jq -n --arg c "$cmd" '{hook_event_name:"PreToolUse",session_id:"s",client_type:"kimi_code_cli",tool_name:"Bash",tool_input:{command:$c},tool_call_id:"c1"}') ;;
+            kiro)       payload=$(jq -n --arg c "$cmd" '{hook_event_name:"PreToolUse",session_id:"s",tool_name:"execute_bash",tool_input:{command:$c}}') ;;
             cursor-tool) payload=$(jq -n --arg c "$cmd" '{hook_event_name:"preToolUse",tool_name:"Shell",tool_input:{command:$c,working_directory:"/tmp"}}') ;;
             cursor-shell)
                 # Cursor's beforeShellExecution answers in JSON on stdout, exit 0, allow or deny.
@@ -131,7 +157,9 @@ done
 
 echo "== install / uninstall (throwaway HOME)"
 H="$scratch/home"
-mkdir -p "$H/.claude" "$H/.codex" "$H/.grok" "$H/.cursor" "$H/.config/opencode"
+mkdir -p "$H/.claude" "$H/.codex" "$H/.grok" "$H/.cursor" "$H/.config/opencode" \
+    "$H/.gemini/config" "$H/.copilot" "$H/.kiro" "$H/.vibe" "$H/.qwen" "$H/.kimi-code" "$H/.dsh"
+printf 'default_model = "kimi-k3"\n' > "$H/.kimi-code/config.toml"
 echo '{"version": 1, "hooks": {"afterFileEdit": [{"command": "./hooks/format.sh"}]}}' > "$H/.cursor/hooks.json"
 # Pre-existing user config that must survive untouched.
 cat > "$H/.claude/settings.json" <<'JSON'
@@ -142,7 +170,7 @@ printf 'model = "grok-4"\n\n[ui]\ntheme = "dark"\n' > "$H/.grok/config.toml"
 
 HOME=$H "$bin" install --hooks > "$H/out1.json" || bad "install failed: $(cat "$H/out1.json")"
 HOME=$H "$bin" install --hooks > "$H/out2.json" || bad "second install failed"
-for d in .claude .codex .grok .cursor .config/opencode; do
+for d in .claude .codex .grok .cursor .config/opencode .gemini/config .copilot .kiro .vibe .qwen .kimi-code .dsh; do
     [ -s "$H/$d/skills/backstage/SKILL.md" ] && ok "$d skill installed" || bad "$d skill missing"
     head -3 "$H/$d/skills/backstage/SKILL.md" | grep -q '^name: backstage' || bad "$d skill frontmatter"
 done
@@ -166,6 +194,27 @@ printf '%s' "$cursor_cmd" > "$scratch/cursor-hook.sh"
 printf '%s' '{"hook_event_name":"beforeShellExecution","command":"open -a Safari"}' > "$scratch/cursor-in.json"
 (cd "$H/.cursor" && /bin/sh "$scratch/cursor-hook.sh" < "$scratch/cursor-in.json") | jq -e '.permission == "deny"' > /dev/null \
     && ok "the installed Grok Build app command denies open" || bad "installed Grok Build app command: $cursor_cmd"
+# Each new agent's installed command, run through a shell as the agent would, denies `open`.
+deny_check() {  # name, command, payload, jq test on stdout (or "exit2")
+    local code=0 out
+    out=$(printf '%s' "$3" | /bin/sh -c "$2" 2>/dev/null) || code=$?
+    if [ "$4" = exit2 ]; then [ "$code" = 2 ]; else [ "$code" = 0 ] && printf '%s' "$out" | jq -e "$4" > /dev/null; fi \
+        && ok "the installed $1 command denies open" || bad "installed $1 command ($2): exit $code, $out"
+}
+toml_hook() { python3 -c 'import sys,tomllib; print(tomllib.load(open(sys.argv[1],"rb"))["hooks"][-1]["command"])' "$1"; }
+deny_check "Qwen Code" "$(jq -r '.hooks.PreToolUse[0].hooks[0].command' "$H/.qwen/settings.json")" \
+    '{"hook_event_name":"PreToolUse","tool_name":"run_shell_command","tool_input":{"command":"open -a Safari"}}' exit2
+deny_check "Kimi Code" "$(toml_hook "$H/.kimi-code/config.toml")" \
+    '{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"open -a Safari"}}' exit2
+deny_check "Kiro" "$(jq -r '.hooks[0].action.command' "$H/.kiro/hooks/backstage.json")" \
+    '{"hook_event_name":"PreToolUse","tool_name":"execute_bash","tool_input":{"command":"open -a Safari"}}' exit2
+deny_check "Copilot" "$(jq -r '.hooks.preToolUse[0].bash' "$H/.copilot/hooks/backstage.json")" \
+    '{"toolName":"bash","toolArgs":{"command":"open -a Safari"}}' '.permissionDecision == "deny"'
+deny_check "Antigravity" "$(jq -r '.backstage.PreToolUse[0].hooks[0].command' "$H/.gemini/config/hooks.json")" \
+    '{"hookEventName":"PreToolUse","toolCall":{"name":"run_command","args":{"CommandLine":"open -a Safari"}}}' '.decision == "deny"'
+deny_check "Vibe" "$(toml_hook "$H/.vibe/hooks.toml")" \
+    '{"hook_event_name":"pre_tool","tool_name":"file_system.bash","tool_input":{"command":"open -a Safari"}}' '.decision == "deny"'
+grep -q '^default_model = "kimi-k3"$' "$H/.kimi-code/config.toml" && ok "kimi config kept" || bad "kimi config damaged"
 plugin="$H/.config/opencode/plugins/backstage.js"
 head -1 "$plugin" | grep -q '^// backstage-managed-plugin' && ok "opencode plugin installed" || bad "opencode plugin missing"
 if command -v node > /dev/null; then
@@ -179,7 +228,7 @@ else
 fi
 
 HOME=$H "$bin" uninstall > "$H/out3.json" || bad "uninstall failed"
-for d in .claude .codex .grok .cursor .config/opencode; do [ ! -e "$H/$d/skills/backstage" ] || bad "$d skill not removed"; done
+for d in .claude .codex .grok .cursor .config/opencode .gemini/config .copilot .kiro .vibe .qwen .kimi-code .dsh; do [ ! -e "$H/$d/skills/backstage" ] || bad "$d skill not removed"; done
 [ ! -e "$plugin" ] && ok "opencode plugin removed" || bad "opencode plugin left behind"
 jq -e '(.hooks.beforeShellExecution == null) and .hooks.afterFileEdit[0].command == "./hooks/format.sh"' "$H/.cursor/hooks.json" >/dev/null \
     && ok "grok build app hook removed, the rest kept" || bad "grok build app hooks after uninstall: $(cat "$H/.cursor/hooks.json")"
@@ -188,11 +237,13 @@ echo '// my own plugin' > "$plugin"
 HOME=$H "$bin" install --opencode --hooks > /dev/null 2>&1 && bad "install overwrote a different plugin" || ok "install refuses a different plugin"
 HOME=$H "$bin" uninstall --opencode > /dev/null
 grep -q 'my own plugin' "$plugin" && ok "uninstall keeps a different plugin" || bad "uninstall removed a different plugin"
-grep -rq 'backstage-managed-hook' "$H/.claude/settings.json" "$H/.codex/hooks.json" "$H/.grok" && bad "hook left behind" || ok "uninstall removed skills + hooks"
+grep -rqs --exclude='*.backstage-bak' 'hook pre-tool-use' "$H/.claude/settings.json" "$H/.codex/hooks.json" "$H/.grok" "$H/.gemini/config" "$H/.copilot" "$H/.kiro" \
+    "$H/.vibe" "$H/.qwen/settings.json" "$H/.kimi-code/config.toml" && bad "hook left behind" || ok "uninstall removed skills + hooks"
 [ ! -e "$H/.grok/hooks/backstage.json" ] && ok "grok build hook file removed" || bad "grok build hook file left behind"
 jq -e '([.hooks.PreToolUse[].hooks[].command] == ["/usr/local/bin/other-guard"]) and .model == "opus"' "$H/.claude/settings.json" >/dev/null \
     && ok "claude settings intact after uninstall" || bad "claude settings after uninstall"
 grep -q 'theme = "dark"' "$H/.grok/config.toml" && ok "grok config intact after uninstall" || bad "grok after uninstall"
+[ "$(cat "$H/.kimi-code/config.toml")" = 'default_model = "kimi-k3"' ] && ok "kimi config back as it was" || bad "kimi config after uninstall: $(cat "$H/.kimi-code/config.toml")"
 
 echo "== dist skill in sync"
 diff <("$bin" skill) dist/skills/backstage/SKILL.md >/dev/null && ok "dist/skills/backstage/SKILL.md matches binary" || bad "dist skill stale: run make dist"

@@ -16,7 +16,7 @@ with tempfile.TemporaryDirectory(prefix="backstage agent's home ") as temp:
         p = subprocess.run([cli, *args], env=env, capture_output=True)
         assert p.returncode == (0 if success else 1), (args, p)
 
-    for agent, filename in [("claude", "settings.json"), ("codex", "hooks.json")]:
+    for agent, filename in [("claude", "settings.json"), ("codex", "hooks.json"), ("qwen", "settings.json")]:
         root = home / ("." + agent)
         root.mkdir()
         config = root / filename
@@ -94,6 +94,101 @@ with tempfile.TemporaryDirectory(prefix="backstage agent's home ") as temp:
     run("install", "--grok", "--hooks")
     run("uninstall", "--grok")
     assert not hook_file.exists()
+
+    def words(command):
+        return shlex.split(command, comments=True)
+
+    # Antigravity: our own "backstage" entry in ~/.gemini/config/hooks.json; the reply is JSON.
+    hooks = home / ".gemini/config/hooks.json"
+    hooks.parent.mkdir(parents=True)
+    theirs = {"lint": {"PostToolUse": [{"matcher": "", "hooks": [{"command": "lint"}]}]}}
+    hooks.write_text(json.dumps(theirs))
+    run("install", "--antigravity", "--hooks")
+    installed = hooks.read_bytes()
+    run("install", "--antigravity", "--hooks")
+    assert hooks.read_bytes() == installed
+    doc = json.loads(installed)
+    assert doc["lint"] == theirs["lint"]
+    pre = doc["backstage"]["PreToolUse"]
+    assert pre[0]["matcher"] == "^run_command$" and pre[0]["hooks"][0]["timeout"] == 5
+    assert words(pre[0]["hooks"][0]["command"]) == [str(cli), "hook", "pre-tool-use", "antigravity"]
+    assert (home / ".gemini/config/skills/backstage/SKILL.md").exists()
+    run("uninstall", "--antigravity")
+    assert json.loads(hooks.read_text()) == theirs
+    hooks.write_text(json.dumps({"backstage": {"Stop": []}}))
+    run("install", "--antigravity", "--hooks", success=False)
+    run("uninstall", "--antigravity")
+    assert json.loads(hooks.read_text()) == {"backstage": {"Stop": []}}
+
+    # Copilot and Kiro: a hooks file of our own.
+    for agent, check in [
+        ("copilot", lambda d: (d["version"] == 1 and d["hooks"]["preToolUse"][0]["matcher"] == "bash"
+                               and d["hooks"]["preToolUse"][0]["timeoutSec"] == 5
+                               and d["hooks"]["preToolUse"][0]["bash"].startswith("[ -x ")
+                               and words(d["hooks"]["preToolUse"][0]["bash"])[-4:] == [str(cli), "hook", "pre-tool-use", "copilot"])),
+        ("kiro", lambda d: (d["version"] == "v1" and d["hooks"][0]["trigger"] == "PreToolUse"
+                            and d["hooks"][0]["matcher"] == "^execute_bash$" and d["hooks"][0]["timeout"] == 5
+                            and words(d["hooks"][0]["action"]["command"]) == [str(cli), "hook", "pre-tool-use"])),
+    ]:
+        own = home / ("." + agent) / "hooks/backstage.json"
+        run("install", "--" + agent, "--hooks")
+        installed = own.read_bytes()
+        assert check(json.loads(installed)), installed
+        run("install", "--" + agent, "--hooks")
+        assert own.read_bytes() == installed
+        assert (home / ("." + agent) / "skills/backstage/SKILL.md").exists()
+        if agent == "copilot":
+            # Copilot denies the call when a hook fails: with backstage gone, the hook steps aside.
+            command = json.loads(installed)["hooks"]["preToolUse"][0]["bash"]
+            payload = b'{"toolName":"bash","toolArgs":{"command":"open -a Safari"}}'
+            denied = subprocess.run(["/bin/sh", "-c", command], input=payload, capture_output=True)
+            assert denied.returncode == 0 and json.loads(denied.stdout)["permissionDecision"] == "deny", denied
+            moved = cli.with_name("moved")
+            cli.rename(moved)
+            gone = subprocess.run(["/bin/sh", "-c", command], input=payload, capture_output=True)
+            moved.rename(cli)
+            assert gone.returncode == 0 and gone.stdout == b"", gone
+        run("uninstall", "--" + agent)
+        assert not own.exists()
+        own.write_text('{"version": 1, "hooks": {}}')
+        run("install", "--" + agent, "--hooks", success=False)
+        run("uninstall", "--" + agent)
+        assert own.read_text() == '{"version": 1, "hooks": {}}'
+
+    # Vibe (~/.vibe/hooks.toml) and Kimi Code (~/.kimi-code/config.toml): a [[hooks]] table.
+    import tomllib
+    for agent, folder, filename, table in [
+        ("vibe", ".vibe", "hooks.toml", {"name": "backstage", "type": "pre_tool", "match": "re:bash|process_start", "timeout": 5}),
+        ("kimi", ".kimi-code", "config.toml", {"event": "PreToolUse", "matcher": "^Bash$", "timeout": 5}),
+    ]:
+        config = home / folder / filename
+        config.parent.mkdir()
+        original = 'model = "x"\n\n[[hooks]]\nname = "mine"\nevent = "Stop"\ncommand = "echo hi"\n\n[ui]\ntheme = "dark"'
+        config.write_text(original)
+        run("install", "--" + agent, "--hooks")
+        installed = config.read_bytes()
+        run("install", "--" + agent, "--hooks")
+        assert config.read_bytes() == installed
+        doc = tomllib.loads(installed.decode())
+        assert doc["model"] == "x" and doc["ui"] == {"theme": "dark"}
+        ours = doc["hooks"][-1]
+        expected = [str(cli), "hook", "pre-tool-use"] + (["vibe"] if agent == "vibe" else [])
+        assert words(ours.pop("command")) == expected and ours == table, ours
+        assert doc["hooks"][0]["command"] == "echo hi"
+        run("uninstall", "--" + agent)
+        assert config.read_text() == original + "\n", config.read_text()
+        # A tool that rewrites its own config drops our marker comments: the table is still found.
+        run("install", "--" + agent, "--hooks")
+        config.write_text("\n".join(l for l in config.read_text().splitlines() if not l.startswith("# ")) + "\n")
+        run("uninstall", "--" + agent)
+        assert tomllib.loads(config.read_text())["hooks"] == [{"name": "mine", "event": "Stop", "command": "echo hi"}]
+        config.write_text("hooks = []\n")
+        run("install", "--" + agent, "--hooks", success=False)
+        assert config.read_text() == "hooks = []\n"
+        config.unlink()
+        run("install", "--" + agent, "--hooks")
+        run("uninstall", "--" + agent)
+        assert config.exists() == (agent == "kimi")
 
     settings = state / "settings.json"
     settings.write_text("{this is malformed")
