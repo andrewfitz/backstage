@@ -125,8 +125,12 @@ static void CALLBACK observe(HWINEVENTHOOK, DWORD event, HWND window, LONG objec
         } else if (event == EVENT_OBJECT_HIDE) {
             kind = "window_hide";
         }
-        std::printf("{\"event\":\"%s\",\"window\":\"%p\",\"tick32_ms\":%lu}\n",
+        std::printf("{\"event\":\"%s\",\"window\":\"%p\",\"tick32_ms\":%lu",
                     kind, static_cast<void*>(window), eventTime);
+        if (sinkPid) {
+            std::printf(",\"run_nonce\":\"%ls\"", runNonce);
+        }
+        std::puts("}");
     }
     std::fflush(stdout);
 }
