@@ -77,6 +77,11 @@ def sink_stream(path: Path, nonce: str | None = None) -> list[Key]:
     return [Key.from_row(row) for row in rows]
 
 
+def require_run_nonce(path: Path, rows: list[dict[str, Any]], nonce: str) -> None:
+    require(all(row.get("run_nonce") == nonce for row in rows),
+            f"{path}: record run nonce mismatch")
+
+
 def check_e8(args: argparse.Namespace) -> dict[str, Any]:
     require(1 <= len(args.sequence) <= 200 and all(char in TEST_KEYS for char in args.sequence),
             "use 1 to 200 US-layout letters drawn from asdfjkl")
@@ -87,6 +92,14 @@ def check_e8(args: argparse.Namespace) -> dict[str, Any]:
     nonces = {name: rows[0].get("run_nonce") for name, rows in logs.items()}
     require(all(isinstance(nonce, str) and re.fullmatch(r"[0-9a-f]{32}", nonce or "")
                 for nonce in nonces.values()), "E8 logs require a valid run nonce")
+    for name, rows in logs.items():
+        require_run_nonce({
+            "baseline": args.keys_baseline,
+            "challenge_keys": args.keys_challenge,
+            "challenge_events": args.events_challenge,
+            "guarded_keys": args.keys_guarded,
+            "guarded_events": args.events_guarded,
+        }[name], rows, nonces[name])
     require(nonces["challenge_keys"] == nonces["challenge_events"],
             "challenge key and foreground logs have different run nonces")
     require(nonces["guarded_keys"] == nonces["guarded_events"],
