@@ -60,8 +60,8 @@ error. Sessions keep cooperating agents out of each other's way; they aren't a s
 boundary. The session is worked out per command, first match wins:
 
 1. `BACKSTAGE_SESSION=<name>`, if set and non-empty. `legacy` and `user` are reserved.
-2. The nearest agent process above the command (claude, codex, grok, gemini,
-   opencode, aider, amp, goose, including one run by `node`, `python`, `bun` or `deno`, which
+2. The nearest agent process above the command (claude, codex, grok, agy, gemini, copilot,
+   kiro, vibe, qwen, kimi, dsh, opencode, aider, amp, goose, including one run by `node`, `python`, `bun` or `deno`, which
    is recognised from its arguments), using that agent's own session variable if it sets one
    in its shells: `CLAUDE_CODE_SESSION_ID` (Claude Code; checked against `CLAUDE_PID`),
    `CODEX_THREAD_ID` (Codex), `GROK_SESSION_ID` (Grok Build). A variable only counts for the
@@ -813,9 +813,12 @@ this from root; `doctor` says when it's worth running (`leftoverDisplays`).
 
 ## Agent integration
 
-### `install [--claude] [--codex] [--grok] [--opencode] [--hooks]`
+### `install [--claude] [--codex] [--grok] [--opencode] [--antigravity] [--copilot] [--kiro] [--vibe] [--qwen] [--kimi] [--deepseek] [--hooks]`
 Writes the skill to `<agent dir>/skills/backstage/SKILL.md` (`~/.claude`, `~/.codex`, `~/.grok`,
-`~/.cursor`, `~/.config/opencode`). `--grok` is Grok Build: its terminal agent (`grok`, in
+`~/.cursor`, `~/.config/opencode`, `~/.gemini/config`, `~/.copilot`, `~/.kiro`, `~/.vibe`, `~/.qwen`,
+`~/.kimi-code`, `~/.dsh`). `--deepseek` is DeepSeek Harness (`dsh`), which gets the skill only: it has
+no hook of its own. `--antigravity` is Google Antigravity: its app and its `agy` CLI share
+`~/.gemini/config` (Gemini CLI isn't covered: Google moved its free tier to Antigravity CLI in June 2026). `--grok` is Grok Build: its terminal agent (`grok`, in
 `~/.grok`) and its desktop app (which keeps its hooks and skills in `~/.cursor`). With no agent
 flags, it installs for every agent whose config directory exists. (Grok Build and OpenCode also
 read `~/.claude/skills`, so with Claude installed they see the same skill more than once; the
@@ -831,30 +834,46 @@ and backing the file up to `*.backstage-bak` first:
 | Grok Build (`grok`) | `~/.grok/hooks/backstage.json`, a file of backstage's own | `Bash`, `run_terminal_command`, `run_terminal_cmd` |
 | Grok Build (app) | `~/.cursor/hooks.json` | the `beforeShellExecution` event (every shell command) |
 | OpenCode | `~/.config/opencode/plugins/backstage.js` | a plugin whose permission hook checks each `shell` command |
+| Antigravity (app and `agy`) | `~/.gemini/config/hooks.json`, the `backstage` entry | `run_command` |
+| Copilot CLI | `~/.copilot/hooks/backstage.json`, a file of backstage's own | `bash` |
+| Kiro CLI | `~/.kiro/hooks/backstage.json`, a file of backstage's own | `execute_bash` |
+| Mistral Vibe | `~/.vibe/hooks.toml`, a `[[hooks]]` table named `backstage` | `bash`, `process_start` |
+| Qwen Code | `~/.qwen/settings.json` | `run_shell_command` |
+| Kimi Code | `~/.kimi-code/config.toml`, a `[[hooks]]` table | `Bash` |
 
 The Grok Build app gets its decision as JSON on stdout (`{"permission": "allow"}` or `"deny"` with
 `user_message` and `agent_message`). The OpenCode plugin runs `backstage hook pre-tool-use` for
 each shell command and denies the call with the hook's message; it's a file of backstage's own
 (first line `// backstage-managed-plugin`), and install refuses to replace a different file there.
+The same goes for Copilot's and Kiro's hook files and Antigravity's `backstage` entry. The TOML
+tables sit between `# >>> backstage hook` marker comments; a table running backstage's hook is
+recognised without them too, since Vibe and Kimi Code can rewrite those files. Install refuses a
+TOML file that sets `hooks = [...]` inline, which can't be mixed with `[[hooks]]` tables.
 
 Running install again is safe. Restart agent sessions afterwards (OpenCode loads plugins when it
 starts). Codex runs a new or changed hook only after you trust it: the next session asks you to
 review it (**Review hooks**, or **Trust all and continue**). Grok Build runs your hooks only in
 folders you've trusted (`/hooks-trust`); `/hooks` shows what loaded. `grok inspect` lists the
 app's entry in `~/.cursor/hooks.json` as a hook it won't run; `grok` uses its own file instead.
-`--grok` installs for the app only if `~/.cursor` exists.
+`--grok` installs for the app only if `~/.cursor` exists. Antigravity, Copilot, Kiro, Vibe, Qwen
+Code and Kimi Code read their hooks when a session starts; `/hooks` in each lists them. Kiro's
+custom agents load skills only when their config lists them (`skill://~/.kiro/skills/*/SKILL.md`).
 
-### `uninstall [--claude] [--codex] [--grok] [--opencode]`
-Removes the skill and only backstage's own hook entries (and its OpenCode plugin file, and
-Grok Build's `hooks/backstage.json` once nothing else is in it).
+### `uninstall [--claude] [--codex] [--grok] [--opencode] [--antigravity] [--copilot] [--kiro] [--vibe] [--qwen] [--kimi] [--deepseek]`
+Removes the skill and only backstage's own hook entries (and its OpenCode plugin file, Copilot's
+and Kiro's hook files, Vibe's `hooks.toml` if nothing else is in it, and Grok Build's
+`hooks/backstage.json` once nothing else is in it).
 
 ### `skill`
 Prints the skill. `make dist` writes it to `dist/skills/backstage/SKILL.md`.
 
-### `hook pre-tool-use`
+### `hook pre-tool-use [agent]`
 The hook entry point. It reads the agent's hook JSON on stdin, and for a shell command that
 would put something on the user's screen it exits 2 with the reason on stderr (a "deny" in
-Claude Code, Codex and Grok Build's `grok`). For the Grok Build app's `beforeShellExecution` it always answers in JSON on
+Claude Code, Codex, Grok Build's `grok`, Kiro, Qwen Code and Kimi Code). The agents that read a
+JSON answer on stdout are named after it by `install`: `antigravity` (always answers,
+`{"decision": "allow"}` or `{"decision": "deny", "reason": …}`), `vibe` (`{"decision": "deny", "reason": …}`)
+and `copilot` (`{"permissionDecision": "deny", "permissionDecisionReason": …}`). For the Grok Build app's `beforeShellExecution` it always answers in JSON on
 stdout instead (`{"permission": "allow"}`, or `"deny"` with `user_message` and `agent_message`),
 and OpenCode's plugin calls it with a Claude-style payload and turns a deny into a permission
 denial. It blocks:

@@ -66,11 +66,11 @@ Use show only when the user explicitly wants it on their screen.
   show <app|file|url>               open something on the user's screen
 
 AGENT INTEGRATION
-  install [--claude] [--codex] [--grok] [--opencode] [--hooks]
-                                    install the skill (and optionally the hook) into each
+  install [--<agent>…] [--hooks]    install the skill (and optionally the hook) into each
                                     agent; default = every agent found in ~ (and ~/.config/opencode)
-  uninstall [--claude] [--codex] [--grok] [--opencode]
-                                    remove skill + hook
+                                    agents: --claude --codex --grok --opencode --antigravity
+                                    --copilot --kiro --vibe --qwen --kimi --deepseek (skill only)
+  uninstall [--<agent>…]            remove skill + hook
   skill                             print the skill (SKILL.md)
   hook pre-tool-use                 hook entrypoint: blocks open/osascript-activate/.app binaries
                                     (bypass for a user-requested open: BACKSTAGE_SHOW=1 <cmd>)
@@ -736,7 +736,9 @@ func run() throws {
     case "skill": print(skillMarkdown, terminator: skillMarkdown.hasSuffix("\n") ? "" : "\n")
     case "hook":
         guard args.pos(0) == "pre-tool-use" else { throw CLIError("usage: backstage hook pre-tool-use  (reads the agent's hook JSON on stdin)") }
-        runPreToolUseHook()
+        // The agent name `backstage install` adds for agents that want a JSON reply. Anything
+        // else after it (a shell comment passed through as words) is ignored.
+        runPreToolUseHook(agent: args.pos(1))
     case "quit", "kill":
         let result = try cmdQuit(args)
         emit(result)

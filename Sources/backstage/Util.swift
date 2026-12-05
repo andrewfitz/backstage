@@ -68,7 +68,7 @@ struct Args {
     var passthrough: [String] = []
 
     init(_ raw: [String], command: String) throws {
-        let flags: Set<String> = ["help", "json", "force", "double", "right", "raw", "gone", "full", "claude", "codex", "grok", "opencode", "hooks", "all", "sound", "dock",
+        let flags: Set<String> = ["help", "json", "force", "double", "right", "raw", "gone", "full", "claude", "codex", "grok", "opencode", "antigravity", "copilot", "kiro", "vibe", "qwen", "kimi", "deepseek", "hooks", "all", "sound", "dock",
                                 "audio", "inaudible", "dry-run", "confirmed", "confirm", "as-is"]
         let values: Set<String> = ["pid", "app", "env", "timeout", "lines", "scale", "o", "out",
                                    "window", "depth", "role", "text", "ref", "steps", "dx", "dy", "since", "min-db", "seconds",
@@ -112,6 +112,7 @@ struct Args {
         }
         if has("help") { return }
         let target = ["pid", "app"]
+        let agentFlags = Array(Set(Agent.allCases.map(\.flag))).sorted()
         let allowed: [String]
         let arity: ClosedRange<Int>
         switch command {
@@ -181,9 +182,9 @@ struct Args {
             arity = opt("ref") == nil ? 2...2 : 0...0
         case "hover": allowed = target + ["scale"]; arity = 2...2
         case "show": allowed = target; arity = 0...1
-        case "install": allowed = ["claude", "codex", "grok", "opencode", "hooks"]; arity = 0...0
-        case "uninstall": allowed = ["claude", "codex", "grok", "opencode"]; arity = 0...0
-        case "hook": allowed = []; arity = 1...1
+        case "install": allowed = agentFlags + ["hooks"]; arity = 0...0
+        case "uninstall": allowed = agentFlags; arity = 0...0
+        case "hook": allowed = []; arity = 1...Int.max
         case "skill": allowed = []; arity = 0...0
         case "__dock-restore": allowed = target; arity = 0...0
         case "__inaudible-check": allowed = ["audio", "inaudible"]; arity = 1...1
