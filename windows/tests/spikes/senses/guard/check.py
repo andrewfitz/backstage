@@ -104,6 +104,8 @@ def check_e8(args: argparse.Namespace) -> dict[str, Any]:
             "challenge key and foreground logs have different run nonces")
     require(nonces["guarded_keys"] == nonces["guarded_events"],
             "guarded key and foreground logs have different run nonces")
+    require(len({nonces["baseline"], nonces["challenge_keys"], nonces["guarded_keys"]}) == 3,
+            "E8 phases require distinct run nonces")
     expected = [Key(*TEST_KEYS[char], down, False)
                 for char in args.sequence for down in (True, False)]
     require(sink_stream(args.keys_baseline, object_log(args.keys_baseline)[0]["run_nonce"]) == expected,

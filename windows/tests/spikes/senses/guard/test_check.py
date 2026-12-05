@@ -6,7 +6,7 @@ import unittest
 from check import check_e8
 
 
-NONCE = "a" * 32
+NONCES = {"baseline": "a" * 32, "challenge": "b" * 32, "guarded": "c" * 32}
 
 
 def write_log(path: Path, events: list[dict]) -> None:
@@ -43,16 +43,38 @@ class CheckE8Tests(unittest.TestCase):
                 "events_guarded": root / "guarded-events.jsonl",
                 "challenger_text": root / "challenger.txt",
             }
-            write_log(paths["keys_baseline"], key_log(NONCE, expected))
-            write_log(paths["keys_challenge"], key_log(NONCE, []))
-            write_log(paths["events_challenge"], event_log(NONCE, True))
-            write_log(paths["keys_guarded"], key_log(NONCE, expected))
-            guarded_events = event_log(NONCE, True)
+            write_log(paths["keys_baseline"], key_log(NONCES["baseline"], expected))
+            write_log(paths["keys_challenge"], key_log(NONCES["challenge"], []))
+            write_log(paths["events_challenge"], event_log(NONCES["challenge"], True))
+            write_log(paths["keys_guarded"], key_log(NONCES["guarded"], expected))
+            guarded_events = event_log(NONCES["guarded"], True)
             guarded_events[1]["run_nonce"] = "b" * 32
             write_log(paths["events_guarded"], guarded_events)
             paths["challenger_text"].write_text("", encoding="utf-8")
             args = type("Args", (), {"sequence": "a", **paths})()
             with self.assertRaisesRegex(ValueError, "record run nonce mismatch"):
+                check_e8(args)
+
+    def test_rejects_reused_phase_nonce(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            expected = [(0x41, 0x1E, down) for down in (True, False)]
+            paths = {
+                "keys_baseline": root / "baseline-keys.jsonl",
+                "keys_challenge": root / "challenge-keys.jsonl",
+                "events_challenge": root / "challenge-events.jsonl",
+                "keys_guarded": root / "guarded-keys.jsonl",
+                "events_guarded": root / "guarded-events.jsonl",
+                "challenger_text": root / "challenger.txt",
+            }
+            write_log(paths["keys_baseline"], key_log(NONCES["baseline"], expected))
+            write_log(paths["keys_challenge"], key_log(NONCES["baseline"], []))
+            write_log(paths["events_challenge"], event_log(NONCES["baseline"], True))
+            write_log(paths["keys_guarded"], key_log(NONCES["guarded"], expected))
+            write_log(paths["events_guarded"], event_log(NONCES["guarded"], True))
+            paths["challenger_text"].write_text("", encoding="utf-8")
+            args = type("Args", (), {"sequence": "a", **paths})()
+            with self.assertRaisesRegex(ValueError, "distinct run nonces"):
                 check_e8(args)
 
 
