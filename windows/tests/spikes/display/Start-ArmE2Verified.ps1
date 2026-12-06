@@ -42,7 +42,8 @@ param(
     [int[]]$E3ExpectedDisplacement,
     [int]$E3MaximumPhysicalDelta,
     [ValidateSet('cursor-repeat-baseline-1', 'cursor-repeat-guarded-smoke-2', 'cursor-repeat-guarded')][string]$E3PilotMode,
-    [string]$E3PilotGrant
+    [string]$E3PilotGrant,
+    [ValidateScript({ $_ -eq 0 -or ($_ -ge 30 -and $_ -le 600) })][int]$ScaleSettingsSeconds = 0
 )
 
 Set-StrictMode -Version Latest
@@ -64,6 +65,14 @@ if (($FirstPartyE1 -and ($E3Cursor -or $E3FocusArchive)) -or ($E3Cursor -and $E3
     throw 'Select only one protected first-party E1 or E3 exercise.'
 }
 if ($E8PreShow -and ($FirstPartyE1 -or $E3Cursor -or $E3FocusArchive)) { throw 'Select the protected E8 fixture separately.' }
+if ($ScaleSettingsSeconds -gt 0) {
+    if ($FirstPartyE1 -or $FirstPartyE1Doctor -or $E3Cursor -or $E3FocusArchive -or $E8PreShow) {
+        throw 'Select the protected Settings scale trial separately.'
+    }
+    if ($TaskWaitSeconds -lt $ScaleSettingsSeconds + 90) {
+        throw 'The console task deadline needs 90 seconds beyond the Settings observation window.'
+    }
+}
 if (-not $E3Cursor -and @($PSBoundParameters.Keys | Where-Object {
     $_ -like 'E3*' -and $_ -notin @('E3Cursor', 'E3FocusArchive', 'E3FocusTrials', 'E3FocusArchiveSha256')
 }).Count) {
@@ -530,5 +539,6 @@ if ($E3Cursor) { $entryArgs.E3CursorPin = $e3Pin }
 if ($E3FocusArchive) { $entryArgs.E3FocusPin = $e3FocusPin }
 if ($X64ToolManifestSha256) { $entryArgs.X64ToolManifestSha256 = $X64ToolManifestSha256 }
 if ($X64Q35ProofSha256) { $entryArgs.X64Q35ProofSha256 = $X64Q35ProofSha256 }
+if ($ScaleSettingsSeconds -gt 0) { $entryArgs.ScaleSettingsSeconds = $ScaleSettingsSeconds }
 $entryScript = Join-Path $bundle 'Invoke-ArmE2.ps1'
 & $entryScript @entryArgs

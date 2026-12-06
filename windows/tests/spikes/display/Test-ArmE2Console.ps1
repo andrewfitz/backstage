@@ -27,6 +27,7 @@ if (-not $pilotReader) { throw 'E3 pilot result reader is absent.' }
 function Invoke-LoggedProbe([string]$Name, [string]$Program, [string[]]$ProbeArguments) {
     $calls.Add($Name)
     if ($Name -eq 'e2-100' -and $failure -eq 'probe') { throw 'injected probe error' }
+    if ($Name -eq 'scale-settings') { $script:settingsArguments = $ProbeArguments }
     if ($Name -eq 'e1-firstparty') {
         $script:firstPartyArguments = $ProbeArguments
         throw 'fixture stopped before E1 native frame collection'
@@ -37,6 +38,12 @@ function Get-Content([string]$LiteralPath) {
     if ((Split-Path -Leaf $LiteralPath) -eq 'e8-pre-show.stdout.txt') {
         '{"event":"e8-pre-show-proof","previousSuspendCount":1,"privateJob":true,"hiddenVerified":true,"fixtureNotForegroundAtShow":true,"adoptionPrepared":true,"processesJoined":true}'
         '{"event":"production-cleanup","data":{"allSlotsFree":true,"originalTopologyRestored":true,"originalSavedTopologyRestored":true,"releaseErrors":[]}}'
+        return
+    }
+    if ((Split-Path -Leaf $LiteralPath) -eq 'scale-settings.stdout.txt') {
+        '{"event":"scale-before","data":{"scale":{"dpi":144}}}'
+        '{"event":"scale-192-observed","data":{"scale":{"dpi":192}}}'
+        '{"event":"scale-restored","data":{"scale":{"dpi":144},"activeTopologyUnchanged":true,"savedTopologyUnchanged":true}}'
         return
     }
     if ((Split-Path -Leaf $LiteralPath) -eq 'result.json' -and $config.exerciseMode -ceq 'e3-cursor') {
@@ -57,10 +64,12 @@ function Get-Content([string]$LiteralPath) {
 
 function Assert-Complete([string]$Name) {
     if ($Name -eq 'e2-100' -and $failure -eq 'completion') { throw 'injected completion error' }
+    if ($Name -eq 'scale-settings') { $settingsChecks.Add('complete') }
 }
 
 function Assert-Baseline([string]$After) {
     if ($After -eq 'e2-100' -and $failure -eq 'baseline') { throw 'injected baseline error' }
+    if ($After -eq 'scale-settings') { $settingsChecks.Add('baseline') }
 }
 
 $probe = 'probe'
@@ -80,6 +89,38 @@ foreach ($failure in 'probe', 'completion', 'baseline') {
 }
 Write-Output 'ARM E2 stops after a probe, completion or topology failure.'
 
+$expectedSettings = @('e2-scale-settings', 'computer', 'guid', 'mac',
+    '\\?\ROOT#BACKSTAGEDISPLAY#0000#{75af3b33-656e-4d8b-b70a-2b58b93ebb38}',
+    'ROOT\BACKSTAGEDISPLAY\0000', '{75af3b33-656e-4d8b-b70a-2b58b93ebb38}', '180')
+$config = [pscustomobject]@{ exerciseMode = 'e2-scale-settings'; scaleSettingsSeconds = 180 }
+$calls.Clear()
+$settingsArguments = @()
+$settingsChecks = [Collections.Generic.List[string]]::new()
+$result = @{}
+Invoke-Exercise
+if (($calls -join ',') -cne 'discover,scale-settings' -or
+    ($settingsChecks -join ',') -cne 'complete,baseline' -or
+    ($settingsArguments -join ',') -cne ($expectedSettings -join ',') -or $result.scaleSettings.Count -ne 3) {
+    throw 'The Scale Settings exercise did not use the exact one-lease path and joined completion checks.'
+}
+foreach ($invalid in @(
+    [pscustomobject]@{ exerciseMode = 'e2-scale-settings' },
+    [pscustomobject]@{ exerciseMode = 'e2-scale-settings'; scaleSettingsSeconds = 29 },
+    [pscustomobject]@{ exerciseMode = 'e2-scale-settings'; scaleSettingsSeconds = 601 },
+    [pscustomobject]@{ exerciseMode = 'e2-scale-settings'; scaleSettingsSeconds = '180' },
+    [pscustomobject]@{ exerciseMode = 'e2'; scaleSettingsSeconds = 180 },
+    [pscustomobject]@{ exerciseMode = 'e8-pre-show'; scaleSettingsSeconds = 180 })) {
+    $config = $invalid
+    $calls.Clear()
+    $message = $null
+    try { Invoke-Exercise }
+    catch { $message = $_.Exception.Message }
+    if ($message -notlike '*Settings scale trial*' -or $calls.Count) {
+        throw "An invalid Settings scale configuration reached a probe. Error: $message"
+    }
+}
+Write-Output 'ARM E2 routes the exclusive Scale Settings exercise directly to one pinned lease.'
+
 function New-Item([string]$Path, [string]$ItemType) {
     if ((Split-Path -Leaf $Path) -cnotin @('e8-home', 'firstparty-home') -or $ItemType -ne 'Directory') {
         throw 'Unexpected private directory in the protected exercise test.'
@@ -98,7 +139,7 @@ if (-not $emitter) { throw 'The actual console config emitter is absent.' }
 
 function New-ConsoleConfigFixture([switch]$E8PreShow, [switch]$FirstPartyE1,
     [switch]$FirstPartyE1Doctor, [hashtable]$E3CursorPin, [hashtable]$E3FocusPin,
-    [string]$ComputerName = 'computer') {
+    [int]$ScaleSettingsSeconds = 0, [string]$ComputerName = 'computer') {
     $directory = Join-Path ([IO.Path]::GetTempPath()) ('backstage-e2-config-' + [guid]::NewGuid().ToString('N'))
     [IO.Directory]::CreateDirectory($directory) | Out-Null
     $config = Join-Path $directory 'config.json'
@@ -115,6 +156,9 @@ function New-ConsoleConfigFixture([switch]$E8PreShow, [switch]$FirstPartyE1,
     $frameTriggers = @(71011, 71012)
     $frameMailbox = $null
     $e3Config = Join-Path $directory 'e3.json'
+    $X64Q35LeaseOnly = [Management.Automation.SwitchParameter]$false
+    $platform = 'ARM64'
+    $useQ35Proof = $false
     try {
         Save-ConsoleConfig
         return ([IO.File]::ReadAllText($config) | ConvertFrom-Json)
@@ -130,10 +174,27 @@ if ($config.exerciseMode -isnot [string] -or $config.exerciseMode -cne 'e8-pre-s
     throw 'The protected emitter did not serialize an E8-only console configuration.'
 }
 foreach ($offMode in @((New-ConsoleConfigFixture), (New-ConsoleConfigFixture -E8PreShow:$false -FirstPartyE1:$false))) {
-    if ($offMode.exerciseMode -cne 'e2' -or $null -ne $offMode.PSObject.Properties['e3Cursor']) {
+    if ($offMode.exerciseMode -cne 'e2' -or $null -ne $offMode.PSObject.Properties['e3Cursor'] -or
+        $null -ne $offMode.PSObject.Properties['scaleSettingsSeconds']) {
         throw 'Unselected optional modes did not serialize as ordinary E2.'
     }
 }
+$scaleConfig = New-ConsoleConfigFixture -ScaleSettingsSeconds 180
+if ($scaleConfig.exerciseMode -cne 'e2-scale-settings' -or $scaleConfig.scaleSettingsSeconds -ne 180 -or
+    $null -ne $scaleConfig.PSObject.Properties['e3Cursor']) {
+    throw 'The protected emitter did not serialize the exact Settings scale trial.'
+}
+$e8Fixture = $config
+$config = $scaleConfig
+$calls.Clear()
+$settingsArguments = @()
+$settingsChecks.Clear()
+Invoke-Exercise
+if (($calls -join ',') -cne 'discover,scale-settings' -or
+    ($settingsArguments -join ',') -cne ($expectedSettings -join ',')) {
+    throw 'The emitted Settings scale configuration did not reach its one-lease worker.'
+}
+$config = $e8Fixture
 $fallbackConfig = New-ConsoleConfigFixture -ComputerName 'fallback'
 if ($fallbackConfig.exerciseMode -cne 'e2' -or $fallbackConfig.computer -cne 'fallback' -or
     $null -ne $fallbackConfig.PSObject.Properties['e3Cursor']) {

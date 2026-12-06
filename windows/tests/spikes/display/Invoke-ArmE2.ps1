@@ -22,7 +22,8 @@ param(
     [switch]$FirstPartyE1Doctor,
     [switch]$E8PreShow,
     [hashtable]$E3CursorPin,
-    [hashtable]$E3FocusPin
+    [hashtable]$E3FocusPin,
+    [ValidateScript({ $_ -eq 0 -or ($_ -ge 30 -and $_ -le 600) })][int]$ScaleSettingsSeconds = 0
 )
 
 Set-StrictMode -Version Latest
@@ -46,6 +47,14 @@ if ($E3FocusPin -and ($FirstPartyE1 -or $E8PreShow -or $E3CursorPin)) {
 }
 if ($E8PreShow -and ($FirstPartyE1 -or $PSBoundParameters.ContainsKey('E3CursorPin'))) {
     throw 'Select the protected E8 fixture separately.'
+}
+if ($ScaleSettingsSeconds -gt 0) {
+    if ($FirstPartyE1 -or $X64FirstPartyE1 -or $E8PreShow -or $PSBoundParameters.ContainsKey('E3CursorPin') -or $E3FocusPin) {
+        throw 'Select the protected Settings scale trial separately.'
+    }
+    if ($TaskWaitSeconds -lt $ScaleSettingsSeconds + 90) {
+        throw 'The console task deadline needs 90 seconds beyond the Settings observation window.'
+    }
 }
 $entry = Join-Path $TrustedBundle 'Invoke-ArmE2.ps1'
 $run = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RunDirectory)
@@ -309,6 +318,7 @@ function Save-ConsoleConfig {
     $pending = "$config.pending"
     $topology = if ($report.console.Contains('Baseline')) { $report.console.Baseline.topology }
     $exerciseMode = if ($E8PreShow.IsPresent) { 'e8-pre-show' }
+        elseif ($ScaleSettingsSeconds -gt 0) { 'e2-scale-settings' }
         elseif ($FirstPartyE1Doctor.IsPresent) { 'e1-firstparty-doctor' }
         elseif ($X64Q35LeaseOnly.IsPresent) { 'e1-q35-default-lease' }
         elseif ($FirstPartyE1.IsPresent) { 'e1-firstparty' }
@@ -336,6 +346,7 @@ function Save-ConsoleConfig {
         }
         $payload.e3Cursor = $e3Cursor
     }
+    if ($exerciseMode -ceq 'e2-scale-settings') { $payload.scaleSettingsSeconds = $ScaleSettingsSeconds }
     if ($exerciseMode -ceq 'e3-focus') {
         $payload.e3Focus = @{
             stage = $E3FocusPin.stage; python = $E3FocusPin.python; config = $e3FocusConfig
@@ -816,6 +827,7 @@ $pnputil = Join-Path $env:SystemRoot 'System32\pnputil.exe'
 $reportPath = Join-Path $protected 'result.json'
 $trialName = if ($X64Q35LeaseOnly) { 'e1-q35-default-lease' }
     elseif ($E8PreShow) { 'e8-pre-show' }
+    elseif ($ScaleSettingsSeconds -gt 0) { 'e2-scale-settings' }
     elseif ($FirstPartyE1Doctor) { 'e1-firstparty-doctor' }
     elseif ($FirstPartyE1) { 'e1-firstparty' }
     else { 'e2' }
@@ -831,6 +843,7 @@ $report = [ordered]@{
     error = $null; cleanupErrors = @(); exerciseProcessExit = 'not-started'
     native = [ordered]@{}; nativeProcessExit = 'not-started'
 }
+if ($ScaleSettingsSeconds -gt 0) { $report.scaleSettingsSeconds = $ScaleSettingsSeconds }
 if ($X64FirstPartyE1) {
     $stateDirectory = "$run.x64-state-$runId"
     $report.x64Installer = [ordered]@{
