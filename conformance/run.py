@@ -233,6 +233,64 @@ def hook_payloads(command, platform):
         "hook_event_name": "beforeShellExecution", "command": command,
     }
     yield "opencode", "opencode", {"tool_name": "Bash", "tool_input": {"command": command}}
+    yield "antigravity", "antigravity", {
+        "hookEventName": "PreToolUse", "stepIdx": 3,
+        "toolCall": {"id": "toolu_01", "name": "run_command",
+                     "args": {"CommandLine": command, "WaitMsBeforeAsync": 5000}},
+    }
+    yield "copilot", "copilot", {
+        "timestamp": 1704614400000, "toolName": "bash", "toolArgs": {"command": command},
+    }
+    yield "copilot-string", "copilot", {
+        "timestamp": 1704614400000, "toolName": "bash", "toolArgs": json.dumps({"command": command}),
+    }
+    yield "kiro", "kiro", {
+        "hook_event_name": "PreToolUse", "session_id": "s", "tool_name": "execute_bash",
+        "tool_input": {"command": command},
+    }
+    yield "vibe", "vibe", {
+        "hook_event_name": "pre_tool", "tool_name": "file_system.bash", "tool_call_id": "call_42",
+        "tool_input": {"command": command},
+    }
+    yield "vibe-background", "vibe", {
+        "hook_event_name": "pre_tool", "tool_name": "process.start", "tool_call_id": "call_43",
+        "tool_input": {"command": command},
+    }
+    yield "qwen", "qwen", {
+        "hook_event_name": "PreToolUse", "tool_name": "run_shell_command",
+        "tool_input": {"command": command, "is_background": False},
+    }
+    yield "kimi", "kimi", {
+        "hook_event_name": "PreToolUse", "session_id": "s", "client_type": "kimi_code_cli",
+        "tool_name": "Bash", "tool_input": {"command": command}, "tool_call_id": "c1",
+    }
+    if platform == "windows":
+        yield "copilot-powershell", "copilot", {"toolName": "powershell", "toolArgs": {"command": command}}
+        yield "kiro-powershell", "kiro", {
+            "hook_event_name": "PreToolUse", "tool_name": "execute_pwsh", "tool_input": {"command": command},
+        }
+
+
+# Windows shapes whose tool says the command is PowerShell.
+KNOWN_POWERSHELL_SHAPES = ("claude-powershell", "codex-argv", "copilot-powershell", "kiro-powershell")
+# On macOS these agents' hook commands name the agent, and the hook answers in JSON on stdout.
+MACOS_JSON_AGENTS = ("antigravity", "copilot", "vibe")
+WINDOWS_HOOK_HOSTS = (
+    "claude", "codex", "grok", "grok-app", "opencode",
+    "antigravity", "copilot", "kiro", "vibe", "qwen", "kimi",
+)
+
+
+def hook_decision(host, result):
+    if host in ("claude", "codex", "kiro", "qwen", "kimi"):
+        return result.get("hookSpecificOutput", {}).get("permissionDecision", "allow")
+    if host == "antigravity":
+        return result["decision"]
+    if host in ("grok", "vibe"):
+        return result.get("decision", "allow")
+    if host == "copilot":
+        return result.get("permissionDecision", "allow")
+    return result["permission"]
 
 
 def check_hook_reply(suite, case, host, stdin, *, expected=None):
@@ -240,16 +298,19 @@ def check_hook_reply(suite, case, host, stdin, *, expected=None):
     env = case.get("env")
     if expected is None:
         expected = case["decision"]
-    if suite.platform == "windows" and host != "opencode":
+    windows_json = suite.platform == "windows" and host != "opencode"
+    macos_json = suite.platform == "macos" and host in MACOS_JSON_AGENTS
+    if windows_json:
         argv += ["--json", "--host", host]
-    if host == "grok-app" or suite.platform == "windows" and host != "opencode":
-        result = suite.json(argv, "hook-" + host, stdin=stdin, env=env)
-        if host in ("claude", "codex"):
-            decision = result.get("hookSpecificOutput", {}).get("permissionDecision", "allow")
-        elif host == "grok":
-            decision = result.get("decision", "allow")
-        else:
-            decision = result["permission"]
+    elif macos_json:
+        argv.append(host)
+    if host == "grok-app" or windows_json or macos_json:
+        output = suite.response(argv, stdin=stdin, env=env).stdout
+        # Copilot and Vibe on macOS read no output as no objection.
+        if macos_json and host != "antigravity" and not output.strip():
+            output = b"{}"
+        result = suite.validate("hook-" + host, json.loads(output))
+        decision = hook_decision(host, result)
         check(decision == expected, f"expected {expected}, got {result}")
     else:
         result = suite.response(argv, stdin=stdin, env=env, status=2 if expected == "deny" else 0)
@@ -280,9 +341,7 @@ def check_hooks(suite):
                 command = command.replace("{fixture}", str(bundle.parent))
             for shape, host, payload in hook_payloads(command, suite.platform):
                 with suite.test(f"{name}/{shape}"):
-                    known_powershell = suite.platform == "windows" and shape in (
-                        "claude-powershell", "codex-argv",
-                    )
+                    known_powershell = suite.platform == "windows" and shape in KNOWN_POWERSHELL_SHAPES
                     expected = case.get("powershellDecision") if known_powershell else None
                     check_hook_reply(suite, case, host, json_bytes(payload), expected=expected)
         else:
@@ -291,7 +350,7 @@ def check_hooks(suite):
             desktop = isinstance(payload, dict) and payload.get("hook_event_name") == "beforeShellExecution"
             hosts = ("grok-app",) if desktop else ("claude",)
             if suite.platform == "windows" and not desktop:
-                hosts = ("claude", "codex", "grok", "grok-app", "opencode")
+                hosts = WINDOWS_HOOK_HOSTS
             for host in hosts:
                 with suite.test(f"{name}/{host}"):
                     check_hook_reply(suite, case, host, stdin)
@@ -306,30 +365,60 @@ def check_profile(suite):
             "grok": profile / ".grok",
             "grok-app": profile / ".cursor",
             "opencode": profile / ".config" / "opencode",
+            "antigravity": profile / ".gemini" / "config",
+            "copilot": profile / ".copilot",
+            "kiro": profile / ".kiro",
+            "vibe": profile / ".vibe",
+            "qwen": profile / ".qwen",
+            "kimi": profile / ".kimi-code",
+            "deepseek": profile / ".dsh",
         }
         for path in agents.values():
             path.mkdir(parents=True)
+        # DeepSeek Harness takes the skill only.
         hooks = {
             "claude": agents["claude"] / "settings.json",
             "codex": agents["codex"] / "hooks.json",
             "grok": agents["grok"] / "hooks" / "backstage.json",
             "grok-app": agents["grok-app"] / "hooks.json",
             "opencode": agents["opencode"] / "plugins" / "backstage.js",
+            "antigravity": agents["antigravity"] / "hooks.json",
+            "copilot": agents["copilot"] / "hooks" / "backstage.json",
+            "kiro": agents["kiro"] / "hooks" / "backstage.json",
+            "vibe": agents["vibe"] / "hooks.toml",
+            "qwen": agents["qwen"] / "settings.json",
+            "kimi": agents["kimi"] / "config.toml",
         }
         preserved = {
             "claude": {"model": "fixture", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo fixture"}]}]}},
             "codex": {"hooks": {"PostToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "echo fixture"}]}]}},
             "grok-app": {"version": 1, "hooks": {"afterFileEdit": [{"command": "echo fixture"}]}},
+            "antigravity": {"lint": {"PostToolUse": [{"matcher": "", "hooks": [{"command": "echo fixture"}]}]}},
+            "qwen": {"model": "fixture", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo fixture"}]}]}},
+        }
+        # TOML is compared byte for byte.
+        preserved_text = {
+            "vibe": b'model = "fixture"\n\n[[hooks]]\nname = "fixture"\ntype = "post_tool"\ncommand = "echo fixture"\n',
+            "kimi": b'default_model = "fixture"\n',
         }
         for agent, config in preserved.items():
             hooks[agent].write_bytes(json_bytes(config))
+        for agent, text in preserved_text.items():
+            hooks[agent].write_bytes(text)
+
+        def unchanged(agent, path):
+            if agent in preserved_text:
+                return path.read_bytes() == preserved_text[agent]
+            return read_json(path) == preserved[agent]
+
         rules = agents["codex"] / "rules" / "backstage.rules"
         skills = {agent: path / "skills" / "backstage" / "SKILL.md" for agent, path in agents.items()}
 
-        suite.json(["install", "--claude", "--codex", "--grok", "--opencode"], "install")
+        suite.json(["install", "--claude", "--codex", "--grok", "--opencode", "--antigravity", "--copilot",
+                    "--kiro", "--vibe", "--qwen", "--kimi", "--deepseek"], "install")
         for agent, path in hooks.items():
-            if agent in preserved:
-                check(read_json(path) == preserved[agent], f"skills-only install changed {path}")
+            if agent in preserved or agent in preserved_text:
+                check(unchanged(agent, path), f"skills-only install changed {path}")
             else:
                 check(not path.exists(), f"skills-only install created {path}")
         expected_skill = generated_skill(suite.platform).decode("utf-8")
@@ -343,6 +432,11 @@ def check_profile(suite):
         hook_snapshot = {agent: path.read_bytes() for agent, path in hooks.items()}
         for agent, content in hook_snapshot.items():
             check(b"backstage" in content.lower(), f"{agent} hook does not name Backstage")
+        for agent in preserved_text:
+            check(b"[[hooks]]" in hook_snapshot[agent].removeprefix(preserved_text[agent]),
+                  f"{agent} has no Backstage [[hooks]] table after its own")
+        check([path.name for path in agents["deepseek"].iterdir()] == ["skills"],
+              "DeepSeek Harness got more than the skill")
         suite.json(["install", "--hooks"], "install")
         for agent, path in hooks.items():
             check(path.read_bytes() == hook_snapshot[agent], f"repeat install changed the {agent} hook")
@@ -351,8 +445,8 @@ def check_profile(suite):
         suite.json(["uninstall"], "uninstall")
         check(not any(path.exists() for path in skills.values()), "uninstall left a skill installed")
         for agent, path in hooks.items():
-            if agent in preserved:
-                check(read_json(path) == preserved[agent], f"uninstall changed existing {agent} config")
+            if agent in preserved or agent in preserved_text:
+                check(unchanged(agent, path), f"uninstall changed existing {agent} config")
             else:
                 check(not path.exists(), f"uninstall left {path}")
         suite.json(["uninstall"], "uninstall")

@@ -15,6 +15,12 @@ pub enum Host {
     Codex,
     Grok,
     GrokApp,
+    Antigravity,
+    Copilot,
+    Kiro,
+    Vibe,
+    Qwen,
+    Kimi,
 }
 
 impl FromStr for Host {
@@ -26,7 +32,15 @@ impl FromStr for Host {
             "codex" => Ok(Self::Codex),
             "grok" => Ok(Self::Grok),
             "grok-app" => Ok(Self::GrokApp),
-            _ => Err("expected hook host claude, codex, grok, or grok-app"),
+            "antigravity" => Ok(Self::Antigravity),
+            "copilot" => Ok(Self::Copilot),
+            "kiro" => Ok(Self::Kiro),
+            "vibe" => Ok(Self::Vibe),
+            "qwen" => Ok(Self::Qwen),
+            "kimi" => Ok(Self::Kimi),
+            _ => Err(
+                "expected hook host claude, codex, grok, grok-app, antigravity, copilot, kiro, vibe, qwen, or kimi",
+            ),
         }
     }
 }
@@ -125,7 +139,8 @@ fn parse_request(payload: &Value, host: Option<Host>) -> Option<Request<'_>> {
     if event == Some("beforeShellExecution")
         || (host == Some(Host::GrokApp)
             && event.is_none()
-            && TOOL_FIELDS.iter().all(|key| payload.get(key).is_none()))
+            && TOOL_FIELDS.iter().all(|key| payload.get(key).is_none())
+            && payload.get("toolCall").is_none())
     {
         return Some(Request {
             program: Program::Text(payload.get("command")?.as_str()?),
@@ -133,25 +148,24 @@ fn parse_request(payload: &Value, host: Option<Host>) -> Option<Request<'_>> {
             cwd: payload_cwd(),
         });
     }
-    if event.is_some_and(|value| !value.eq_ignore_ascii_case("PreToolUse")) {
+    // Mistral Vibe calls its event `pre_tool`.
+    if event.is_some_and(|value| !value.eq_ignore_ascii_case("PreToolUse") && value != "pre_tool") {
         return None;
     }
 
-    let shell = match text_field(payload, TOOL_FIELDS)? {
-        "PowerShell" => Some(Shell::PowerShell),
-        "Bash"
-        | "exec_command"
-        | "shell"
-        | "local_shell"
-        | "run_terminal_command"
-        | "run_terminal_cmd"
-        | "Shell" => None,
-        _ => return None,
+    // Antigravity: `{"toolCall": {"name": "run_command", "args": {"CommandLine": …}}}`.
+    // Copilot: `{"toolName": "powershell", "toolArgs": {"command": …}}`.
+    let (tool, input) = match payload.get("toolCall") {
+        Some(call) => (call.get("name")?.as_str()?, call.get("args")?),
+        None => (
+            text_field(payload, TOOL_FIELDS)?,
+            ["tool_input", "toolInput", "toolArgs"]
+                .iter()
+                .find_map(|key| payload.get(key))?,
+        ),
     };
-    let input = payload
-        .get("tool_input")
-        .or_else(|| payload.get("toolInput"))?;
-    let program = ["command", "cmd"].iter().find_map(|field| {
+    let shell = shell_tool(tool)?;
+    let program = ["command", "cmd", "CommandLine"].iter().find_map(|field| {
         let value = input.get(field)?;
         if let Some(command) = value.as_str() {
             return Some(Program::Text(command));
@@ -168,10 +182,50 @@ fn parse_request(payload: &Value, host: Option<Host>) -> Option<Request<'_>> {
         shell: shell
             .or_else(|| shell_hint(input))
             .or_else(|| shell_hint(payload)),
-        cwd: text_field(input, &["workdir", "working_directory", "cwd"])
+        cwd: text_field(input, &["workdir", "working_directory", "cwd", "Cwd"])
             .map(Path::new)
             .or_else(payload_cwd),
     })
+}
+
+/// For a tool that runs shell commands, the shell it's known to use, if any. The names are
+/// the Mac's (`shellToolNames`) plus the Windows tools: Claude Code's `PowerShell`, Copilot's
+/// `powershell` and Kiro's `execute_pwsh`.
+fn shell_tool(name: &str) -> Option<Option<Shell>> {
+    // Vibe qualifies its tool names (`file_system.bash`); its background tool is `process.start`.
+    let name = match name {
+        "process.start" => "process_start",
+        name => name.rsplit('.').next().unwrap_or(name),
+    };
+    match name {
+        "PowerShell" | "powershell" | "execute_pwsh" => Some(Some(Shell::PowerShell)),
+        "Bash"
+        | "exec_command"
+        | "shell"
+        | "local_shell"
+        | "run_terminal_command"
+        | "run_terminal_cmd"
+        | "Shell"
+        | "run_command"
+        | "bash"
+        | "execute_bash"
+        | "process_start"
+        | "run_shell_command" => Some(None),
+        _ => None,
+    }
+}
+
+/// Copilot may send its tool's arguments as a JSON string.
+fn normalize(mut payload: Value) -> Value {
+    for key in ["tool_input", "toolInput", "toolArgs"] {
+        if let Some(input) = payload.get_mut(key)
+            && let Some(text) = input.as_str()
+            && let Ok(parsed) = serde_json::from_str::<Value>(text)
+        {
+            *input = parsed;
+        }
+    }
+    payload
 }
 
 fn parse_input(input: &[u8]) -> Option<Value> {
@@ -179,7 +233,7 @@ fn parse_input(input: &[u8]) -> Option<Value> {
         return None;
     }
     let input = input.strip_prefix(b"\xef\xbb\xbf").unwrap_or(input);
-    serde_json::from_slice(input).ok()
+    serde_json::from_slice(input).ok().map(normalize)
 }
 
 fn evaluate(
@@ -227,31 +281,48 @@ fn deny_message(reason: &str, desktop_host: bool) -> String {
 
 fn reply(host: Option<Host>, reason: Option<&str>, desktop_host: bool) -> HookReply {
     let message = reason.map(|reason| deny_message(reason, desktop_host));
-    let response = match (host, reason, &message) {
-        (Some(Host::Claude | Host::Codex), Some(_), Some(message)) => json!({
-            "hookSpecificOutput": {
-                "hookEventName": "PreToolUse",
-                "permissionDecision": "deny",
-                "permissionDecisionReason": message,
+    let Some(host) = host else {
+        return HookReply {
+            status: if message.is_some() { 2 } else { 0 },
+            stdout: None,
+            stderr: message.map(|message| format!("{message}\n")),
+        };
+    };
+    let response = match (reason, message) {
+        (Some(reason), Some(message)) => match host {
+            Host::Claude | Host::Codex | Host::Kiro | Host::Qwen | Host::Kimi => json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": message,
+                }
+            }),
+            Host::Grok | Host::Antigravity | Host::Vibe => {
+                json!({"decision": "deny", "reason": message})
             }
-        }),
-        (Some(Host::Grok), Some(_), Some(message)) => {
-            json!({"decision": "deny", "reason": message})
-        }
-        (Some(Host::GrokApp), Some(reason), Some(message)) => json!({
-            "permission": "deny",
-            "user_message": format!("Backstage blocked this because {reason}"),
-            "agent_message": message,
-        }),
-        (Some(Host::GrokApp), _, _) => json!({"permission": "allow"}),
-        (Some(_), _, _) => json!({}),
-        (None, _, _) => {
-            return HookReply {
-                status: if message.is_some() { 2 } else { 0 },
-                stdout: None,
-                stderr: message.map(|message| format!("{message}\n")),
-            };
-        }
+            Host::Copilot => {
+                json!({"permissionDecision": "deny", "permissionDecisionReason": message})
+            }
+            Host::GrokApp => json!({
+                "permission": "deny",
+                "user_message": format!("Backstage blocked this because {reason}"),
+                "agent_message": message,
+            }),
+        },
+        _ => match host {
+            Host::GrokApp => json!({"permission": "allow"}),
+            // Antigravity requires a decision. "allow" hands the call on to its own
+            // permission rules; it doesn't approve it.
+            Host::Antigravity => json!({"decision": "allow"}),
+            Host::Claude
+            | Host::Codex
+            | Host::Grok
+            | Host::Copilot
+            | Host::Kiro
+            | Host::Vibe
+            | Host::Qwen
+            | Host::Kimi => json!({}),
+        },
     };
     HookReply {
         status: 0,
@@ -324,7 +395,18 @@ mod tests {
         env!("CARGO_MANIFEST_DIR"),
         "/../../../spec/hook/cases.jsonl"
     ));
-    const JSON_HOSTS: &[Host] = &[Host::Claude, Host::Codex, Host::Grok, Host::GrokApp];
+    const JSON_HOSTS: &[Host] = &[
+        Host::Claude,
+        Host::Codex,
+        Host::Grok,
+        Host::GrokApp,
+        Host::Antigravity,
+        Host::Copilot,
+        Host::Kiro,
+        Host::Vibe,
+        Host::Qwen,
+        Host::Kimi,
+    ];
 
     fn windows_cases() -> impl Iterator<Item = Value> {
         CASES
@@ -374,13 +456,24 @@ mod tests {
             let document: Value = serde_json::from_str(reply.stdout.as_deref().unwrap_or_default())
                 .map_err(|error| error.to_string())?;
             let reason = match (host, deny) {
-                (Host::Claude | Host::Codex, true)
+                (Host::Claude | Host::Codex | Host::Kiro | Host::Qwen | Host::Kimi, true)
                     if document["hookSpecificOutput"]["hookEventName"] == "PreToolUse"
                         && document["hookSpecificOutput"]["permissionDecision"] == "deny" =>
                 {
                     document["hookSpecificOutput"]["permissionDecisionReason"].as_str()
                 }
-                (Host::Grok, true) if document["decision"] == "deny" => document["reason"].as_str(),
+                (Host::Grok | Host::Antigravity | Host::Vibe, true)
+                    if document["decision"] == "deny" =>
+                {
+                    document["reason"].as_str()
+                }
+                (Host::Copilot, true) if document["permissionDecision"] == "deny" => {
+                    document["permissionDecisionReason"].as_str()
+                }
+                (Host::Antigravity, false) if document == json!({"decision":"allow"}) => {
+                    return Ok(());
+                }
+                (Host::Antigravity, false) => None,
                 (Host::GrokApp, true)
                     if document["permission"] == "deny"
                         && document["user_message"]
@@ -468,8 +561,72 @@ mod tests {
                         "OpenCode",
                         json!({"tool_name":"Bash", "tool_input":{"command":command}}),
                     ),
+                    (
+                        Some(Host::Antigravity),
+                        "Antigravity",
+                        json!({"hookEventName":"PreToolUse", "stepIdx":3, "toolCall":{"id":"toolu_01", "name":"run_command", "args":{"CommandLine":command, "WaitMsBeforeAsync":5000}}}),
+                    ),
+                    (
+                        Some(Host::Copilot),
+                        "Copilot",
+                        json!({"timestamp":1704614400000_u64, "toolName":"bash", "toolArgs":{"command":command}}),
+                    ),
+                    (
+                        Some(Host::Copilot),
+                        "Copilot string arguments",
+                        json!({"timestamp":1704614400000_u64, "toolName":"bash", "toolArgs":json!({"command":command}).to_string()}),
+                    ),
+                    (
+                        Some(Host::Kiro),
+                        "Kiro",
+                        json!({"hook_event_name":"PreToolUse", "session_id":"s", "tool_name":"execute_bash", "tool_input":{"command":command}}),
+                    ),
+                    (
+                        None,
+                        "Kiro direct",
+                        json!({"hook_event_name":"PreToolUse", "session_id":"s", "tool_name":"execute_bash", "tool_input":{"command":command}}),
+                    ),
+                    (
+                        Some(Host::Vibe),
+                        "Vibe",
+                        json!({"hook_event_name":"pre_tool", "tool_name":"file_system.bash", "tool_call_id":"call_42", "tool_input":{"command":command}}),
+                    ),
+                    (
+                        Some(Host::Vibe),
+                        "Vibe background",
+                        json!({"hook_event_name":"pre_tool", "tool_name":"process.start", "tool_call_id":"call_43", "tool_input":{"command":command}}),
+                    ),
+                    (
+                        Some(Host::Qwen),
+                        "Qwen Code",
+                        json!({"hook_event_name":"PreToolUse", "tool_name":"run_shell_command", "tool_input":{"command":command, "is_background":false}}),
+                    ),
+                    (
+                        None,
+                        "Qwen Code direct",
+                        json!({"hook_event_name":"PreToolUse", "tool_name":"run_shell_command", "tool_input":{"command":command, "is_background":false}}),
+                    ),
+                    (
+                        Some(Host::Kimi),
+                        "Kimi Code",
+                        json!({"hook_event_name":"PreToolUse", "session_id":"s", "client_type":"kimi_code_cli", "tool_name":"Bash", "tool_input":{"command":command}, "tool_call_id":"c1"}),
+                    ),
                 ] {
                     check(&payload.to_string(), host, shape, deny);
+                }
+                for (host, shape, payload) in [
+                    (
+                        Some(Host::Copilot),
+                        "Copilot PowerShell",
+                        json!({"toolName":"powershell", "toolArgs":{"command":command}}),
+                    ),
+                    (
+                        Some(Host::Kiro),
+                        "Kiro PowerShell",
+                        json!({"hook_event_name":"PreToolUse", "tool_name":"execute_pwsh", "tool_input":{"command":command}}),
+                    ),
+                ] {
+                    check(&payload.to_string(), host, shape, powershell_deny);
                 }
                 check(
                     &json!({"tool_name":"PowerShell", "tool_input":{"command":command}})
@@ -494,6 +651,84 @@ mod tests {
         }
         assert!(tested > 700);
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn each_newer_agent_reads_its_own_reply_form() {
+        let deny = |payload: Value, host: Option<Host>| {
+            test_evaluate(payload.to_string().as_bytes(), host, false)
+        };
+        let json_reply = |reply: HookReply| -> Value {
+            assert_eq!((reply.status, reply.stderr.as_deref()), (0, None));
+            serde_json::from_str(reply.stdout.as_deref().unwrap()).unwrap()
+        };
+        let bash =
+            json!({"tool_name":"run_shell_command", "tool_input":{"command":"explorer fixture"}});
+        for host in [Host::Kiro, Host::Qwen, Host::Kimi] {
+            let reply = json_reply(deny(bash.clone(), Some(host)));
+            let output = &reply["hookSpecificOutput"];
+            assert_eq!(output["hookEventName"], "PreToolUse");
+            assert_eq!(output["permissionDecision"], "deny");
+            assert!(output["permissionDecisionReason"].is_string());
+        }
+        // Without --json the same payload is denied with exit 2 and the reason on stderr.
+        let direct = deny(bash, None);
+        assert_eq!((direct.status, direct.stdout.as_deref()), (2, None));
+        assert!(direct.stderr.unwrap().contains("backstage launch"));
+
+        let antigravity = json!({"hookEventName":"PreToolUse", "toolCall":{"name":"run_command", "args":{"CommandLine":"explorer fixture", "Cwd":"C:\\Fixture"}}});
+        let reply = json_reply(deny(antigravity, Some(Host::Antigravity)));
+        assert_eq!(reply["decision"], "deny");
+        assert!(
+            reply["reason"]
+                .as_str()
+                .unwrap()
+                .contains("backstage launch")
+        );
+        let vibe = json!({"hook_event_name":"pre_tool", "tool_name":"process.start", "tool_input":{"command":"explorer fixture"}});
+        let reply = json_reply(deny(vibe, Some(Host::Vibe)));
+        assert_eq!(reply["decision"], "deny");
+        let copilot =
+            json!({"toolName":"powershell", "toolArgs":"{\"command\":\"Start-Process notepad\"}"});
+        let reply = json_reply(deny(copilot, Some(Host::Copilot)));
+        assert_eq!(reply["permissionDecision"], "deny");
+        assert!(reply["permissionDecisionReason"].is_string());
+
+        // Antigravity needs a decision on every allow, including unreadable input and
+        // BACKSTAGE_HOOK=off. Copilot and Vibe read an empty object as no objection.
+        let allowed =
+            json!({"toolCall":{"name":"run_command", "args":{"CommandLine":"git status"}}});
+        for (input, disabled) in [
+            (allowed.to_string(), false),
+            ("not JSON".to_owned(), false),
+            (
+                json!({"toolCall":{"name":"run_command", "args":{"CommandLine":"explorer fixture"}}})
+                    .to_string(),
+                true,
+            ),
+        ] {
+            let reply = test_evaluate(input.as_bytes(), Some(Host::Antigravity), disabled);
+            assert_eq!(json_reply(reply), json!({"decision":"allow"}));
+        }
+        for host in [
+            Host::Copilot,
+            Host::Vibe,
+            Host::Kiro,
+            Host::Qwen,
+            Host::Kimi,
+        ] {
+            let reply = test_evaluate(allowed.to_string().as_bytes(), Some(host), false);
+            assert_eq!(json_reply(reply), json!({}));
+        }
+        // Unrelated tools and Vibe's other events pass.
+        for payload in [
+            json!({"toolCall":{"name":"view_file", "args":{"CommandLine":"explorer fixture"}}}),
+            json!({"hook_event_name":"post_tool", "tool_name":"bash", "tool_input":{"command":"explorer fixture"}}),
+            json!({"toolName":"edit", "toolArgs":{"command":"explorer fixture"}}),
+        ] {
+            let reply = test_evaluate(payload.to_string().as_bytes(), None, false);
+            assert_eq!((reply.status, reply.stderr), (0, None), "{payload}");
+        }
     }
 
     #[test]

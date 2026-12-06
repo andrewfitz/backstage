@@ -40,21 +40,43 @@ shapes. Preserve command text, including within a shell argv array.
 | Grok desktop tool | `{"hook_event_name":"preToolUse","tool_name":"Shell","tool_input":{"command":C}}` | `grok` |
 | Grok desktop shell | `{"hook_event_name":"beforeShellExecution","command":C}` | `grok-app` |
 | OpenCode plugin | `{"tool_name":"Bash","tool_input":{"command":C}}` | Direct process exit |
+| Antigravity | `{"hookEventName":"PreToolUse","toolCall":{"name":"run_command","args":{"CommandLine":C}}}` | `antigravity` |
+| Copilot CLI | `{"toolName":"bash","toolArgs":{"command":C}}`, with `toolArgs` also sent as a JSON string | `copilot` |
+| Copilot CLI PowerShell (Windows) | `{"toolName":"powershell","toolArgs":{"command":C}}` | `copilot` |
+| Kiro CLI | `{"hook_event_name":"PreToolUse","tool_name":"execute_bash","tool_input":{"command":C}}` | `kiro` |
+| Kiro CLI PowerShell (Windows) | `{"hook_event_name":"PreToolUse","tool_name":"execute_pwsh","tool_input":{"command":C}}` | `kiro` |
+| Mistral Vibe | `{"hook_event_name":"pre_tool","tool_name":"file_system.bash","tool_input":{"command":C}}`, and `process.start` for a background command | `vibe` |
+| Qwen Code | `{"hook_event_name":"PreToolUse","tool_name":"run_shell_command","tool_input":{"command":C}}` | `qwen` |
+| Kimi Code | `{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":C}}` | `kimi` |
 
-Mac Swift accepts these shapes except Claude Code PowerShell. It uses exit 0 on allow or
+DeepSeek Harness takes the skill only and has no hook. Gemini CLI is not a hook host.
+
+Mac Swift accepts these shapes except the PowerShell ones. It uses exit 0 on allow or
 exit 2 with guidance on stderr on deny, except Grok desktop shell, which exits 0 with the
-JSON reply described below. The OpenCode plugin uses the direct executable form.
+JSON reply described below, and the agents that read a JSON decision. Their installed
+command names the agent as a second argument, `backstage hook pre-tool-use AGENT`, and
+the hook then exits 0 with the JSON reply: `antigravity` and `vibe` deny with
+`decision: "deny"` and `reason`, `copilot` with `permissionDecision: "deny"` and
+`permissionDecisionReason`. Antigravity always gets a decision (`decision: "allow"` on
+allow); Copilot and Vibe get no output on allow. Kiro CLI, Qwen Code and Kimi Code use exit
+2 with stderr. The OpenCode plugin uses the direct executable form.
 
-Windows uses `backstage hook pre-tool-use --json --host HOST` for the JSON host forms.
-The OpenCode plugin uses `backstage hook pre-tool-use`, checks exit 2 and reads stderr
-on deny. The Windows hook implementation infers PowerShell from a PowerShell tool call
-or a PowerShell argv wrapper. Use `powershellDecision` when this context changes what the
-command string does.
+Windows uses `backstage hook pre-tool-use --json --host HOST` for the JSON host forms,
+including Kiro CLI, Qwen Code and Kimi Code: a PowerShell wrapper reports a native exit 2 as 1,
+so on Windows every agent but OpenCode reads a JSON reply with exit 0. The direct form
+(exit 2 and stderr) accepts all the shapes above too. The OpenCode plugin uses
+`backstage hook pre-tool-use`, checks exit 2 and reads stderr on deny. The Windows hook
+implementation infers PowerShell from a PowerShell tool call (`PowerShell`, `powershell`,
+`execute_pwsh`) or a PowerShell argv wrapper. Use `powershellDecision` when this context
+changes what the command string does.
 
 | JSON host | Reply |
 |---|---|
-| `claude` and `codex` | Exit 0. Deny contains `hookSpecificOutput` with `hookEventName: "PreToolUse"`, `permissionDecision: "deny"` and nonempty `permissionDecisionReason` |
-| `grok` | Exit 0. Deny contains `decision: "deny"` and nonempty `reason` |
+| `claude`, `codex`, `kiro`, `qwen` and `kimi` | Exit 0. Deny contains `hookSpecificOutput` with `hookEventName: "PreToolUse"`, `permissionDecision: "deny"` and nonempty `permissionDecisionReason` |
+| `grok` and `vibe` | Exit 0. Deny contains `decision: "deny"` and nonempty `reason` |
+| `antigravity` | Exit 0. JSON contains `decision: "allow"` or `decision: "deny"`. Deny also has nonempty `reason` |
+| `copilot` | Exit 0. Deny contains `permissionDecision: "deny"` and nonempty `permissionDecisionReason` |
 | `grok-app` | Exit 0. JSON contains `permission: "allow"` or `permission: "deny"`. Deny also has nonempty `user_message` and `agent_message` |
 
-For malformed or unrelated input, the expected decision remains allow.
+Other JSON hosts allow with `{}`. For malformed or unrelated input, the expected decision
+remains allow.

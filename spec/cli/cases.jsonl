@@ -62,6 +62,8 @@
 {"id":"install-disallows-all","argv":["install","--all"],"error":"--all is not an option for install"}
 {"id":"install-no-cursor-agent","argv":["install","--cursor"],"error":"unknown option --cursor"}
 {"id":"uninstall-no-cursor-agent","argv":["uninstall","--cursor"],"error":"unknown option --cursor"}
+{"id":"install-no-gemini-cli-agent","argv":["install","--gemini"],"error":"unknown option --gemini"}
+{"id":"uninstall-no-gemini-cli-agent","argv":["uninstall","--gemini"],"error":"unknown option --gemini"}
 {"id":"selectors-are-exclusive","argv":["logs","--pid","1","--app","fixture"],"error":"choose one of --pid and --app"}
 {"id":"pid-zero","argv":["quit","--pid","0"],"error":"--pid needs a positive process ID"}
 {"id":"pid-negative","argv":["quit","--pid","-1"],"error":"--pid needs a positive process ID"}
@@ -99,6 +101,8 @@
 {"id":"windows-taskbar-takes-no-value","argv":["launch","backstage-nonexistent-fixture","--taskbar=true"],"error":"--taskbar takes no value","platforms":["windows"]}
 {"id":"windows-mode-needs-value","argv":["launch","backstage-nonexistent-fixture","--mode"],"error":"--mode needs a value (use --mode=VALUE for a value that looks like an option)","platforms":["windows"]}
 {"id":"windows-hook-host-needs-value","argv":["hook","pre-tool-use","--json","--host"],"error":"--host needs a value (use --host=VALUE for a value that looks like an option)","platforms":["windows"]}
+{"id":"windows-hook-no-gemini-cli-host","argv":["hook","pre-tool-use","--json","--host","gemini"],"error":"unknown hook host","platforms":["windows"]}
+{"id":"windows-hook-no-deepseek-host","argv":["hook","pre-tool-use","--json","--host","deepseek"],"error":"unknown hook host","platforms":["windows"]}
 {"id":"uninstall-disallows-host-rule","argv":["uninstall","--host-rule"],"error":"--host-rule is not an option for uninstall","platforms":["windows"]}
 {"id":"macos-uninstall-host-rule-unknown","argv":["uninstall","--host-rule"],"error":"unknown option --host-rule","platforms":["macos"]}
 {"id":"windows-cleanup-displays-unavailable","argv":["cleanup-displays"],"error":"unknown command 'cleanup-displays'. Run `backstage help`.","platforms":["windows"]}

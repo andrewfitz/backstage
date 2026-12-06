@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{Edits, FileId, InstallError, Manifest, Ownership, Result, error, path_error};
+use super::{Edits, FileId, InstallError, Manifest, Result, error, path_error};
 
 const STATE_LOCK: &str = "agent-install.lock";
 const PENDING: &str = "agent-install.pending.json";
@@ -75,7 +75,7 @@ impl Paths {
         let Some(meta) = metadata(&path)? else {
             return Ok(path);
         };
-        if is_reparse(&meta) && (file.hook_event().is_none() || !meta.is_symlink()) {
+        if is_reparse(&meta) && (!file.merged() || !meta.is_symlink()) {
             return Err(path_error(
                 &path,
                 "this link or reparse point is under the user's control",
@@ -113,10 +113,10 @@ impl Paths {
                         "ownership belongs to another profile or version",
                     ));
                 }
-                let invalid = manifest.files.iter().any(|(key, file)| {
-                    *key == FileId::Manifest
-                        || key.hook_event().is_some() != matches!(file.content, Ownership::Hook(_))
-                });
+                let invalid = manifest
+                    .files
+                    .iter()
+                    .any(|(key, file)| *key == FileId::Manifest || !key.accepts(&file.content));
                 if invalid
                     || !manifest
                         .directories
@@ -149,8 +149,11 @@ impl Paths {
             && dir.starts_with(&self.profile)
             && super::SURFACES.iter().any(|surface| {
                 let skill = self.profile.join(surface.skill().relative());
-                let hook = self.profile.join(surface.hook().relative());
-                skill.starts_with(dir) && skill != dir || hook.starts_with(dir) && hook != dir
+                let hook = surface
+                    .hook()
+                    .map(|hook| self.profile.join(hook.relative()));
+                skill.starts_with(dir) && skill != dir
+                    || hook.is_some_and(|hook| hook.starts_with(dir) && hook != dir)
             })
             || dir == self.profile.join(".codex/rules")
     }

@@ -3,6 +3,7 @@ use serde_json::{Map, Value, json};
 use std::fmt;
 use std::path::Path;
 
+use super::merged::{KeyOwnership, TomlOwnership, TomlValue};
 use super::{FileId, Ownership, Result, Surface, path_error};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -42,6 +43,80 @@ pub(super) fn configuration(surface: Surface, binary: &str) -> Ownership {
             (None, json!({"command": command, "timeout": 5}))
         }
         Surface::OpenCode => return Ownership::Text(open_code_plugin(binary)),
+        // The seven agents below answer `--json --host <name>` in the form the build plan
+        // (section 9) gives each: JSON on stdout, exit 0, so a PowerShell or cmd wrapper
+        // can't turn a deny into a hook failure (PowerShell reports a native exit 2 as 1).
+        // Matchers are the Mac's except where section 9 names the Windows shell tool
+        // (Copilot `powershell`, Kiro `execute_pwsh`). Which shell each agent runs a hook
+        // command through on Windows is not documented; each choice below is an assumption
+        // for E12 to confirm on a Windows machine with the agent installed.
+        Surface::Antigravity => {
+            // Antigravity runs hooks the way Gemini CLI does: through PowerShell on Windows.
+            let command = power_shell_command(binary, Some(host));
+            return Ownership::JsonKey(KeyOwnership::new(json!({
+                "PreToolUse": [{
+                    "matcher": "^run_command$",
+                    "hooks": [{"type": "command", "command": command, "timeout": 5}],
+                }],
+            })));
+        }
+        Surface::Copilot => {
+            // The `powershell` field is the command Copilot runs on Windows. Copilot denies
+            // the call when a hook fails, so a missing backstage.exe must step aside.
+            let command = power_shell_command(binary, Some(host));
+            let guard = format!(
+                "if (-not (Test-Path -LiteralPath {} -PathType Leaf)) {{ exit 0 }}; {command}",
+                power_shell_literal(binary)
+            );
+            return own_json_file(json!({
+                "version": 1,
+                "hooks": {"preToolUse": [{
+                    "type": "command", "matcher": "powershell", "powershell": guard, "timeoutSec": 5,
+                }]},
+            }));
+        }
+        Surface::Kiro => {
+            // Kiro's Windows shell tool is PowerShell (`execute_pwsh`); its hooks are assumed
+            // to run there too.
+            let command = power_shell_command(binary, Some(host));
+            return own_json_file(json!({
+                "version": "v1",
+                "hooks": [{
+                    "name": "backstage", "trigger": "PreToolUse", "matcher": "^execute_pwsh$",
+                    "action": {"type": "command", "command": command}, "timeout": 5,
+                }],
+            }));
+        }
+        Surface::Vibe => {
+            // Vibe (Python) is assumed to run the command through a shell, which on Windows
+            // is cmd.exe: a quoted path, as cmd and CreateProcess read it.
+            let command = quoted_command(binary, host);
+            return Ownership::Toml(TomlOwnership::new(&[
+                ("name", TomlValue::String("backstage")),
+                ("type", TomlValue::String("pre_tool")),
+                ("match", TomlValue::String("re:bash|process_start")),
+                ("command", TomlValue::String(&command)),
+                ("timeout", TomlValue::Integer(5)),
+            ]));
+        }
+        // Qwen Code (a Gemini CLI fork) is assumed to run hooks through PowerShell.
+        Surface::Qwen => (
+            Some("^run_shell_command$"),
+            json!({"type": "command", "command": power_shell_command(binary, Some(host)), "timeout": 5}),
+        ),
+        Surface::Kimi => {
+            // Kimi Code accepts exactly these four keys in a [[hooks]] table. Like Vibe, it is
+            // assumed to run the command through cmd.exe. Its Windows shell tool's name is
+            // unconfirmed; the matcher is the Mac's.
+            let command = quoted_command(binary, host);
+            return Ownership::Toml(TomlOwnership::new(&[
+                ("event", TomlValue::String("PreToolUse")),
+                ("matcher", TomlValue::String("^Bash$")),
+                ("command", TomlValue::String(&command)),
+                ("timeout", TomlValue::Integer(5)),
+            ]));
+        }
+        Surface::DeepSeek => unreachable!("DeepSeek Harness has no hook"),
     };
     Ownership::Hook(HookOwnership {
         matcher: matcher.map(str::to_owned),
@@ -53,20 +128,39 @@ pub(super) fn configuration(surface: Surface, binary: &str) -> Ownership {
     })
 }
 
-pub(super) fn power_shell_command(binary: &str, host: Option<&str>) -> String {
-    let mut literal = String::new();
-    for ch in binary.chars() {
+/// A single-quoted PowerShell string literal.
+fn power_shell_literal(text: &str) -> String {
+    let mut literal = String::from("'");
+    for ch in text.chars() {
         literal.push(ch);
         if matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}') {
             literal.push(ch);
         }
     }
-    let command = format!("& '{literal}' hook pre-tool-use");
+    literal.push('\'');
+    literal
+}
+
+pub(super) fn power_shell_command(binary: &str, host: Option<&str>) -> String {
+    let command = format!("& {} hook pre-tool-use", power_shell_literal(binary));
     if let Some(host) = host {
         format!("{command} --json --host {host}")
     } else {
         command
     }
+}
+
+/// The command line as cmd.exe and CreateProcess read it: the path in double quotes, which a
+/// Windows path can't contain.
+fn quoted_command(binary: &str, host: &str) -> String {
+    format!("\"{binary}\" hook pre-tool-use --json --host {host}")
+}
+
+/// A hooks file of Backstage's own (Copilot's and Kiro's hooks folders), written whole.
+fn own_json_file(document: Value) -> Ownership {
+    let mut text = serde_json::to_string_pretty(&document).expect("JSON serializes");
+    text.push('\n');
+    Ownership::Text(text)
 }
 
 fn open_code_plugin(binary: &str) -> String {
@@ -302,7 +396,7 @@ fn take_array(
 
 const BOM: &[u8] = b"\xef\xbb\xbf";
 
-fn read_object(path: &Path, bytes: Option<&[u8]>) -> Result<Map<String, Value>> {
+pub(super) fn read_object(path: &Path, bytes: Option<&[u8]>) -> Result<Map<String, Value>> {
     let Some(bytes) = bytes else {
         return Ok(Map::new());
     };
@@ -313,7 +407,11 @@ fn read_object(path: &Path, bytes: Option<&[u8]>) -> Result<Map<String, Value>> 
     }
 }
 
-fn write_object(path: &Path, root: Map<String, Value>, before: Option<&[u8]>) -> Result<Vec<u8>> {
+pub(super) fn write_object(
+    path: &Path,
+    root: Map<String, Value>,
+    before: Option<&[u8]>,
+) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     if before.is_some_and(|before| before.starts_with(BOM)) {
         bytes.extend_from_slice(BOM);

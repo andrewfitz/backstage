@@ -666,6 +666,33 @@
       ]
     },
     "hook-codex": {"$ref": "#/$defs/hook-claude"},
+    "hook-kiro": {"$ref": "#/$defs/hook-claude"},
+    "hook-qwen": {"$ref": "#/$defs/hook-claude"},
+    "hook-kimi": {"$ref": "#/$defs/hook-claude"},
+    "hook-vibe": {"$ref": "#/$defs/hook-grok"},
+    "hook-antigravity": {
+      "anyOf": [
+        {"type": "object", "required": ["decision"], "properties": {"decision": {"const": "allow"}}},
+        {
+          "type": "object",
+          "required": ["decision", "reason"],
+          "properties": {"decision": {"const": "deny"}, "reason": {"type": "string"}}
+        }
+      ]
+    },
+    "hook-copilot": {
+      "anyOf": [
+        {"type": "object", "maxProperties": 0},
+        {
+          "type": "object",
+          "required": ["permissionDecision", "permissionDecisionReason"],
+          "properties": {
+            "permissionDecision": {"const": "deny"},
+            "permissionDecisionReason": {"type": "string"}
+          }
+        }
+      ]
+    },
     "hook-grok": {
       "anyOf": [
         {"type": "object", "maxProperties": 0},

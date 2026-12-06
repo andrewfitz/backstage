@@ -39,15 +39,10 @@ pub fn local_command(args: &Args) -> CliResult<i32> {
                 return Err("USERPROFILE must be an absolute path".into());
             }
             let state = backstage_home()?.path;
-            let agents = [
-                ("claude", Agent::Claude),
-                ("codex", Agent::Codex),
-                ("grok", Agent::Grok),
-                ("opencode", Agent::OpenCode),
-            ]
-            .into_iter()
-            .filter_map(|(flag, agent)| args.has(flag).then_some(agent))
-            .collect::<Vec<_>>();
+            let agents = Agent::FLAGS
+                .into_iter()
+                .filter_map(|(flag, agent)| args.has(flag).then_some(agent))
+                .collect::<Vec<_>>();
             let result = if args.command == "install" {
                 install(
                     &profile,
