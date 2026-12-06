@@ -9,8 +9,24 @@ const SESSION_VARIABLES: [(&str, &str); 4] = [
     ("grok", "GROK_SESSION_ID"),
     ("opencode", "OPENCODE_SESSION_ID"),
 ];
+/// The Mac's `Session.knownAgents`, in its order.
 const AGENTS: &[&str] = &[
-    "claude", "codex", "grok", "gemini", "opencode", "aider", "amp", "goose",
+    "claude",
+    "codex",
+    "grok",
+    "agy",
+    "antigravity",
+    "gemini",
+    "copilot",
+    "kiro",
+    "vibe",
+    "qwen",
+    "kimi",
+    "dsh",
+    "opencode",
+    "aider",
+    "amp",
+    "goose",
 ];
 const INTERPRETERS: &[&str] = &["node", "python", "bun", "deno"];
 const SHELLS_AND_WRAPPERS: &[&str] = &[

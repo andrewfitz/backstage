@@ -512,10 +512,21 @@ impl Args {
                 if self.has("json") != self.used("host") {
                     return fail("--json and --host must be supplied together");
                 }
-                if self
-                    .opt("host")
-                    .is_some_and(|host| !matches!(host, "claude" | "codex" | "grok" | "grok-app"))
-                {
+                if self.opt("host").is_some_and(|host| {
+                    !matches!(
+                        host,
+                        "claude"
+                            | "codex"
+                            | "grok"
+                            | "grok-app"
+                            | "antigravity"
+                            | "copilot"
+                            | "kiro"
+                            | "vibe"
+                            | "qwen"
+                            | "kimi"
+                    )
+                }) {
                     return fail("unknown hook host");
                 }
             }

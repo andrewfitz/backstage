@@ -93,11 +93,41 @@
 {"id":"macos-tool-local_shell","platforms":["macos"],"decision":"deny","payload":{"tool_name":"local_shell","tool_input":{"command":"open Fixture.app"}}}
 {"id":"macos-tool-run_terminal_cmd","platforms":["macos"],"decision":"deny","payload":{"tool_name":"run_terminal_cmd","tool_input":{"command":"open Fixture.app"}}}
 {"id":"macos-tool-shell","platforms":["macos"],"decision":"deny","payload":{"tool_name":"Shell","tool_input":{"command":"open Fixture.app"}}}
+{"id":"macos-tool-run_command","platforms":["macos"],"decision":"deny","payload":{"tool_name":"run_command","tool_input":{"command":"open Fixture.app"}}}
+{"id":"macos-tool-bash","platforms":["macos"],"decision":"deny","payload":{"tool_name":"bash","tool_input":{"command":"open Fixture.app"}}}
+{"id":"macos-tool-execute_bash","platforms":["macos"],"decision":"deny","payload":{"tool_name":"execute_bash","tool_input":{"command":"open Fixture.app"}}}
+{"id":"macos-tool-run_shell_command","platforms":["macos"],"decision":"deny","payload":{"tool_name":"run_shell_command","tool_input":{"command":"open Fixture.app"}}}
+{"id":"macos-tool-process_start","platforms":["macos"],"decision":"deny","payload":{"tool_name":"process_start","tool_input":{"command":"open Fixture.app"}}}
+{"id":"macos-antigravity-tool-call","platforms":["macos"],"decision":"deny","payload":{"hookEventName":"PreToolUse","stepIdx":3,"toolCall":{"id":"toolu_01","name":"run_command","args":{"CommandLine":"open Fixture.app","WaitMsBeforeAsync":5000}}}}
+{"id":"macos-copilot-tool-args","platforms":["macos"],"decision":"deny","payload":{"timestamp":1704614400000,"cwd":"/tmp","toolName":"bash","toolArgs":{"command":"open Fixture.app"}}}
+{"id":"macos-copilot-tool-args-string","platforms":["macos"],"decision":"deny","payload":{"timestamp":1704614400000,"cwd":"/tmp","toolName":"bash","toolArgs":"{\"command\":\"open Fixture.app\"}"}}
+{"id":"macos-kiro-execute-bash","platforms":["macos"],"decision":"deny","payload":{"hook_event_name":"PreToolUse","session_id":"s","tool_name":"execute_bash","tool_input":{"command":"open Fixture.app"}}}
+{"id":"macos-vibe-pre-tool","platforms":["macos"],"decision":"deny","payload":{"hook_event_name":"pre_tool","tool_name":"file_system.bash","tool_call_id":"call_42","tool_input":{"command":"open Fixture.app"}}}
+{"id":"macos-qwen-run-shell-command","platforms":["macos"],"decision":"deny","payload":{"hook_event_name":"PreToolUse","tool_name":"run_shell_command","tool_input":{"command":"open Fixture.app","is_background":false}}}
+{"id":"macos-kimi-bash","platforms":["macos"],"decision":"deny","payload":{"hook_event_name":"PreToolUse","session_id":"s","client_type":"kimi_code_cli","tool_name":"Bash","tool_input":{"command":"open Fixture.app"},"tool_call_id":"c1"}}
+{"id":"antigravity-non-shell-tool","platforms":["macos","windows"],"decision":"allow","payload":{"toolCall":{"name":"view_file","args":{"CommandLine":"open fixture; explorer fixture"}}}}
+{"id":"copilot-non-shell-tool","platforms":["macos","windows"],"decision":"allow","payload":{"toolName":"edit","toolArgs":{"command":"open fixture; explorer fixture"}}}
 {"id":"windows-hook-off","platforms":["windows"],"decision":"allow","command":"explorer fixture","env":{"BACKSTAGE_HOOK":"off"}}
 {"id":"windows-grok-app-hook-off","platforms":["windows"],"decision":"allow","payload":{"hook_event_name":"beforeShellExecution","command":"explorer fixture"},"env":{"BACKSTAGE_HOOK":"off"}}
 {"id":"windows-tool-local_shell","platforms":["windows"],"decision":"deny","payload":{"tool_name":"local_shell","tool_input":{"command":"explorer fixture"}}}
 {"id":"windows-tool-run_terminal_cmd","platforms":["windows"],"decision":"deny","payload":{"tool_name":"run_terminal_cmd","tool_input":{"command":"explorer fixture"}}}
 {"id":"windows-tool-shell","platforms":["windows"],"decision":"deny","payload":{"tool_name":"Shell","tool_input":{"command":"explorer fixture"}}}
+{"id":"windows-tool-run_command","platforms":["windows"],"decision":"deny","payload":{"tool_name":"run_command","tool_input":{"command":"explorer fixture"}}}
+{"id":"windows-tool-bash","platforms":["windows"],"decision":"deny","payload":{"tool_name":"bash","tool_input":{"command":"explorer fixture"}}}
+{"id":"windows-tool-execute_bash","platforms":["windows"],"decision":"deny","payload":{"tool_name":"execute_bash","tool_input":{"command":"explorer fixture"}}}
+{"id":"windows-tool-run_shell_command","platforms":["windows"],"decision":"deny","payload":{"tool_name":"run_shell_command","tool_input":{"command":"explorer fixture"}}}
+{"id":"windows-tool-process_start","platforms":["windows"],"decision":"deny","payload":{"tool_name":"process_start","tool_input":{"command":"explorer fixture"}}}
+{"id":"windows-tool-powershell","platforms":["windows"],"decision":"deny","payload":{"tool_name":"powershell","tool_input":{"command":"Start-Process fixture"}}}
+{"id":"windows-tool-execute_pwsh","platforms":["windows"],"decision":"deny","payload":{"tool_name":"execute_pwsh","tool_input":{"command":"Start-Process fixture"}}}
+{"id":"windows-antigravity-tool-call","platforms":["windows"],"decision":"deny","payload":{"hookEventName":"PreToolUse","stepIdx":3,"toolCall":{"id":"toolu_01","name":"run_command","args":{"CommandLine":"explorer fixture","WaitMsBeforeAsync":5000}}}}
+{"id":"windows-copilot-tool-args","platforms":["windows"],"decision":"deny","payload":{"timestamp":1704614400000,"toolName":"powershell","toolArgs":{"command":"explorer fixture"}}}
+{"id":"windows-copilot-tool-args-string","platforms":["windows"],"decision":"deny","payload":{"timestamp":1704614400000,"toolName":"bash","toolArgs":"{\"command\":\"explorer fixture\"}"}}
+{"id":"windows-kiro-execute-bash","platforms":["windows"],"decision":"deny","payload":{"hook_event_name":"PreToolUse","session_id":"s","tool_name":"execute_bash","tool_input":{"command":"explorer fixture"}}}
+{"id":"windows-vibe-pre-tool","platforms":["windows"],"decision":"deny","payload":{"hook_event_name":"pre_tool","tool_name":"file_system.bash","tool_call_id":"call_42","tool_input":{"command":"explorer fixture"}}}
+{"id":"windows-vibe-process-start","platforms":["windows"],"decision":"deny","payload":{"hook_event_name":"pre_tool","tool_name":"process.start","tool_call_id":"call_43","tool_input":{"command":"explorer fixture"}}}
+{"id":"windows-vibe-post-tool","platforms":["windows"],"decision":"allow","payload":{"hook_event_name":"post_tool","tool_name":"file_system.bash","tool_input":{"command":"explorer fixture"}}}
+{"id":"windows-qwen-run-shell-command","platforms":["windows"],"decision":"deny","payload":{"hook_event_name":"PreToolUse","tool_name":"run_shell_command","tool_input":{"command":"explorer fixture","is_background":false}}}
+{"id":"windows-kimi-bash","platforms":["windows"],"decision":"deny","payload":{"hook_event_name":"PreToolUse","session_id":"s","client_type":"kimi_code_cli","tool_name":"Bash","tool_input":{"command":"explorer fixture"},"tool_call_id":"c1"}}
 {"id":"cmd-start","platforms":["windows"],"decision":"deny","command":"start fixture"}
 {"id":"cmd-start-case","platforms":["windows"],"decision":"deny","command":"StArT fixture"}
 {"id":"cmd-start-title","platforms":["windows"],"decision":"deny","command":"start \"\" \"Fixture App.exe\""}

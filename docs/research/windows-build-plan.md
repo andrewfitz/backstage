@@ -688,17 +688,22 @@ install targets: its terminal agent `grok`, and its desktop app, which still use
 | Grok Build, `grok` | `%USERPROFILE%\.grok\skills\backstage\` | Its own file `%USERPROFILE%\.grok\hooks\backstage.json`, `PreToolUse`, matcher `Bash` |
 | Grok Build, desktop app | `%USERPROFILE%\.cursor\skills\backstage\` | `%USERPROFILE%\.cursor\hooks.json`, `beforeShellExecution`, PowerShell form |
 | OpenCode 2 | `%USERPROFILE%\.config\opencode\skills\backstage\` | A plugin file that calls `backstage.exe hook pre-tool-use` directly |
-| Antigravity | `%USERPROFILE%\.gemini\config\skills\backstage\` | `%USERPROFILE%\.gemini\config\hooks.json`, a top-level `backstage` entry, `PreToolUse`, matcher `^run_command$` (command in `toolCall.args.CommandLine`), timeout 5 s |
-| Copilot CLI | `%USERPROFILE%\.copilot\skills\backstage\` | Its own file `%USERPROFILE%\.copilot\hooks\backstage.json`, `version: 1`, `preToolUse`, matcher `powershell`, `timeoutSec: 5` (a timeout fails open; any other hook failure denies, so the command must step aside when backstage is missing). The Windows command field (`powershell` or the cross-platform `command`) is for E12 to confirm |
-| Kiro CLI | `%USERPROFILE%\.kiro\skills\backstage\` | Its own file `%USERPROFILE%\.kiro\hooks\backstage.json`, `version: "v1"`, trigger `PreToolUse`, matcher `^execute_pwsh$` |
-| Mistral Vibe | `%USERPROFILE%\.vibe\skills\backstage\` | A `[[hooks]]` table named `backstage` in `%USERPROFILE%\.vibe\hooks.toml`, `type = "pre_tool"`; its Windows shell tool's name is for E12 to confirm |
-| Qwen Code | `%USERPROFILE%\.qwen\skills\backstage\` | `%USERPROFILE%\.qwen\settings.json`, `PreToolUse`, matcher `^run_shell_command$` |
-| Kimi Code | `%USERPROFILE%\.kimi-code\skills\backstage\` | A `[[hooks]]` table in `%USERPROFILE%\.kimi-code\config.toml` with only `event`, `matcher`, `command`, `timeout` (other keys stop Kimi loading its config); its Windows shell tool's name is for E12 to confirm |
+| Antigravity | `%USERPROFILE%\.gemini\config\skills\backstage\` | `%USERPROFILE%\.gemini\config\hooks.json`, a top-level `backstage` entry, `PreToolUse`, matcher `^run_command$` (command in `toolCall.args.CommandLine`), timeout 5 s, PowerShell form (as Gemini CLI runs hooks) |
+| Copilot CLI | `%USERPROFILE%\.copilot\skills\backstage\` | Its own file `%USERPROFILE%\.copilot\hooks\backstage.json`, `version: 1`, `preToolUse`, matcher `powershell`, `timeoutSec: 5` (a timeout fails open; any other hook failure denies, so the command must step aside when backstage is missing). The command is in the `powershell` field: `if (-not (Test-Path -LiteralPath '…' -PathType Leaf)) { exit 0 }; & '…' hook pre-tool-use --json --host copilot`. Whether Copilot reads that field rather than the cross-platform `command` is for E12 to confirm |
+| Kiro CLI | `%USERPROFILE%\.kiro\skills\backstage\` | Its own file `%USERPROFILE%\.kiro\hooks\backstage.json`, `version: "v1"`, trigger `PreToolUse`, matcher `^execute_pwsh$`, timeout 5, PowerShell form (assumed from its PowerShell shell tool) |
+| Mistral Vibe | `%USERPROFILE%\.vibe\skills\backstage\` | A `[[hooks]]` table named `backstage` in `%USERPROFILE%\.vibe\hooks.toml`, `type = "pre_tool"`, `match = "re:bash\|process_start"` (the Mac's), timeout 5, quoted-path form; its Windows shell tool's name and the shell it runs hooks through are for E12 to confirm |
+| Qwen Code | `%USERPROFILE%\.qwen\skills\backstage\` | `%USERPROFILE%\.qwen\settings.json`, `PreToolUse`, matcher `^run_shell_command$`, timeout 5, PowerShell form (assumed from Gemini CLI) |
+| Kimi Code | `%USERPROFILE%\.kimi-code\skills\backstage\` | A `[[hooks]]` table in `%USERPROFILE%\.kimi-code\config.toml` with only `event`, `matcher`, `command`, `timeout` (other keys stop Kimi loading its config), matcher `^Bash$` (the Mac's), quoted-path form; its Windows shell tool's name is for E12 to confirm |
+| DeepSeek Harness | `%USERPROFILE%\.dsh\skills\backstage\` | None: skill only |
 
 Every hook command names the installed `backstage.exe` by absolute path, in the form the
 host's shell needs: exec form where there is one; `& 'C:\Program Files\Backstage\backstage.exe' …`
-for PowerShell. Never the bare word: cmd looks in the current directory first, and a hook
-runs with a repository as its working directory.
+for PowerShell; `"C:\Program Files\Backstage\backstage.exe" …` (the quoted-path form, as cmd
+and `CreateProcess` read it) for Vibe and Kimi Code, both Python, assumed to run hooks through
+a shell, which is cmd on Windows. Never the bare word: cmd looks in the current directory
+first, and a hook runs with a repository as its working directory. Backstage merges its TOML
+table as text between marker comments, and `installed.json` records the exact lines and the
+line breaks added before them, so uninstall gives back the file as it was.
 
 **Replies.** `backstage hook pre-tool-use --json --host <name>` always exits 0:
 
@@ -710,8 +715,11 @@ runs with a repository as its working directory.
 | `antigravity` | `{"decision": "deny", "reason": "…"}`; allows with `{"decision": "allow"}` (a decision is required) |
 | `vibe` | `{"decision": "deny", "reason": "…"}` (Vibe treats a non-zero exit as a hook failure, not a deny) |
 | `copilot` | `{"permissionDecision": "deny", "permissionDecisionReason": "…"}` |
-| `kiro`, `qwen`, `kimi` | `{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "…"}}` (Kiro 3.4+; Kiro's exact nesting is for E12 to confirm); exit 2 with stderr also works for all three |
+| `kiro`, `qwen`, `kimi` | `{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "…"}}` (Kiro 3.4+; Kiro's exact nesting is for E12 to confirm). Installed with `--json --host`, because PowerShell reports a native exit 2 as 1; the direct form's exit 2 with stderr also works for all three |
 | OpenCode's plugin | Exit status 2 and stderr (no shell in between) |
+
+Hosts without an allow form above allow with `{}`; whether Copilot and Vibe read that as no
+objection (the Mac prints nothing) is for E12 to confirm.
 
 The hook fails open: a missing or crashed hook must not stop every shell command. Where and
 how each agent runs hooks on Windows is from their documentation [11][12][14] and is

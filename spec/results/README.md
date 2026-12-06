@@ -12,9 +12,10 @@ Validate those reports against the command definition. In particular,
 `status`, `doctor`, and `recover` have an independent diagnostic result.
 
 Help, version, skill, logs, and a tree requested without `--json` return
-text. The macOS shell hook uses its exit code and stderr for CLI agent hosts.
-For JSON hooks select the `hook-<host>` definition. OpenCode's plugin uses an
-exit code and stderr.
+text. The macOS shell hook uses its exit code and stderr for CLI agent hosts,
+except Antigravity, Copilot CLI and Mistral Vibe, which read JSON (an empty reply
+from Copilot or Vibe is an allow). For JSON hooks select the `hook-<host>`
+definition. OpenCode's plugin uses an exit code and stderr.
 
 Schema objects allow new fields so clients can continue reading the
 established result fields. Include the root schema with the selected

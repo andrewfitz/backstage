@@ -68,6 +68,26 @@ impl Drop for Fixture {
     }
 }
 
+/// The agents covered before the Mac's 1.5.2.
+const FIRST_FIVE: [Surface; 5] = [
+    Surface::Claude,
+    Surface::Codex,
+    Surface::GrokTerminal,
+    Surface::GrokDesktop,
+    Surface::OpenCode,
+];
+
+/// The seven added with the Mac's 1.5.2.
+const NEWER: [Agent; 7] = [
+    Agent::Antigravity,
+    Agent::Copilot,
+    Agent::Kiro,
+    Agent::Vibe,
+    Agent::Qwen,
+    Agent::Kimi,
+    Agent::DeepSeek,
+];
+
 #[test]
 fn installs_both_grok_surfaces_and_all_host_contracts() {
     let f = Fixture::new();
@@ -90,7 +110,7 @@ fn installs_both_grok_surfaces_and_all_host_contracts() {
             .len(),
         5
     );
-    for surface in SURFACES {
+    for surface in FIRST_FIVE {
         assert_eq!(
             fs::read_to_string(f.path(surface.skill())).unwrap(),
             crate::SKILL
@@ -140,14 +160,14 @@ fn installs_both_grok_surfaces_and_all_host_contracts() {
     assert!(plugin.contains(&serde_json::to_string(binary).unwrap()));
     assert!(!f.path(FileId::CodexRule).exists());
 
-    let snapshot: Vec<_> = SURFACES
+    let snapshot: Vec<_> = FIRST_FIVE
         .iter()
-        .map(|surface| fs::read(f.path(surface.hook())).unwrap())
+        .map(|surface| fs::read(f.path(surface.hook().unwrap())).unwrap())
         .collect();
     let before = fs::read(f.state.join("installed.json")).unwrap();
     f.install(&[], true, false).unwrap();
-    for (surface, bytes) in SURFACES.iter().zip(snapshot) {
-        assert_eq!(fs::read(f.path(surface.hook())).unwrap(), bytes);
+    for (surface, bytes) in FIRST_FIVE.iter().zip(snapshot) {
+        assert_eq!(fs::read(f.path(surface.hook().unwrap())).unwrap(), bytes);
     }
     assert_eq!(fs::read(f.state.join("installed.json")).unwrap(), before);
 
@@ -155,7 +175,7 @@ fn installs_both_grok_surfaces_and_all_host_contracts() {
     for (file, config) in preserved {
         assert_eq!(f.config(file), config);
     }
-    for surface in SURFACES {
+    for surface in FIRST_FIVE {
         assert!(!f.path(surface.skill()).exists());
     }
     assert!(!f.path(FileId::GrokHooks).exists());
@@ -305,7 +325,10 @@ fn failed_commit_only_rolls_back_files_it_attempted() {
         let binary = f.binary.to_str().unwrap();
         for surface in [Surface::Claude, Surface::Codex] {
             edits
-                .add(surface.hook(), hook_config::configuration(surface, binary))
+                .add(
+                    surface.hook().unwrap(),
+                    hook_config::configuration(surface, binary),
+                )
                 .unwrap();
         }
         f.put(FileId::CodexHooks, concurrent_edit);
@@ -405,4 +428,310 @@ fn opencode_plugin_passes_argv_and_fails_open_when_missing() {
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
+}
+
+fn read_text(f: &Fixture, file: FileId) -> String {
+    fs::read_to_string(f.path(file)).unwrap()
+}
+
+#[test]
+fn installs_the_seven_newer_agents_and_uninstall_restores_their_configs() {
+    let f = Fixture::new();
+    let antigravity =
+        json!({"lint":{"PostToolUse":[{"matcher":"", "hooks":[{"command":"lint"}]}]}});
+    let qwen = json!({"model":"qwen3", "hooks":{"Stop":[{"hooks":[{"type":"command", "command":"echo done"}]}]}});
+    let vibe = "model = \"x\"\n\n[[hooks]]\nname = \"mine\"\ntype = \"post_tool\"\ncommand = \"echo hi\"\n\n[ui]\ntheme = \"dark\"";
+    let kimi = "default_model = \"kimi-k3\"\r\n\r\n[ui]\r\ntheme = \"dark\"\r\n";
+    f.put(
+        FileId::AntigravityHooks,
+        serde_json::to_vec(&antigravity).unwrap(),
+    );
+    f.put(FileId::QwenHooks, serde_json::to_vec(&qwen).unwrap());
+    f.put(FileId::VibeHooks, vibe);
+    f.put(FileId::KimiConfig, kimi);
+
+    let skills_only = f.install(&NEWER, false, false).unwrap();
+    assert_eq!(skills_only["installed"].as_object().unwrap().len(), 7);
+    for agent in NEWER {
+        let surface = SURFACES.iter().find(|s| s.agent() == agent).unwrap();
+        assert_eq!(read_text(&f, surface.skill()), crate::SKILL);
+    }
+    assert_eq!(f.config(FileId::AntigravityHooks), antigravity);
+    assert_eq!(f.config(FileId::QwenHooks), qwen);
+    assert_eq!(read_text(&f, FileId::VibeHooks), vibe);
+    assert_eq!(read_text(&f, FileId::KimiConfig), kimi);
+    assert!(!f.path(FileId::CopilotHooks).exists());
+    assert!(!f.path(FileId::KiroHooks).exists());
+
+    // With no agent named, install finds each one's folder, DeepSeek Harness's `.dsh` included.
+    let report = f.install(&[], true, false).unwrap();
+    let binary = f.binary.to_str().unwrap();
+    let installed = &report["installed"];
+    assert_eq!(installed.as_object().unwrap().len(), 7);
+    assert_eq!(
+        installed["deepseek"],
+        json!({"skill": f.profile.join(FileId::DeepSeekSkill.relative()), "hook": "skill only: DeepSeek Harness has no hook of its own"})
+    );
+    for name in ["antigravity", "copilot", "kiro", "vibe", "qwen", "kimi"] {
+        assert_eq!(installed[name]["hook"], "added", "{name}");
+    }
+
+    let doc = f.config(FileId::AntigravityHooks);
+    assert_eq!(doc["lint"], antigravity["lint"]);
+    let group = &doc["backstage"]["PreToolUse"][0];
+    assert_eq!(group["matcher"], "^run_command$");
+    assert_eq!(group["hooks"][0]["type"], "command");
+    assert_eq!(group["hooks"][0]["timeout"], 5);
+    let command = group["hooks"][0]["command"].as_str().unwrap();
+    assert!(command.starts_with("& '") && command.contains("Andy''s test install"));
+    assert!(command.ends_with(" hook pre-tool-use --json --host antigravity"));
+
+    let copilot = f.config(FileId::CopilotHooks);
+    assert_eq!(copilot["version"], 1);
+    let entry = &copilot["hooks"]["preToolUse"][0];
+    assert_eq!(entry["type"], "command");
+    assert_eq!(entry["matcher"], "powershell");
+    assert_eq!(entry["timeoutSec"], 5);
+    let guard = entry["powershell"].as_str().unwrap();
+    assert!(
+        guard.starts_with("if (-not (Test-Path -LiteralPath '"),
+        "{guard}"
+    );
+    assert!(
+        guard.contains("-PathType Leaf)) { exit 0 }; & '"),
+        "{guard}"
+    );
+    assert!(guard.ends_with(" hook pre-tool-use --json --host copilot"));
+
+    let kiro = f.config(FileId::KiroHooks);
+    assert_eq!(kiro["version"], "v1");
+    let hook = &kiro["hooks"][0];
+    assert_eq!(hook["name"], "backstage");
+    assert_eq!(hook["trigger"], "PreToolUse");
+    assert_eq!(hook["matcher"], "^execute_pwsh$");
+    assert_eq!(hook["timeout"], 5);
+    assert_eq!(hook["action"]["type"], "command");
+    assert!(
+        hook["action"]["command"]
+            .as_str()
+            .unwrap()
+            .ends_with(" hook pre-tool-use --json --host kiro")
+    );
+
+    let qwen_doc = f.config(FileId::QwenHooks);
+    assert_eq!(qwen_doc["model"], "qwen3");
+    assert_eq!(qwen_doc["hooks"]["Stop"], qwen["hooks"]["Stop"]);
+    let group = &qwen_doc["hooks"]["PreToolUse"][0];
+    assert_eq!(group["matcher"], "^run_shell_command$");
+    assert_eq!(group["hooks"][0]["timeout"], 5);
+    assert!(
+        group["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .ends_with(" hook pre-tool-use --json --host qwen")
+    );
+
+    let toml_command = |host: &str| {
+        let command = format!("\"{binary}\" hook pre-tool-use --json --host {host}");
+        format!("command = {}", serde_json::to_string(&command).unwrap())
+    };
+    assert_eq!(
+        read_text(&f, FileId::VibeHooks),
+        format!(
+            "{vibe}\n\n# >>> backstage hook (managed by `backstage install`) >>>\n[[hooks]]\nname = \"backstage\"\ntype = \"pre_tool\"\nmatch = \"re:bash|process_start\"\n{}\ntimeout = 5\n# <<< backstage hook <<<\n",
+            toml_command("vibe")
+        )
+    );
+    assert_eq!(
+        read_text(&f, FileId::KimiConfig),
+        format!(
+            "{kimi}\r\n# >>> backstage hook (managed by `backstage install`) >>>\r\n[[hooks]]\r\nevent = \"PreToolUse\"\r\nmatcher = \"^Bash$\"\r\n{}\r\ntimeout = 5\r\n# <<< backstage hook <<<\r\n",
+            toml_command("kimi")
+        )
+    );
+    assert!(!f.profile.join(".dsh/hooks").exists());
+
+    let hook_files = [
+        FileId::AntigravityHooks,
+        FileId::CopilotHooks,
+        FileId::KiroHooks,
+        FileId::VibeHooks,
+        FileId::QwenHooks,
+        FileId::KimiConfig,
+    ];
+    let snapshot: Vec<_> = hook_files
+        .iter()
+        .map(|file| fs::read(f.path(*file)).unwrap())
+        .collect();
+    let manifest = fs::read(f.state.join("installed.json")).unwrap();
+    let again = f.install(&NEWER, true, false).unwrap();
+    assert_eq!(again["installed"]["vibe"]["hook"], "already installed");
+    for (file, bytes) in hook_files.iter().zip(snapshot) {
+        assert_eq!(fs::read(f.path(*file)).unwrap(), bytes, "{file:?}");
+    }
+    assert_eq!(fs::read(f.state.join("installed.json")).unwrap(), manifest);
+
+    let removed = f.uninstall(&[]).unwrap();
+    assert_eq!(
+        removed["uninstalled"]["deepseek"],
+        json!({"skill":"removed"})
+    );
+    assert_eq!(removed["uninstalled"]["kimi"]["hook"], "removed");
+    assert_eq!(f.config(FileId::AntigravityHooks), antigravity);
+    assert_eq!(f.config(FileId::QwenHooks), qwen);
+    assert_eq!(read_text(&f, FileId::VibeHooks), vibe);
+    assert_eq!(read_text(&f, FileId::KimiConfig), kimi);
+    assert!(!f.path(FileId::CopilotHooks).exists());
+    assert!(!f.path(FileId::KiroHooks).exists());
+    for root in [".copilot", ".kiro", ".dsh"] {
+        assert!(!f.profile.join(root).exists(), "{root}");
+    }
+    for agent in NEWER {
+        let surface = SURFACES.iter().find(|s| s.agent() == agent).unwrap();
+        assert!(!f.path(surface.skill()).exists());
+    }
+    assert!(!f.state.join("installed.json").exists());
+}
+
+#[test]
+fn newer_agents_created_files_are_removed_with_their_folders() {
+    let f = Fixture::new();
+    f.install(&NEWER, true, false).unwrap();
+    for file in [
+        FileId::AntigravityHooks,
+        FileId::VibeHooks,
+        FileId::QwenHooks,
+        FileId::KimiConfig,
+    ] {
+        assert!(f.path(file).is_file(), "{file:?}");
+    }
+    assert!(read_text(&f, FileId::VibeHooks).starts_with("# >>> backstage hook"));
+    f.uninstall(&NEWER).unwrap();
+    for root in [
+        ".gemini",
+        ".copilot",
+        ".kiro",
+        ".vibe",
+        ".qwen",
+        ".kimi-code",
+        ".dsh",
+    ] {
+        assert!(!f.profile.join(root).exists(), "{root}");
+    }
+    // Only the portable build's profile lock remains.
+    let left: Vec<_> = fs::read_dir(&f.profile)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name != ".backstage-agent-install.lock")
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[test]
+fn deepseek_harness_gets_the_skill_only() {
+    let f = Fixture::new();
+    let report = f.install(&[Agent::DeepSeek], true, false).unwrap();
+    assert_eq!(report["installed"].as_object().unwrap().len(), 1);
+    assert!(report["installed"]["deepseek"].get("hookFile").is_none());
+    assert_eq!(read_text(&f, FileId::DeepSeekSkill), crate::SKILL);
+    assert_eq!(fs::read_dir(f.profile.join(".dsh")).unwrap().count(), 1);
+    assert_eq!(
+        f.uninstall(&[Agent::DeepSeek]).unwrap()["uninstalled"],
+        json!({"deepseek": {"skill": "removed"}})
+    );
+    assert!(!f.profile.join(".dsh").exists());
+}
+
+#[test]
+fn newer_agents_never_take_over_the_users_entries() {
+    let f = Fixture::new();
+    let theirs = r#"{"version": 1, "hooks": {}}"#;
+    for (agent, file) in [
+        (Agent::Copilot, FileId::CopilotHooks),
+        (Agent::Kiro, FileId::KiroHooks),
+    ] {
+        f.put(file, theirs);
+        assert!(f.install(&[agent], true, false).is_err(), "{agent:?}");
+        f.uninstall(&[agent]).unwrap();
+        assert_eq!(read_text(&f, file), theirs);
+    }
+    let backstage = r#"{"backstage":{"Stop":[]}}"#;
+    f.put(FileId::AntigravityHooks, backstage);
+    let error = f
+        .install(&[Agent::Antigravity], true, false)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("\"backstage\" entry"), "{error}");
+    assert_eq!(read_text(&f, FileId::AntigravityHooks), backstage);
+    for (agent, file, text) in [
+        (Agent::Vibe, FileId::VibeHooks, "hooks = []\n"),
+        (Agent::Kimi, FileId::KimiConfig, "[hooks]\nenabled = true\n"),
+    ] {
+        f.put(file, text);
+        assert!(f.install(&[agent], true, false).is_err(), "{agent:?}");
+        assert_eq!(read_text(&f, file), text);
+    }
+    // The failed installs' skills were rolled back with them.
+    for file in [
+        FileId::CopilotSkill,
+        FileId::KiroSkill,
+        FileId::AntigravitySkill,
+        FileId::VibeSkill,
+        FileId::KimiSkill,
+    ] {
+        assert!(!f.path(file).exists(), "{file:?}");
+    }
+}
+
+#[test]
+fn toml_uninstall_keeps_what_the_user_wrote_around_and_inside_the_table() {
+    let f = Fixture::new();
+    let original = "model = \"x\"\n";
+    f.put(FileId::VibeHooks, original);
+    f.install(&[Agent::Vibe], true, false).unwrap();
+    let later = "\n[[hooks]]\nname = \"later\"\ntype = \"post_tool\"\ncommand = \"echo later\"\n";
+    f.put(FileId::VibeHooks, read_text(&f, FileId::VibeHooks) + later);
+    f.uninstall(&[Agent::Vibe]).unwrap();
+    assert_eq!(
+        read_text(&f, FileId::VibeHooks),
+        format!("{original}{later}")
+    );
+
+    // A table the user edited is theirs.
+    f.put(FileId::VibeHooks, original);
+    f.install(&[Agent::Vibe], true, false).unwrap();
+    let edited = read_text(&f, FileId::VibeHooks).replace("timeout = 5", "timeout = 9");
+    f.put(FileId::VibeHooks, &edited);
+    let report = f.uninstall(&[Agent::Vibe]).unwrap();
+    assert_eq!(
+        report["uninstalled"]["vibe"]["hook"],
+        "preserved configuration"
+    );
+    assert_eq!(read_text(&f, FileId::VibeHooks), edited);
+    // So is the same command added by hand: install doesn't add a second one.
+    assert!(f.install(&[Agent::Vibe], true, false).is_err());
+    assert_eq!(read_text(&f, FileId::VibeHooks), edited);
+}
+
+#[test]
+fn a_new_backstage_path_replaces_the_recorded_entries() {
+    let mut f = Fixture::new();
+    f.put(FileId::KimiConfig, "default_model = \"kimi-k3\"\n");
+    f.install(&[Agent::Kimi, Agent::Antigravity], true, false)
+        .unwrap();
+    f.binary = f.root.join("moved").join("backstage.exe");
+    let report = f
+        .install(&[Agent::Kimi, Agent::Antigravity], true, false)
+        .unwrap();
+    assert_eq!(report["installed"]["kimi"]["hook"], "updated");
+    assert_eq!(report["installed"]["antigravity"]["hook"], "updated");
+    let kimi = read_text(&f, FileId::KimiConfig);
+    assert_eq!(kimi.matches("[[hooks]]").count(), 1);
+    assert!(kimi.contains("moved"));
+    f.uninstall(&[]).unwrap();
+    assert_eq!(
+        read_text(&f, FileId::KimiConfig),
+        "default_model = \"kimi-k3\"\n"
+    );
+    assert!(!f.path(FileId::AntigravityHooks).exists());
 }

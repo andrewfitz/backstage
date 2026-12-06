@@ -44,6 +44,27 @@
     "opencode": {
       "kind": "flag"
     },
+    "antigravity": {
+      "kind": "flag"
+    },
+    "copilot": {
+      "kind": "flag"
+    },
+    "kiro": {
+      "kind": "flag"
+    },
+    "vibe": {
+      "kind": "flag"
+    },
+    "qwen": {
+      "kind": "flag"
+    },
+    "kimi": {
+      "kind": "flag"
+    },
+    "deepseek": {
+      "kind": "flag"
+    },
     "hooks": {
       "kind": "flag"
     },
@@ -471,6 +492,13 @@
         "codex",
         "grok",
         "opencode",
+        "antigravity",
+        "copilot",
+        "kiro",
+        "vibe",
+        "qwen",
+        "kimi",
+        "deepseek",
         "hooks"
       ],
       "output": "json",
@@ -491,7 +519,14 @@
         "claude",
         "codex",
         "grok",
-        "opencode"
+        "opencode",
+        "antigravity",
+        "copilot",
+        "kiro",
+        "vibe",
+        "qwen",
+        "kimi",
+        "deepseek"
       ],
       "output": "json"
     },
