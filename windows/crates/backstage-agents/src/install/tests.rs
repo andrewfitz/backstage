@@ -684,7 +684,7 @@ fn newer_agents_never_take_over_the_users_entries() {
 }
 
 #[test]
-fn toml_uninstall_keeps_what_the_user_wrote_around_and_inside_the_table() {
+fn toml_tables_are_found_by_their_command_after_the_owner_rewrites_the_file() {
     let f = Fixture::new();
     let original = "model = \"x\"\n";
     f.put(FileId::VibeHooks, original);
@@ -697,20 +697,44 @@ fn toml_uninstall_keeps_what_the_user_wrote_around_and_inside_the_table() {
         format!("{original}{later}")
     );
 
-    // A table the user edited is theirs.
-    f.put(FileId::VibeHooks, original);
-    f.install(&[Agent::Vibe], true, false).unwrap();
-    let edited = read_text(&f, FileId::VibeHooks).replace("timeout = 5", "timeout = 9");
-    f.put(FileId::VibeHooks, &edited);
-    let report = f.uninstall(&[Agent::Vibe]).unwrap();
-    assert_eq!(
-        report["uninstalled"]["vibe"]["hook"],
-        "preserved configuration"
+    // A tool that rewrites its own config drops the marker comments and may change the
+    // line endings or the table's other keys (as on the Mac, the command identifies it).
+    for (agent, file, name) in [
+        (Agent::Vibe, FileId::VibeHooks, "vibe"),
+        (Agent::Kimi, FileId::KimiConfig, "kimi"),
+    ] {
+        f.put(file, original);
+        f.install(&[agent], true, false).unwrap();
+        let rewritten: String = read_text(&f, file)
+            .lines()
+            .filter(|line| !line.starts_with("# "))
+            .map(|line| line.replace("timeout = 5", "timeout = 9") + "\r\n")
+            .collect();
+        f.put(file, format!("{rewritten}\r\n[ui]\r\ntheme = \"dark\"\r\n"));
+        let again = f.install(&[agent], true, false).unwrap();
+        assert_eq!(again["installed"][name]["hook"], "already installed");
+        let report = f.uninstall(&[agent]).unwrap();
+        assert_eq!(report["uninstalled"][name]["hook"], "removed");
+        assert_eq!(
+            read_text(&f, file),
+            "model = \"x\"\r\n\r\n[ui]\r\ntheme = \"dark\"\r\n"
+        );
+    }
+
+    // The same command added by hand is the user's: install doesn't add a second one.
+    let binary = f.binary.to_str().unwrap();
+    let command = format!("\"{binary}\" hook pre-tool-use --json --host vibe");
+    let by_hand = format!(
+        "[[hooks]]\nname = \"mine\"\ntype = \"pre_tool\"\ncommand = {}\n",
+        serde_json::to_string(&command).unwrap()
     );
-    assert_eq!(read_text(&f, FileId::VibeHooks), edited);
-    // So is the same command added by hand: install doesn't add a second one.
-    assert!(f.install(&[Agent::Vibe], true, false).is_err());
-    assert_eq!(read_text(&f, FileId::VibeHooks), edited);
+    f.put(FileId::VibeHooks, &by_hand);
+    let error = f
+        .install(&[Agent::Vibe], true, false)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("equivalent hook"), "{error}");
+    assert_eq!(read_text(&f, FileId::VibeHooks), by_hand);
 }
 
 #[test]

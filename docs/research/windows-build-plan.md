@@ -703,7 +703,8 @@ and `CreateProcess` read it) for Vibe and Kimi Code, both Python, assumed to run
 a shell, which is cmd on Windows. Never the bare word: cmd looks in the current directory
 first, and a hook runs with a repository as its working directory. Backstage merges its TOML
 table as text between marker comments, and `installed.json` records the exact lines and the
-line breaks added before them, so uninstall gives back the file as it was.
+line breaks added before them, so uninstall gives back the file as it was. If the agent
+rewrote the file and dropped the markers, the table is found by its command, as on the Mac.
 
 **Replies.** `backstage hook pre-tool-use --json --host <name>` always exits 0:
 

@@ -112,11 +112,65 @@ impl TomlOwnership {
         }
     }
 
-    fn command_line(&self) -> Option<&str> {
-        self.block
-            .lines()
-            .find(|line| line.starts_with("command = "))
+    fn command(&self) -> Option<String> {
+        self.block.lines().find_map(command_value)
     }
+}
+
+/// The value of a `command = "…"` line, read as the basic string Backstage writes.
+fn command_value(line: &str) -> Option<String> {
+    let (key, value) = line.split_once('=')?;
+    if key.trim() != "command" {
+        return None;
+    }
+    serde_json::from_str(value.trim()).ok()
+}
+
+/// The `[[hooks]]` table that runs `command`, for a file whose owner rewrote it and dropped
+/// the marker comments or changed its layout (as the Mac also allows): from the table's
+/// header, or the begin marker just above it, through its last key or the end marker.
+fn locate_table(path: &Path, source: &str, command: &str) -> Result<Option<(usize, usize)>> {
+    let mut lines = Vec::new();
+    let mut offset = 0;
+    for line in source.split_inclusive('\n') {
+        lines.push((offset, offset + line.len(), line.trim()));
+        offset += line.len();
+    }
+    let mut found = None;
+    let mut header = 0;
+    while header < lines.len() {
+        if lines[header].2 != "[[hooks]]" {
+            header += 1;
+            continue;
+        }
+        let mut next = header + 1;
+        while next < lines.len() && !lines[next].2.starts_with('[') {
+            next += 1;
+        }
+        if lines[header + 1..next]
+            .iter()
+            .any(|line| command_value(line.2).as_deref() == Some(command))
+        {
+            if found.is_some() {
+                return Err(path_error(path, "multiple entries match the recorded hook"));
+            }
+            let last = (header..next)
+                .rev()
+                .find(|&index| {
+                    let line = lines[index].2;
+                    line == TOML_END || !line.is_empty() && !line.starts_with('#')
+                })
+                .expect("the header is a table line");
+            let first = if header > 0 && lines[header - 1].2 == TOML_BEGIN {
+                header - 1
+            } else {
+                header
+            };
+            found = Some((lines[first].0, lines[last].1));
+        }
+        header = next;
+    }
+    Ok(found)
 }
 
 /// Add, replace or remove Backstage's `[[hooks]]` table, editing the TOML as text so the
@@ -146,22 +200,27 @@ pub(super) fn edit_toml_table(
     let found = match previous {
         Some(previous) => {
             let block = render(&previous.block);
-            match source.match_indices(&block).count() {
-                0 => None,
+            let span = match source.match_indices(&block).count() {
+                0 => match previous.command() {
+                    Some(command) => locate_table(path, source, &command)?,
+                    None => None,
+                },
                 1 => {
-                    let end = source.find(&block).expect("counted match");
-                    let separator = render(&previous.separator);
-                    let start = if source[..end].ends_with(&separator) {
-                        end - separator.len()
-                    } else {
-                        end
-                    };
-                    Some((start, end + block.len()))
+                    let start = source.find(&block).expect("counted match");
+                    Some((start, start + block.len()))
                 }
                 _ => {
                     return Err(path_error(path, "multiple entries match the recorded hook"));
                 }
-            }
+            };
+            // The line breaks added before the table go with it.
+            let separator = render(&previous.separator);
+            span.map(
+                |(start, end)| match source[..start].strip_suffix(&separator) {
+                    Some(kept) => (kept.len(), end),
+                    None => (start, end),
+                },
+            )
         }
         None => None,
     };
@@ -228,10 +287,7 @@ fn check_toml_conflicts(path: &Path, text: &str, desired: &TomlOwnership) -> Res
                 "sets hooks inline (`hooks = [...]`); add Backstage's hook by hand or use [[hooks]] tables",
             ));
         }
-        if desired
-            .command_line()
-            .is_some_and(|command| line == command)
-        {
+        if command_value(line).is_some_and(|command| desired.command() == Some(command)) {
             return Err(path_error(
                 path,
                 "an equivalent hook is under the user's control",
