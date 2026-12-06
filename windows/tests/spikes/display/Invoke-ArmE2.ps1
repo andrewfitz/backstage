@@ -343,6 +343,7 @@ function Save-ConsoleConfig {
         if ($E3CursorPin.ContainsKey('pilot')) {
             $e3Cursor.repeatMode = $E3CursorPin.pilot.repeatMode
             $e3Cursor.operatorNonce = $E3CursorPin.pilot.operatorNonce
+            $e3Cursor.windowsBuild = $E3CursorPin.pilot.windowsBuild
         }
         $payload.e3Cursor = $e3Cursor
     }
@@ -402,7 +403,7 @@ function Save-E3CursorConfig {
         maximumPhysicalDelta = $E3CursorPin.maximumPhysicalDelta
     }
     if ($E3CursorPin.ContainsKey('pilot')) {
-        foreach ($field in @('repeatMode', 'loopbackKey', 'operatorNonce', 'loopbackPort')) {
+        foreach ($field in @('repeatMode', 'loopbackKey', 'operatorNonce', 'loopbackPort', 'windowsBuild')) {
             $phaseConfig[$field] = $E3CursorPin.pilot[$field]
         }
         if ($phaseConfig.repeatMode -ceq 'cursor-repeat-baseline-1') {
@@ -553,6 +554,12 @@ function Invoke-ConsolePhase([string]$Phase) {
             $joinedExit = if ($result.ok) { 0x2E21 } else { 0x2E22 }
             if ($taskInfo.LastTaskResult -ne $joinedExit) {
                 throw "Console phase $Phase has no matching joined exit code. Task result $($taskInfo.LastTaskResult)."
+            }
+            if ($E3CursorPin -and $E3CursorPin.ContainsKey('pilot') -and $result.ok) {
+                $reportedBuild = $result.PSObject.Properties['windowsBuild']
+                if (!$reportedBuild -or $reportedBuild.Value -cne $E3CursorPin.pilot.windowsBuild) {
+                    throw "Console phase $Phase did not report the pinned Windows servicing build."
+                }
             }
             if ($FirstPartyE1Doctor -and $Phase -eq 'Exercise' -and
                 $result.doctorObserverExit -ne 'verified' -and ($result.ok -or $result.doctorObserverExit -ne 'not-started')) {
@@ -881,7 +888,12 @@ if ($FirstPartyE1) {
     } else { 'E3Cursor' }
     $report.e3ArchiveSha256 = $e3.archiveSha256
     if ($E3CursorPin -and $E3CursorPin.ContainsKey('pilot')) {
+        $ubr = Get-ItemPropertyValue -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name UBR
+        if ("$($os.BuildNumber).$ubr" -cne $E3CursorPin.pilot.windowsBuild) {
+            throw 'Elevated E3 preflight did not observe the pinned Windows servicing build.'
+        }
         $report.exercise = 'E3Cursor'
+        $report.windowsBuild = "$($os.BuildNumber).$ubr"
         $report.e3PilotMode = $E3CursorPin.pilot.repeatMode
         $report.e3PilotOperatorNonce = $E3CursorPin.pilot.operatorNonce
     }

@@ -304,7 +304,10 @@ foreach ($phase in 'baseline', 'guarded-smoke') {
     $mode = "cursor-repeat-$phase-$trials"
     $config = New-ConsoleConfigFixture -E3CursorPin @{
         archiveSha256 = 'worker-pin'; stage = '.'; python = 'python.exe'; calibrationMode = 'lease-edge-64-guarded-reset'
-        pilot = @{ repeatMode = $mode; operatorNonce = ('d' * 32); loopbackKey = ('e' * 64) }
+        pilot = @{ repeatMode = $mode; operatorNonce = ('d' * 32); loopbackKey = ('e' * 64); windowsBuild = '26100.9974' }
+    }
+    if ($config.e3Cursor.windowsBuild -cne '26100.9974') {
+        throw 'The protected emitter lost the pinned Windows servicing build.'
     }
     $e3Result = @{
         cursorRepeatComplete = $true; leaseRestored = $true; allChildrenJoined = $true
@@ -464,18 +467,23 @@ foreach ($observerState in 'unverified', 'verified', 'not-started') {
 $FirstPartyE1Doctor = $false
 Write-Output 'ARM E1 retains protected resources if doctor observer cleanup is unverified.'
 
-$E3CursorPin = @{ pilot = @{ repeatMode = 'cursor-repeat-guarded-smoke-2' } }
+$E3CursorPin = @{ pilot = @{ repeatMode = 'cursor-repeat-guarded-smoke-2'; windowsBuild = '26100.9974' } }
 $completion.ok = $true
 foreach ($case in @(
     @{ recoveryRequired = $null; authorized = $false },
     @{ recoveryRequired = $true; authorized = $false },
     @{ recoveryRequired = 'false'; authorized = $false },
+    @{ recoveryRequired = $false; build = '26100.9711'; authorized = $false },
+    @{ recoveryRequired = $false; build = $null; authorized = $false },
     @{ recoveryRequired = $false; authorized = $true }
 )) {
     $completion.Remove('e3PilotRecoveryRequired')
     if ($null -ne $case.recoveryRequired) {
         $completion.e3PilotRecoveryRequired = $case.recoveryRequired
     }
+    $completion.Remove('windowsBuild')
+    if (!$case.ContainsKey('build')) { $completion.windowsBuild = '26100.9974' }
+    elseif ($null -ne $case.build) { $completion.windowsBuild = $case.build }
     $scheduler = @{ reads = 0; lastRun = 1; exitCode = 0x2E21 }
     $report.exerciseProcessExit = 'not-started'
     $report.cleanupErrors = @()

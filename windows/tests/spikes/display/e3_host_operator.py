@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Prepare, dispatch once, and verify the two protected ARM64 E3 cursor pilots."""
+"""Prepare, dispatch once, and verify the two protected ARM64 E3 cursor pilots.
+
+Stage version 3 pins the guest Windows build and update revision (``windowsBuild``,
+for example ``26100.9974``). The guest worker signs the build it observed into its
+readiness receipt and result. The installer and every console phase report it. Each
+must equal the stage pin before a pilot can verify.
+"""
 
 import argparse
 import hashlib
@@ -23,10 +29,10 @@ PROFILES = {
     "baseline-1": ("baseline", 1, 55231, 54231, "cursor-repeat-baseline-1"),
     "guarded-smoke-2": ("guarded-smoke", 2, 55232, 54232, "cursor-repeat-guarded-smoke-2"),
 }
-STAGE_VERSION = 2
+STAGE_VERSION = 3
 STAGE_FIELDS = {
     "version", "guestUuid", "launcherPid", "bundle", "disk", "socket", "socketDevice",
-    "socketInode", "operatorRoute", "rawMouseDeviceSha256", "artifacts", "runs",
+    "socketInode", "operatorRoute", "rawMouseDeviceSha256", "artifacts", "runs", "windowsBuild",
 }
 ARTIFACTS = {"bootstrap": 128 * 1024, "archive": 96 * 1024**2, "e3Archive": 96 * 1024**2}
 MAX_RECORD = 65_536
@@ -48,6 +54,12 @@ def sha(data):
 
 def valid_hash(value):
     return type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value)
+
+
+def valid_build(value):
+    """Exact CurrentBuildNumber.UBR of a supported Windows 11 guest, such as 26100.9974."""
+    return (type(value) is str and re.fullmatch(r"[1-9][0-9]{4}\.(0|[1-9][0-9]{0,8})", value) is not None
+            and int(value.split(".")[0]) >= 26100)
 
 
 def canonical(value):
@@ -114,6 +126,7 @@ def commit_file(path, value):
 def structure(stage):
     require(set(stage) == STAGE_FIELDS and type(stage["version"]) is int and stage["version"] == STAGE_VERSION,
             "unexpected protected stage manifest")
+    require(valid_build(stage["windowsBuild"]), "invalid pinned Windows servicing build")
     require(type(stage["artifacts"]) is dict and set(stage["artifacts"]) == set(ARTIFACTS),
             "expected exactly the protected bootstrap and both archives")
     require(type(stage["runs"]) is dict and set(stage["runs"]) == set(PROFILES)
@@ -219,11 +232,12 @@ def staged_phase(state, pin, profile, *, live=False):
 def authenticate_ready(context, path, pin):
     require(valid_hash(pin), "ready receipt requires an independent SHA-256")
     receipt = object_json(current_file(path, MAX_RECORD, pin))
-    require(set(receipt) == {"identity", "port", "operatorNonce", "signature"}
+    require(set(receipt) == {"identity", "port", "operatorNonce", "windowsBuild", "signature"}
             and type(receipt["port"]) is int and receipt["port"] == context.guest_port
-            and receipt["operatorNonce"] == context.operator_nonce and valid_hash(receipt["signature"]),
+            and receipt["operatorNonce"] == context.operator_nonce
+            and receipt["windowsBuild"] == context.stage["windowsBuild"] and valid_hash(receipt["signature"]),
             "ready receipt differs from the protected phase staging")
-    body = {key: receipt[key] for key in ("identity", "port", "operatorNonce")}
+    body = {key: value for key, value in receipt.items() if key != "signature"}
     require(hmac.compare_digest(receipt["signature"], broker.tag(context.shared, b"ready", body)),
             "live guest readiness signature did not verify")
     identity = receipt["identity"]
@@ -268,11 +282,11 @@ def recover_scope(context, path, pin, *, live):
     replacement = object_json(current_file(path, MAX_STAGE, pin))
     scope = prove_stage(replacement, live=False)
     original = context.stage
-    fixed_fields = ("guestUuid", "bundle", "disk", "rawMouseDeviceSha256", "runs")
+    fixed_fields = ("guestUuid", "bundle", "disk", "rawMouseDeviceSha256", "runs", "windowsBuild")
     require(all(replacement[field] == original[field] for field in fixed_fields)
             and all(replacement["artifacts"][role]["sha256"] == original["artifacts"][role]["sha256"]
                     for role in ARTIFACTS),
-            "recovery stage changed the baseline clone, RawInput pin, protected runs, or artifact bytes")
+            "recovery stage changed the baseline clone, Windows build, RawInput pin, protected runs, or artifact bytes")
     if live:
         require(qmp.prove_local(scope) == (scope.route.name, *scope.peer),
                 "live recovery QMP socket differs from the operator stage pin")
@@ -290,7 +304,8 @@ def dispatch(state, pin, profile, ready, ready_sha, *, dry_run=False, execute=No
     if profile == "guarded-smoke-2":
         baseline = staged_phase(state, pin, "baseline-1")
         prior = read_host_seal(baseline, "verified.json", b"host-operator-verified")
-        require(prior["profile"] == "baseline-1" and identity["runNonce"] != prior["runNonce"]
+        require(prior["profile"] == "baseline-1" and prior["windowsBuild"] == context.stage["windowsBuild"]
+                and identity["runNonce"] != prior["runNonce"]
                 and identity["leaseNonce"] != prior["leaseNonce"], "guarded pilot lacks a distinct verified baseline")
     claim = {"stageSha256": pin, "profile": profile, "readySha256": ready_sha, "identity": identity}
     require(not (context.directory / "claim.json").exists(), "pilot phase already claimed; do not retry")
@@ -430,6 +445,9 @@ def check_installer(context, report, result):
                     for phase, row in console.items())
             and console["Baseline"]["topology"] == console["Restored"]["topology"],
             "installer report did not verify scheduled joins and topology restoration")
+    require(report["windowsBuild"] == context.stage["windowsBuild"]
+            and all(row["windowsBuild"] == report["windowsBuild"] for row in console.values()),
+            "installer and all three limited console reports must match the pinned Windows servicing build")
     captured = console["Exercise"]["e3Cursor"]
     require(captured["archiveSha256"].lower() == context.stage["artifacts"]["e3Archive"]["sha256"]
             and canonical(captured["measurement"]) == canonical(result),
@@ -445,7 +463,7 @@ def verify(state, pin, profile, result_path, result_sha, wire_path, wire_sha, in
     result = object_json(current_file(result_path, MAX_RECORD, result_sha))
     baseline = profile == "baseline-1"
     required = {"cursorRepeatComplete", "processes", "leaseRestored", "allChildrenJoined",
-                "identity", "transcriptSha256", "guestRawInputWitness", "signature"}
+                "identity", "transcriptSha256", "guestRawInputWitness", "windowsBuild", "signature"}
     if baseline:
         required.add("baselineRawInputSha256")
     require(required <= set(result) <= required | {"error"}
@@ -455,6 +473,7 @@ def verify(state, pin, profile, result_path, result_sha, wire_path, wire_sha, in
     require(hmac.compare_digest(result["signature"], broker.tag(context.shared, b"result", body))
             and all(result[key] is True for key in ("cursorRepeatComplete", "leaseRestored", "allChildrenJoined"))
             and result["guestRawInputWitness"] is baseline
+            and result["windowsBuild"] == context.stage["windowsBuild"]
             and canonical(result["identity"]) == canonical(claim["identity"])
             and result["transcriptSha256"] == wire_sha,
             "signed native guest completion differs from the protected pilot")
@@ -491,7 +510,8 @@ def verify(state, pin, profile, result_path, result_sha, wire_path, wire_sha, in
     proof = {"stageSha256": pin, "profile": profile, "runNonce": identity["runNonce"],
              "leaseNonce": identity["leaseNonce"], "guestResultSha256": result_sha, "guestTranscriptSha256": wire_sha,
              "installerResultSha256": installer_sha, "installerRunId": installer["runId"],
-             "hostJournalSignature": host["journalSignature"], "fullE3Qualified": False}
+             "hostJournalSignature": host["journalSignature"], "windowsBuild": context.stage["windowsBuild"],
+             "fullE3Qualified": False}
     if baseline:
         proof["baselineRawInputSha256"] = baseline_raw_sha
     if "recoveryStageSha256" in claim:

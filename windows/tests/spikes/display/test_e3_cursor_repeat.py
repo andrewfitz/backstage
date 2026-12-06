@@ -1,5 +1,8 @@
 from queue import Queue
+import sys
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import run_e3_cursor_repeat as worker
 from test_e3_loopback_guest import IDENTITY
@@ -143,6 +146,36 @@ class WorkerTests(unittest.TestCase):
         self.assertNotIn(("sink", "fixed-reset"), timeline)
         with self.assertRaisesRegex(RuntimeError, "incomplete"):
             repeat.finish()
+
+    def test_build_reads_current_build_and_update_revision_from_the_64_bit_view(self):
+        opened = []
+
+        class Key:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+        values = {"CurrentBuildNumber": ("26100", 1), "UBR": (9974, 4)}
+        registry = SimpleNamespace(
+            HKEY_LOCAL_MACHINE="HKLM", KEY_READ=1, KEY_WOW64_64KEY=0x100,
+            OpenKey=lambda root, path, access: opened.append((root, path, access)) or Key(),
+            QueryValueEx=lambda _key, name: values[name])
+        with patch.dict(sys.modules, {"winreg": registry}):
+            self.assertEqual(worker.read_windows_build(), "26100.9974")
+        self.assertEqual(opened, [("HKLM", r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", 0x101)])
+
+    def test_unpinned_servicing_build_stops_before_any_child_or_listener(self):
+        jobs = []
+        config = {"windowsBuild": "26100.9974", "repeatMode": "cursor-repeat-baseline-1"}
+        with patch.object(worker, "read_windows_build", return_value="26100.9711"), \
+                patch.object(worker, "Child") as child, patch.object(worker, "bind_loopback") as listen:
+            with self.assertRaisesRegex(Exception, "Windows servicing build"):
+                worker.run(config, None, None, jobs, {})
+        child.assert_not_called()
+        listen.assert_not_called()
+        self.assertEqual(jobs, [])
 
 
 if __name__ == "__main__":

@@ -431,7 +431,19 @@ def batch_key(config):
     return key
 
 
+def read_windows_build():
+    import winreg
+
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+                        access=winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as version:
+        build, _ = winreg.QueryValueEx(version, "CurrentBuildNumber")
+        revision, _ = winreg.QueryValueEx(version, "UBR")
+    return f"{build}.{revision}"
+
+
 def run(config, output, stage, jobs, result):
+    windows_build = read_windows_build()
+    require(windows_build == config["windowsBuild"], "Unexpected Windows servicing build for E3 readiness")
     phase, count = MODES[config["repeatMode"]]
     require(config["focusPrimaryBounds"] == PRIMARY and config["focusSlotBounds"] == BOUNDS
             and config["focusOrigin"] == ORIGIN and config["maximumPhysicalDelta"] == 16,
@@ -528,7 +540,8 @@ def run(config, output, stage, jobs, result):
         repeat.verify_position(ORIGIN)
         listener = held.enter_context(bind_loopback(port))
         result["identity"] = identity
-        readiness = {"identity": identity, "port": port, "operatorNonce": operator_nonce}
+        readiness = {"identity": identity, "port": port, "operatorNonce": operator_nonce,
+                     "windowsBuild": windows_build}
         readiness["signature"] = hmac.new(key, b"ready\0" + canonical(readiness), hashlib.sha256).hexdigest()
         wire_path = output / "loopback-wire.jsonl"
         if full:
@@ -566,6 +579,8 @@ def run(config, output, stage, jobs, result):
                 and control.metadata()["control.jsonl"]["records"] == streams["ROLE_LIMITS"]["control"][1]
                 and observer.metadata()["observer.jsonl"]["records"] == streams["ROLE_LIMITS"]["observer"][1],
                 "Full worker did not retain the exact 10,000-trial transcript")
+    require(read_windows_build() == windows_build, "Windows servicing build changed during E3 motion")
+    result["windowsBuild"] = windows_build
     result["guestRawInputWitness"] = require_raw
     result["cursorRepeatComplete"] = True
 

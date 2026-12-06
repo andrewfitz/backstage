@@ -43,6 +43,7 @@ param(
     [int]$E3MaximumPhysicalDelta,
     [ValidateSet('cursor-repeat-baseline-1', 'cursor-repeat-guarded-smoke-2', 'cursor-repeat-guarded')][string]$E3PilotMode,
     [string]$E3PilotGrant,
+    [ValidatePattern('^[1-9][0-9]{4}\.(0|[1-9][0-9]{0,8})$')][string]$E3PilotWindowsBuild,
     [ValidateScript({ $_ -eq 0 -or ($_ -ge 30 -and $_ -le 600) })][int]$ScaleSettingsSeconds = 0
 )
 
@@ -341,9 +342,11 @@ $e3 = $null
 $wideEdge = $E3CalibrationMode -ceq 'lease-edge-64-guarded-reset'
 $fullCursor = $E3PilotMode -ceq 'cursor-repeat-guarded'
 if ($E3PilotMode) {
-    if (!$E3Cursor -or !$wideEdge -or $E3SealKey -or ![IO.Path]::IsPathRooted($E3PilotGrant)) {
+    if (!$E3Cursor -or !$wideEdge -or $E3SealKey -or !$E3PilotWindowsBuild -or ![IO.Path]::IsPathRooted($E3PilotGrant)) {
         throw 'The E3 repeat pilot requires the wide owned lease and independent one-use transport pins.'
     }
+    $ubr = Get-ItemPropertyValue -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name UBR
+    if ("$($os.BuildNumber).$ubr" -cne $E3PilotWindowsBuild) { throw 'Unexpected Windows servicing build for E3.' }
     $grantPath = [IO.FileInfo]::new($E3PilotGrant)
     $grantPhase = switch -CaseSensitive ($E3PilotMode) {
         'cursor-repeat-baseline-1' { 'baseline' }
@@ -373,8 +376,8 @@ if ($E3PilotMode) {
         $grant.rawMouseDeviceSha256 -ceq ('0' * 64)) {
         throw 'The E3 repeat grant requires one transport key, one operator nonce, and the independent RawInput pin.'
     }
-} elseif ($E3PilotGrant) {
-    throw 'The E3 repeat grant requires an explicit pilot mode.'
+} elseif ($E3PilotGrant -or $E3PilotWindowsBuild) {
+    throw 'The E3 repeat grant and build pin require an explicit pilot mode.'
 }
 $ownedSetup = $wideEdge -or $E3CalibrationMode -cin @('lease-edge-setup', 'lease-edge-guarded-reset')
 if (($E3CalibrationMode -and !$E3Cursor) -or
@@ -462,6 +465,7 @@ if ($E3Cursor) {
             operatorNonce = $grant.operatorNonce
             loopbackPort = $loopbackPort
             rawMouseDeviceSha256 = $grant.rawMouseDeviceSha256
+            windowsBuild = $E3PilotWindowsBuild
         }
     }
 }

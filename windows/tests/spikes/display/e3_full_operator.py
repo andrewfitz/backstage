@@ -87,6 +87,7 @@ def prove_full(stage, *, live=False):
                 and proof["runNonce"] == identity["runNonce"] and proof["leaseNonce"] == identity["leaseNonce"]
                 and proof["hostJournalSignature"] == host["journalSignature"]
                 and proof["fullE3Qualified"] is False and broker.nonce(proof["installerRunId"])
+                and proof["windowsBuild"] == stage["windowsBuild"]
                 and all(pilot.valid_hash(proof[name]) for name in (
                     "guestResultSha256", "guestTranscriptSha256", "installerResultSha256")),
                 "pilot did not independently verify protected cursor, host journal and installer teardown")
@@ -218,9 +219,10 @@ def verify(state, pin, joined, manifest, manifest_sha):
     install = small("protected-result.json", pilot.MAX_INSTALLER)
     body = {k: v for k, v in guest.items() if k != "signature"}
     expected = {"cursorRepeatComplete", "processes", "guestRawInputWitness", "identity",
-                "transcriptSha256", "streams", "leaseRestored", "allChildrenJoined", "signature"}
+                "transcriptSha256", "streams", "leaseRestored", "allChildrenJoined", "windowsBuild", "signature"}
     require(expected <= set(guest) <= expected | {"error"} and guest.get("error") is None
             and all(guest[k] is True for k in ("cursorRepeatComplete", "leaseRestored", "allChildrenJoined"))
+            and guest["windowsBuild"] == context.stage["windowsBuild"]
             and guest["guestRawInputWitness"] is False and pilot.canonical(guest["identity"]) == pilot.canonical(identity)
             and pilot.valid_hash(guest["signature"])
             and hmac.compare_digest(guest["signature"], broker.tag(context.shared, b"result", body)),
@@ -242,7 +244,7 @@ def verify(state, pin, joined, manifest, manifest_sha):
              "leaseNonce": identity["leaseNonce"], "installerRunId": run_id,
              "manifestSha256": manifest_sha, "hostJournalSignature": host["journalSignature"],
              "trials": COUNT, "callbackP99Ns": p99, "ordinaryGuarded10000Verified": True,
-             "fullE3Qualified": False}
+             "windowsBuild": context.stage["windowsBuild"], "fullE3Qualified": False}
     pilot.seal_host(context, "verified.json", b"host-operator-verified", proof)
     return proof
 

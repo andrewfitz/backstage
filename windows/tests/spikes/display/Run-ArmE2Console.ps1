@@ -768,6 +768,15 @@ public static class ArmE2Token {
         }
     } finally { $identity.Dispose() }
     Assert-WorkerPlatform
+    $pilotCursor = $config.PSObject.Properties['e3Cursor']
+    if ($pilotCursor -and $pilotCursor.Value.PSObject.Properties['repeatMode']) {
+        $current = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name CurrentBuildNumber, UBR
+        $result.windowsBuild = "$($current.CurrentBuildNumber).$($current.UBR)"
+        $pinnedBuild = $pilotCursor.Value.PSObject.Properties['windowsBuild']
+        if (!$pinnedBuild -or $result.windowsBuild -cne $pinnedBuild.Value) {
+            throw 'The limited E3 worker did not observe the pinned Windows servicing build.'
+        }
+    }
     if ([BackstageE0.Native]::SetThreadDpiAwarenessContext([IntPtr](-4)) -eq [IntPtr]::Zero) {
         throw 'Cannot set per-monitor DPI awareness.'
     }
