@@ -30,11 +30,14 @@ $function = $parsed['Run-ArmE2Console.ps1'].Find({
     $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Get-E3PilotResult'
 }, $true)
 . ([scriptblock]::Create($function.Extent.Text))
-$saveFunction = $parsed['Invoke-ArmE2.ps1'].Find({
-    param($node)
-    $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Save-ConsoleConfig'
-}, $true)
-. ([scriptblock]::Create($saveFunction.Extent.Text))
+foreach ($emitter in 'Save-ConsoleConfig', 'Save-E3CursorConfig') {
+    $saveFunction = $parsed['Invoke-ArmE2.ps1'].Find({
+        param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $emitter
+    }, $true)
+    . ([scriptblock]::Create($saveFunction.Extent.Text))
+}
+function Assert-TrustedFile([string]$Path) { }
 $temporary = Join-Path ([IO.Path]::GetTempPath()) ("e3-offline-" + [guid]::NewGuid().ToString('N'))
 $config = @{ output = $temporary }
 $directory = Join-Path $temporary 'E3Cursor'
@@ -98,7 +101,8 @@ $mac = 'offline'
 $PinnedInputs = @{ 'fixture.exe' = ('A' * 64) }
 $ArchiveSha256 = 'B' * 64
 $consolePackage = 'package'
-$e3Config = 'cursor-config.json'
+$e3Config = Join-Path ([IO.Path]::GetTempPath()) ("e3-cursor-offline-" + [guid]::NewGuid().ToString('N') + '.json')
+$instance = 'ROOT\BACKSTAGEDISPLAY\0000'
 $report = @{ console = @{}; signedDllSha256 = 'offline'; catalogSha256 = 'offline' }
 $FirstPartyE1 = [Management.Automation.SwitchParameter]$false
 $FirstPartyE1Doctor = [Management.Automation.SwitchParameter]$false
@@ -122,20 +126,32 @@ try {
         $saved.e3Cursor.PSObject.Properties['operatorNonce']) {
         throw 'The existing one-pair configuration includes unexpected pilot fields.'
     }
-    foreach ($mode in @('cursor-repeat-baseline-1', 'cursor-repeat-guarded-smoke-2')) {
+    $E3CursorPin.crossDelta = @(-8, 0)
+    $E3CursorPin.primaryBounds = @(0, 0, 1024, 768)
+    $E3CursorPin.slotBounds = @(-1920, -1016, 1920, 1080)
+    foreach ($mode in @('cursor-repeat-baseline-1', 'cursor-repeat-guarded-smoke-2', 'cursor-repeat-guarded')) {
         [IO.File]::Delete($config)
+        [IO.File]::Delete($e3Config)
         $E3CursorPin.pilot = @{ repeatMode = $mode; operatorNonce = ('d' * 32); loopbackKey = ('e' * 64)
-            rawMouseDeviceSha256 = ('f' * 64) }
+            loopbackPort = 54231; rawMouseDeviceSha256 = ('f' * 64); windowsBuild = '26100.9974' }
         Save-ConsoleConfig
         $saved = Get-Content -LiteralPath $config -Raw | ConvertFrom-Json
         if ($saved.e3Cursor.repeatMode -cne $mode -or $saved.e3Cursor.operatorNonce -cne ('d' * 32) -or
+            $saved.e3Cursor.windowsBuild -cne '26100.9974' -or
             $saved.e3Cursor.PSObject.Properties['loopbackKey'] -or
             $saved.e3Cursor.PSObject.Properties['rawMouseDeviceSha256']) {
-            throw 'The pilot console configuration changed or exposed its private key.'
+            throw 'The pilot console configuration changed, lost its build pin, or exposed its private key.'
+        }
+        Save-E3CursorConfig
+        $worker = Get-Content -LiteralPath $e3Config -Raw | ConvertFrom-Json
+        if ($worker.repeatMode -cne $mode -or $worker.windowsBuild -cne '26100.9974' -or
+            $worker.loopbackKey -cne ('e' * 64) -or $worker.operatorNonce -cne ('d' * 32)) {
+            throw 'The protected cursor worker configuration lost its pilot or build pins.'
         }
     }
 } finally {
     [IO.File]::Delete($config)
     [IO.File]::Delete("$config.pending")
+    [IO.File]::Delete($e3Config)
 }
-Write-Output 'Parsed five PowerShell files, compiled the handle verifier, and verified optional configs and cleanup gates.'
+Write-Output 'Parsed five PowerShell files, compiled the handle verifier, and verified optional configs, build pins and cleanup gates.'

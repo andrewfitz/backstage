@@ -22,7 +22,8 @@ param(
     [switch]$FirstPartyE1Doctor,
     [switch]$E8PreShow,
     [hashtable]$E3CursorPin,
-    [hashtable]$E3FocusPin
+    [hashtable]$E3FocusPin,
+    [ValidateScript({ $_ -eq 0 -or ($_ -ge 30 -and $_ -le 600) })][int]$ScaleSettingsSeconds = 0
 )
 
 Set-StrictMode -Version Latest
@@ -46,6 +47,14 @@ if ($E3FocusPin -and ($FirstPartyE1 -or $E8PreShow -or $E3CursorPin)) {
 }
 if ($E8PreShow -and ($FirstPartyE1 -or $PSBoundParameters.ContainsKey('E3CursorPin'))) {
     throw 'Select the protected E8 fixture separately.'
+}
+if ($ScaleSettingsSeconds -gt 0) {
+    if ($FirstPartyE1 -or $X64FirstPartyE1 -or $E8PreShow -or $PSBoundParameters.ContainsKey('E3CursorPin') -or $E3FocusPin) {
+        throw 'Select the protected Settings scale trial separately.'
+    }
+    if ($TaskWaitSeconds -lt $ScaleSettingsSeconds + 90) {
+        throw 'The console task deadline needs 90 seconds beyond the Settings observation window.'
+    }
 }
 $entry = Join-Path $TrustedBundle 'Invoke-ArmE2.ps1'
 $run = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RunDirectory)
@@ -309,6 +318,7 @@ function Save-ConsoleConfig {
     $pending = "$config.pending"
     $topology = if ($report.console.Contains('Baseline')) { $report.console.Baseline.topology }
     $exerciseMode = if ($E8PreShow.IsPresent) { 'e8-pre-show' }
+        elseif ($ScaleSettingsSeconds -gt 0) { 'e2-scale-settings' }
         elseif ($FirstPartyE1Doctor.IsPresent) { 'e1-firstparty-doctor' }
         elseif ($X64Q35LeaseOnly.IsPresent) { 'e1-q35-default-lease' }
         elseif ($FirstPartyE1.IsPresent) { 'e1-firstparty' }
@@ -333,9 +343,11 @@ function Save-ConsoleConfig {
         if ($E3CursorPin.ContainsKey('pilot')) {
             $e3Cursor.repeatMode = $E3CursorPin.pilot.repeatMode
             $e3Cursor.operatorNonce = $E3CursorPin.pilot.operatorNonce
+            $e3Cursor.windowsBuild = $E3CursorPin.pilot.windowsBuild
         }
         $payload.e3Cursor = $e3Cursor
     }
+    if ($exerciseMode -ceq 'e2-scale-settings') { $payload.scaleSettingsSeconds = $ScaleSettingsSeconds }
     if ($exerciseMode -ceq 'e3-focus') {
         $payload.e3Focus = @{
             stage = $E3FocusPin.stage; python = $E3FocusPin.python; config = $e3FocusConfig
@@ -391,7 +403,7 @@ function Save-E3CursorConfig {
         maximumPhysicalDelta = $E3CursorPin.maximumPhysicalDelta
     }
     if ($E3CursorPin.ContainsKey('pilot')) {
-        foreach ($field in @('repeatMode', 'loopbackKey', 'operatorNonce', 'loopbackPort')) {
+        foreach ($field in @('repeatMode', 'loopbackKey', 'operatorNonce', 'loopbackPort', 'windowsBuild')) {
             $phaseConfig[$field] = $E3CursorPin.pilot[$field]
         }
         if ($phaseConfig.repeatMode -ceq 'cursor-repeat-baseline-1') {
@@ -542,6 +554,12 @@ function Invoke-ConsolePhase([string]$Phase) {
             $joinedExit = if ($result.ok) { 0x2E21 } else { 0x2E22 }
             if ($taskInfo.LastTaskResult -ne $joinedExit) {
                 throw "Console phase $Phase has no matching joined exit code. Task result $($taskInfo.LastTaskResult)."
+            }
+            if ($E3CursorPin -and $E3CursorPin.ContainsKey('pilot') -and $result.ok) {
+                $reportedBuild = $result.PSObject.Properties['windowsBuild']
+                if (!$reportedBuild -or $reportedBuild.Value -cne $E3CursorPin.pilot.windowsBuild) {
+                    throw "Console phase $Phase did not report the pinned Windows servicing build."
+                }
             }
             if ($FirstPartyE1Doctor -and $Phase -eq 'Exercise' -and
                 $result.doctorObserverExit -ne 'verified' -and ($result.ok -or $result.doctorObserverExit -ne 'not-started')) {
@@ -816,6 +834,7 @@ $pnputil = Join-Path $env:SystemRoot 'System32\pnputil.exe'
 $reportPath = Join-Path $protected 'result.json'
 $trialName = if ($X64Q35LeaseOnly) { 'e1-q35-default-lease' }
     elseif ($E8PreShow) { 'e8-pre-show' }
+    elseif ($ScaleSettingsSeconds -gt 0) { 'e2-scale-settings' }
     elseif ($FirstPartyE1Doctor) { 'e1-firstparty-doctor' }
     elseif ($FirstPartyE1) { 'e1-firstparty' }
     else { 'e2' }
@@ -831,6 +850,7 @@ $report = [ordered]@{
     error = $null; cleanupErrors = @(); exerciseProcessExit = 'not-started'
     native = [ordered]@{}; nativeProcessExit = 'not-started'
 }
+if ($ScaleSettingsSeconds -gt 0) { $report.scaleSettingsSeconds = $ScaleSettingsSeconds }
 if ($X64FirstPartyE1) {
     $stateDirectory = "$run.x64-state-$runId"
     $report.x64Installer = [ordered]@{
@@ -868,7 +888,12 @@ if ($FirstPartyE1) {
     } else { 'E3Cursor' }
     $report.e3ArchiveSha256 = $e3.archiveSha256
     if ($E3CursorPin -and $E3CursorPin.ContainsKey('pilot')) {
+        $ubr = Get-ItemPropertyValue -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name UBR
+        if ("$($os.BuildNumber).$ubr" -cne $E3CursorPin.pilot.windowsBuild) {
+            throw 'Elevated E3 preflight did not observe the pinned Windows servicing build.'
+        }
         $report.exercise = 'E3Cursor'
+        $report.windowsBuild = "$($os.BuildNumber).$ubr"
         $report.e3PilotMode = $E3CursorPin.pilot.repeatMode
         $report.e3PilotOperatorNonce = $E3CursorPin.pilot.operatorNonce
     }

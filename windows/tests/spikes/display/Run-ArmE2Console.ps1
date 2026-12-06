@@ -421,7 +421,7 @@ function Invoke-Exercise {
     $exerciseMode = $config.exerciseMode
     if ($exerciseMode -isnot [string] -or
         $exerciseMode -cnotin @('e2', 'e1-firstparty', 'e1-firstparty-doctor', 'e1-q35-default-lease',
-            'e3-cursor', 'e3-focus', 'e8-pre-show')) {
+            'e2-scale-settings', 'e3-cursor', 'e3-focus', 'e8-pre-show')) {
         throw 'Expected one exact protected console exercise mode.'
     }
     $result.exerciseMode = $exerciseMode
@@ -440,6 +440,17 @@ function Invoke-Exercise {
         }
     } elseif ($null -ne $focusProperty) {
         throw 'Only the protected focus exercise may carry focus configuration.'
+    }
+    $scaleProperty = $config.PSObject.Properties['scaleSettingsSeconds']
+    if ($exerciseMode -ceq 'e2-scale-settings') {
+        # JSON integers are Int32 under Windows PowerShell 5.1 and Int64 under PowerShell 7.
+        if ($null -eq $scaleProperty -or
+            ($scaleProperty.Value -isnot [int] -and $scaleProperty.Value -isnot [long]) -or
+            $scaleProperty.Value -lt 30 -or $scaleProperty.Value -gt 600) {
+            throw 'The protected Settings scale trial requires its 30 to 600 second observation window.'
+        }
+    } elseif ($null -ne $scaleProperty) {
+        throw 'Only the protected Settings scale trial may carry an observation window.'
     }
     Assert-Baseline 'staging'
     Invoke-LoggedProbe 'discover' $probe (@('discover') + $pins)
@@ -487,6 +498,25 @@ function Invoke-Exercise {
             throw 'E8 did not verify its fixed fixture stages and lease cleanup.'
         }
         $result.e8PreShow = $proof[0]
+        return
+    }
+    if ($exerciseMode -ceq 'e2-scale-settings') {
+        $name = 'scale-settings'
+        Invoke-LoggedProbe $name $probe (@('e2-scale-settings') + $pinnedInterface +
+            @([string]$scaleProperty.Value))
+        Assert-Complete $name
+        Assert-Baseline $name
+        $receiptNames = @('scale-before', 'scale-192-observed', 'scale-restored')
+        $receipts = @(Get-Content -LiteralPath (Join-Path $out "$name.stdout.txt") | ConvertFrom-Json |
+            Where-Object { $_.event -cin $receiptNames })
+        if (($receipts.event -join ',') -cne ($receiptNames -join ',') -or
+            $receipts[0].data.scale.dpi -ne 144 -or $receipts[1].data.scale.dpi -ne 192 -or
+            $receipts[2].data.scale.dpi -ne 144 -or
+            $receipts[2].data.activeTopologyUnchanged -ne $true -or
+            $receipts[2].data.savedTopologyUnchanged -ne $true) {
+            throw 'Scale Settings evidence did not verify the observed selection and restoration.'
+        }
+        $result.scaleSettings = $receipts
         return
     }
     Invoke-LoggedProbe 'control-contract' $contract @($device.devicePath)
@@ -738,6 +768,15 @@ public static class ArmE2Token {
         }
     } finally { $identity.Dispose() }
     Assert-WorkerPlatform
+    $pilotCursor = $config.PSObject.Properties['e3Cursor']
+    if ($pilotCursor -and $pilotCursor.Value.PSObject.Properties['repeatMode']) {
+        $current = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name CurrentBuildNumber, UBR
+        $result.windowsBuild = "$($current.CurrentBuildNumber).$($current.UBR)"
+        $pinnedBuild = $pilotCursor.Value.PSObject.Properties['windowsBuild']
+        if (!$pinnedBuild -or $result.windowsBuild -cne $pinnedBuild.Value) {
+            throw 'The limited E3 worker did not observe the pinned Windows servicing build.'
+        }
+    }
     if ([BackstageE0.Native]::SetThreadDpiAwarenessContext([IntPtr](-4)) -eq [IntPtr]::Zero) {
         throw 'Cannot set per-monitor DPI awareness.'
     }

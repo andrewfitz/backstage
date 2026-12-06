@@ -137,8 +137,47 @@ class FullTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "extra or changed"):
             evidence.verify(self.root, journal, self.context, self.identity, meta, host)
 
+    def pilot_admission(self, stage, baseline, get_pilot):
+        paths = {key: "d" * 64 for key in op.PROTECTED_MEMBERS}
+        before = dict(self.identity, trials=1, phase="baseline")
+        stack = ExitStack()
+        for item in (
+            patch.object(op, "pilot_lineage", return_value=(self.root, {"runs": {}, "artifacts": stage["artifacts"]})),
+            patch.object(pilot, "prove_stage", return_value=SimpleNamespace(uuid=before["guestUuid"])),
+            patch.object(op, "bytes_from_archive", return_value=paths),
+            patch.object(pilot, "current_file"), patch.object(pilot, "staged_phase", side_effect=get_pilot),
+            patch.object(pilot, "read_host_seal", return_value=baseline),
+            patch.object(pilot, "accept_host", return_value=({"profile": "baseline-1", "identity": before},
+                                                           {"journalSignature": "4" * 64})),
+        ):
+            stack.enter_context(item)
+        return stack
+
+    def baseline_proof(self, **changes):
+        return dict({
+            "profile": "baseline-1", "runNonce": self.identity["runNonce"], "leaseNonce": self.identity["leaseNonce"],
+            "hostJournalSignature": "4" * 64, "guestResultSha256": "5" * 64, "guestTranscriptSha256": "6" * 64,
+            "installerResultSha256": "7" * 64, "installerRunId": "8" * 32, "windowsBuild": "26100.9974",
+            "fullE3Qualified": False, "baselineRawInputSha256": "9" * 64,
+        }, **changes)
+
+    def test_pilot_receipt_from_another_servicing_build_cannot_admit_full_run(self):
+        stage = {"pilotStageSha256": "b" * 64, "windowsBuild": "26100.9974",
+                 "pilotVerified": {profile: "c" * 64 for profile in pilot.PROFILES},
+                 "artifacts": {"archive": {"path": "/unused/archive"}}}
+        calls = []
+
+        def get_pilot(_path, _pin, name):
+            calls.append(name)
+            return SimpleNamespace(directory=self.root, shared=b"1" * 32, host=b"2" * 32, phase="baseline")
+
+        with self.pilot_admission(stage, self.baseline_proof(windowsBuild="26100.9711"), get_pilot):
+            with self.assertRaisesRegex(ValueError, "pilot did not independently verify"):
+                op.prove_full(stage)
+        self.assertEqual(calls, ["baseline-1"])
+
     def test_missing_smoke_cannot_prepare_full_phase(self):
-        stage = {"pilotStageSha256": "b" * 64,
+        stage = {"pilotStageSha256": "b" * 64, "windowsBuild": "26100.9974",
                  "pilotVerified": {profile: "c" * 64 for profile in pilot.PROFILES},
                  "artifacts": {"archive": {"path": "/unused/archive"}}}
         paths = {key: "d" * 64 for key in op.PROTECTED_MEMBERS}
@@ -154,7 +193,7 @@ class FullTests(unittest.TestCase):
         baseline = {
             "profile": "baseline-1", "runNonce": before["runNonce"], "leaseNonce": before["leaseNonce"],
             "hostJournalSignature": "4" * 64, "guestResultSha256": "5" * 64, "guestTranscriptSha256": "6" * 64,
-            "installerResultSha256": "7" * 64, "installerRunId": "8" * 32,
+            "installerResultSha256": "7" * 64, "installerRunId": "8" * 32, "windowsBuild": "26100.9974",
             "fullE3Qualified": False, "baselineRawInputSha256": "9" * 64,
         }
         with patch.object(op, "pilot_lineage", return_value=(self.root, {"runs": {}, "artifacts": stage["artifacts"]})), \
@@ -187,10 +226,11 @@ class FullTests(unittest.TestCase):
                 op.dispatch(other, "2" * 64, None, "4" * 64)
             run.assert_called_once()
 
-    def test_v2_stage_and_grant_retain_the_independent_route_and_device_pins(self):
+    def test_v3_stage_and_grant_retain_the_independent_route_device_and_build_pins(self):
         prior = self.root / "prior"
         prior.mkdir(mode=0o700)
-        fields = dict(version=2, guestUuid=self.identity["guestUuid"], launcherPid=123,
+        fields = dict(version=pilot.STAGE_VERSION, windowsBuild="26100.9974",
+                      guestUuid=self.identity["guestUuid"], launcherPid=123,
                       bundle="/unused/clone.utm", disk="/unused/clone.utm/Data/clone.qcow2",
                       socket="/unused/e3-123456789abc.qmp", socketInode=3, socketDevice=1,
                       operatorRoute=dict(path="/unused/operator-route.json", sha256="1" * 64),
@@ -203,8 +243,15 @@ class FullTests(unittest.TestCase):
                      pilotStageSha256=pilot.sha(old_raw),
                      pilotVerified={name: "3" * 64 for name in pilot.PROFILES})
         self.assertEqual(op.pilot_lineage(stage), (prior, old))
+        self.assertEqual(pilot.STAGE_VERSION, 3)
+        for version in (1, 2):
+            with self.assertRaisesRegex(ValueError, "invalid ordinary"):
+                op.pilot_lineage(dict(stage, version=version))
+        without_build = {key: value for key, value in stage.items() if key != "windowsBuild"}
         with self.assertRaisesRegex(ValueError, "invalid ordinary"):
-            op.pilot_lineage(dict(stage, version=1))
+            op.pilot_lineage(without_build)
+        with self.assertRaisesRegex(ValueError, "differs from the pilot"):
+            op.pilot_lineage(dict(stage, windowsBuild="26100.9711"))
         with self.assertRaisesRegex(ValueError, "differs from the pilot"):
             op.pilot_lineage(dict(stage, operatorRoute=dict(fields["operatorRoute"], sha256="4" * 64)))
         with self.assertRaisesRegex(ValueError, "differs from the pilot"):

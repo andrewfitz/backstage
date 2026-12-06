@@ -42,7 +42,9 @@ param(
     [int[]]$E3ExpectedDisplacement,
     [int]$E3MaximumPhysicalDelta,
     [ValidateSet('cursor-repeat-baseline-1', 'cursor-repeat-guarded-smoke-2', 'cursor-repeat-guarded')][string]$E3PilotMode,
-    [string]$E3PilotGrant
+    [string]$E3PilotGrant,
+    [ValidatePattern('^[1-9][0-9]{4}\.(0|[1-9][0-9]{0,8})$')][string]$E3PilotWindowsBuild,
+    [ValidateScript({ $_ -eq 0 -or ($_ -ge 30 -and $_ -le 600) })][int]$ScaleSettingsSeconds = 0
 )
 
 Set-StrictMode -Version Latest
@@ -64,6 +66,14 @@ if (($FirstPartyE1 -and ($E3Cursor -or $E3FocusArchive)) -or ($E3Cursor -and $E3
     throw 'Select only one protected first-party E1 or E3 exercise.'
 }
 if ($E8PreShow -and ($FirstPartyE1 -or $E3Cursor -or $E3FocusArchive)) { throw 'Select the protected E8 fixture separately.' }
+if ($ScaleSettingsSeconds -gt 0) {
+    if ($FirstPartyE1 -or $FirstPartyE1Doctor -or $E3Cursor -or $E3FocusArchive -or $E8PreShow) {
+        throw 'Select the protected Settings scale trial separately.'
+    }
+    if ($TaskWaitSeconds -lt $ScaleSettingsSeconds + 90) {
+        throw 'The console task deadline needs 90 seconds beyond the Settings observation window.'
+    }
+}
 if (-not $E3Cursor -and @($PSBoundParameters.Keys | Where-Object {
     $_ -like 'E3*' -and $_ -notin @('E3Cursor', 'E3FocusArchive', 'E3FocusTrials', 'E3FocusArchiveSha256')
 }).Count) {
@@ -332,9 +342,11 @@ $e3 = $null
 $wideEdge = $E3CalibrationMode -ceq 'lease-edge-64-guarded-reset'
 $fullCursor = $E3PilotMode -ceq 'cursor-repeat-guarded'
 if ($E3PilotMode) {
-    if (!$E3Cursor -or !$wideEdge -or $E3SealKey -or ![IO.Path]::IsPathRooted($E3PilotGrant)) {
+    if (!$E3Cursor -or !$wideEdge -or $E3SealKey -or !$E3PilotWindowsBuild -or ![IO.Path]::IsPathRooted($E3PilotGrant)) {
         throw 'The E3 repeat pilot requires the wide owned lease and independent one-use transport pins.'
     }
+    $ubr = Get-ItemPropertyValue -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name UBR
+    if ("$($os.BuildNumber).$ubr" -cne $E3PilotWindowsBuild) { throw 'Unexpected Windows servicing build for E3.' }
     $grantPath = [IO.FileInfo]::new($E3PilotGrant)
     $grantPhase = switch -CaseSensitive ($E3PilotMode) {
         'cursor-repeat-baseline-1' { 'baseline' }
@@ -364,8 +376,8 @@ if ($E3PilotMode) {
         $grant.rawMouseDeviceSha256 -ceq ('0' * 64)) {
         throw 'The E3 repeat grant requires one transport key, one operator nonce, and the independent RawInput pin.'
     }
-} elseif ($E3PilotGrant) {
-    throw 'The E3 repeat grant requires an explicit pilot mode.'
+} elseif ($E3PilotGrant -or $E3PilotWindowsBuild) {
+    throw 'The E3 repeat grant and build pin require an explicit pilot mode.'
 }
 $ownedSetup = $wideEdge -or $E3CalibrationMode -cin @('lease-edge-setup', 'lease-edge-guarded-reset')
 if (($E3CalibrationMode -and !$E3Cursor) -or
@@ -453,6 +465,7 @@ if ($E3Cursor) {
             operatorNonce = $grant.operatorNonce
             loopbackPort = $loopbackPort
             rawMouseDeviceSha256 = $grant.rawMouseDeviceSha256
+            windowsBuild = $E3PilotWindowsBuild
         }
     }
 }
@@ -530,5 +543,6 @@ if ($E3Cursor) { $entryArgs.E3CursorPin = $e3Pin }
 if ($E3FocusArchive) { $entryArgs.E3FocusPin = $e3FocusPin }
 if ($X64ToolManifestSha256) { $entryArgs.X64ToolManifestSha256 = $X64ToolManifestSha256 }
 if ($X64Q35ProofSha256) { $entryArgs.X64Q35ProofSha256 = $X64Q35ProofSha256 }
+if ($ScaleSettingsSeconds -gt 0) { $entryArgs.ScaleSettingsSeconds = $ScaleSettingsSeconds }
 $entryScript = Join-Path $bundle 'Invoke-ArmE2.ps1'
 & $entryScript @entryArgs

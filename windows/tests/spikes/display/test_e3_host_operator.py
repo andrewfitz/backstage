@@ -21,6 +21,7 @@ class OperatorTests(unittest.TestCase):
             "version": op.STAGE_VERSION, "guestUuid": "12345678-1234-4234-9234-123456789012", "launcherPid": 35,
             "bundle": "/unused/clone.utm", "disk": "/unused/clone.utm/Data/clone.qcow2",
             "socket": "/unused/e3-123456789abc.qmp", "socketDevice": 1, "socketInode": 99,
+            "windowsBuild": "26100.9974",
             "operatorRoute": {"path": "/unused/operator-route.json", "sha256": "1" * 64},
             "rawMouseDeviceSha256": "2" * 64,
             "artifacts": {name: {"path": "/unused/" + name, "sha256": "4" * 64} for name in op.ARTIFACTS},
@@ -50,7 +51,8 @@ class OperatorTests(unittest.TestCase):
                     "phase": context.phase, "origin": op.broker.ORIGIN, "bounds": op.broker.SLOT,
                     "sink": {"pid": 10, "birth": 100, "hwnd": 120, "thread": 40},
                     "fixture": {"pid": 11, "birth": 101, "hwnd": 121, "thread": 41}, "trials": context.count}
-        body = {"identity": identity, "port": context.guest_port, "operatorNonce": context.operator_nonce}
+        body = {"identity": identity, "port": context.guest_port, "operatorNonce": context.operator_nonce,
+                "windowsBuild": self.stage["windowsBuild"]}
         if variation:
             body.update(variation)
         receipt = dict(body, signature=op.broker.tag(context.shared, b"ready", body))
@@ -125,6 +127,12 @@ class OperatorTests(unittest.TestCase):
                 self.dispatch(self.ready(variation={"operatorNonce": "f" * 32}))
             run.assert_not_called()
 
+    def test_previous_servicing_build_stops_even_if_guest_signed_it(self):
+        with patch.object(op.broker, "run_phase") as run:
+            with self.assertRaisesRegex(ValueError, "staging"):
+                self.dispatch(self.ready(variation={"windowsBuild": "26100.9711"}))
+            run.assert_not_called()
+
     def test_wrong_ready_hash_stops(self):
         ready, _ = self.ready()
         with self.assertRaisesRegex(ValueError, "SHA-256"):
@@ -189,14 +197,17 @@ class OperatorTests(unittest.TestCase):
         result = {"cursorRepeatComplete": True, "leaseRestored": True, "allChildrenJoined": True,
                   "identity": identity, "transcriptSha256": self.wire[1],
                   "guestRawInputWitness": True, "baselineRawInputSha256": self.witness[1],
+                  "windowsBuild": self.stage["windowsBuild"],
                   "processes": [{"name": name, "exit": 0, "errors": [], "joined": True, "forced": False}
                                 for name in op.CHILDREN]}
         result["signature"] = op.broker.tag(shared, b"result", result)
         self.result = self.put("result.json", result)
-        console = {phase: {"ok": True, "childrenJoined": True, "phase": phase, "topology": {"same": True}}
+        console = {phase: {"ok": True, "childrenJoined": True, "phase": phase, "topology": {"same": True},
+                           "windowsBuild": self.stage["windowsBuild"]}
                    for phase in ("Baseline", "Exercise", "Restored")}
         console["Exercise"]["e3Cursor"] = {"measurement": result, "archiveSha256": "4" * 64}
         installer = {"exercise": "E3Cursor", "platform": "ARM64", "phase": "complete", "ok": True,
+                     "windowsBuild": self.stage["windowsBuild"],
                      "error": None, "cleanupErrors": [], "exerciseProcessExit": "verified",
                      "nativeProcessExit": "verified", "runId": "5" * 32, "e3ArchiveSha256": "4" * 64,
                      "archiveSha256": "4" * 64, "baselinePnp": [1], "restoredPnp": [1], "console": console,
@@ -263,6 +274,47 @@ class OperatorTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "PnP"):
             op.verify(self.state, self.stage_pin, "baseline-1", *self.result, *self.wire, *changed, *self.witness)
         self.assertFalse((self.context().directory / "verified.json").exists())
+
+    def test_restored_console_from_another_build_cannot_unlock_guard(self):
+        self.dispatch(self.ready(), execute=self.fake_broker)
+        report = op.object_json(self.installer[0].read_bytes())
+        report["console"]["Restored"]["windowsBuild"] = "26100.9711"
+        changed = self.put("other-build.json", report)
+        with self.assertRaisesRegex(ValueError, "Windows servicing build"):
+            op.verify(self.state, self.stage_pin, "baseline-1", *self.result, *self.wire, *changed, *self.witness)
+        self.assertFalse((self.context().directory / "verified.json").exists())
+
+    def test_signed_result_from_another_build_cannot_unlock_guard(self):
+        self.dispatch(self.ready(), execute=self.fake_broker)
+        result = op.object_json(self.result[0].read_bytes())
+        result.pop("signature")
+        result["windowsBuild"] = "26100.9711"
+        result["signature"] = op.broker.tag(self.context().shared, b"result", result)
+        changed = self.put("other-build-result.json", result)
+        with self.assertRaisesRegex(ValueError, "signed native guest completion"):
+            op.verify(self.state, self.stage_pin, "baseline-1", *changed, *self.wire, *self.installer, *self.witness)
+        self.assertFalse((self.context().directory / "verified.json").exists())
+
+    def test_stage_requires_version_3_and_one_exact_servicing_build(self):
+        self.assertEqual(op.STAGE_VERSION, 3)
+        op.structure(self.stage)
+        with self.assertRaisesRegex(ValueError, "unexpected protected stage"):
+            op.structure(dict(self.stage, version=2))
+        with self.assertRaisesRegex(ValueError, "unexpected protected stage"):
+            op.structure({key: value for key, value in self.stage.items() if key != "windowsBuild"})
+        for build in ("22631.4317", "26100.09974", "26100", "26100.9974.1", " 26100.9974", 26100.9974, None):
+            with self.assertRaisesRegex(ValueError, "Windows servicing build"):
+                op.structure(dict(self.stage, windowsBuild=build))
+
+    def test_recovery_cannot_move_the_guard_to_another_build(self):
+        baseline = self.ready()
+        self.dispatch(baseline, execute=self.fake_broker)
+        op.verify(self.state, self.stage_pin, "baseline-1", *self.result, *self.wire, *self.installer, *self.witness)
+        path, digest = self.put("recovery.json", dict(self.stage, launcherPid=36, windowsBuild="26100.9711"))
+        with self.assertRaisesRegex(ValueError, "Windows build"):
+            self.dispatch(self.ready("guarded-smoke-2"), "guarded-smoke-2", dry_run=True,
+                          recovery_stage=path, recovery_sha=digest)
+        self.assertFalse((self.context("guarded-smoke-2").directory / "claim.json").exists())
 
     def test_baseline_requires_its_independent_raw_input_file(self):
         self.dispatch(self.ready(), execute=self.fake_broker)

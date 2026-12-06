@@ -252,6 +252,18 @@ impl Owner {
         ensure!(status.success(), "Owner process failed with {status}");
         Ok(self.child.id())
     }
+
+    fn unplug_and_join(mut self) -> Result<()> {
+        // EOF tells the existing owner worker to unplug with zero linger.
+        drop(self.input.take());
+        let status = poll(DISPLAY_WAIT, || Ok(self.child.try_wait()?))?
+            .context("The scale trial owner did not exit after unplug")?;
+        ensure!(
+            status.success(),
+            "The scale trial owner failed with {status}"
+        );
+        Ok(())
+    }
 }
 
 impl Drop for Owner {
@@ -537,6 +549,207 @@ fn inspect(pin: &DevicePin) -> Result<()> {
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+struct MonitorScale {
+    dpi: u32,
+    shell_percent: i32,
+}
+
+fn monitor_scale(path: &crate::topology::Path) -> Result<MonitorScale> {
+    Ok(MonitorScale {
+        dpi: window_dpi(path)?,
+        shell_percent: scale(path)?,
+    })
+}
+
+fn check_observed_owner(device: &Device, plug: Plug) -> Result<()> {
+    let session = Session::read()?;
+    session.require_console()?;
+    let state = device.state()?;
+    let owner = state.at(plug);
+    ensure!(
+        state.active_console_session_id == session.console
+            && state.slots.iter().filter(|slot| slot.state != 0).count() == 1
+            && owner.state == 1
+            && owner.owned_by_caller == 0
+            && owner.owner_session_id == session.console
+            && (owner.width, owner.height, owner.scale_percent)
+                == (plug.width, plug.height, plug.scale_percent),
+        "A single 1080p Backstage lease requested at 200% must remain owned by the console"
+    );
+    Ok(())
+}
+
+fn require_scale_device(pin: &DevicePin) -> Result<()> {
+    use crate::device::parse_guid;
+
+    ensure!(
+        pin.instance
+            .eq_ignore_ascii_case(backstage_driver_setup::INSTANCE_ID)
+            && parse_guid(&pin.class)? == parse_guid("75af3b33-656e-4d8b-b70a-2b58b93ebb38")?,
+        "Expected the exact Backstage trial device and interface"
+    );
+    Ok(())
+}
+
+fn observe_scale(guest: &GuestPin, pin: &DevicePin, slot: u32, seconds: u64) -> Result<()> {
+    ensure!(
+        (30..=600).contains(&seconds),
+        "Use a 30 to 600 second observation window"
+    );
+    require_scale_device(pin)?;
+    let plug = Plug {
+        slot,
+        width: 1920,
+        height: 1080,
+        scale_percent: 200,
+    };
+    plug.check()?;
+    guest.verify()?;
+    Session::read()?.require_console()?;
+    let device = Device::open(pin, false)?;
+    check_observed_owner(&device, plug)?;
+
+    let config = Config::active()?;
+    let active = config.snapshot()?;
+    let saved = Config::saved()?.snapshot()?;
+    let targets = config.target_inventory(&pin.instance)?;
+    let hidden = active.layout_target(&pin.instance)?;
+    let originals = active.originals(&pin.instance);
+    ensure!(
+        originals.len() == 1
+            && (hidden.bounds.x, hidden.bounds.y) != (0, 0)
+            && (hidden.bounds.width, hidden.bounds.height) == (plug.width, plug.height)
+            && targets.len() == 1
+            && targets[0]["edidIdsValid"] == true
+            && matches!(
+                targets[0]["edidManufactureId"].as_u64(),
+                Some(0x0d24 | 0x240d)
+            )
+            && targets[0]["edidProductCodeId"].as_u64() == Some(0xb500 + u64::from(slot))
+            && targets[0]["targetAvailable"] == true
+            && targets[0]["monitorPath"] == hidden.monitor_path,
+        "Cannot prove the exact Backstage display and its distinct original monitor"
+    );
+    let original = originals[0];
+    let original_scale = monitor_scale(original)?;
+    let baseline = monitor_scale(hidden)?;
+    let sample = || -> Result<MonitorScale> {
+        check_observed_owner(&device, plug)?;
+        ensure!(
+            monitor_scale(original)? == original_scale,
+            "Original monitor scale changed"
+        );
+        let measured = monitor_scale(hidden)?;
+        ensure!(
+            snapshot()? == active && Config::saved()?.snapshot()? == saved,
+            "Active or saved CCD topology changed during the scale observation"
+        );
+        check_observed_owner(&device, plug)?;
+        Ok(measured)
+    };
+    ensure!(
+        sample()? == baseline,
+        "Backstage pre-selection scale changed during readback"
+    );
+    emit(
+        "scale-before",
+        json!({
+            "slot":slot,"target":hidden.target,"monitorPath":hidden.monitor_path,
+            "bounds":hidden.bounds,"scale":baseline,"originalScale":original_scale,
+        }),
+    )?;
+    ensure!(
+        baseline.dpi == 144,
+        "Expected the 144 DPI R8 default before selecting a scale"
+    );
+
+    let started = Instant::now();
+    let limit = Duration::from_secs(seconds);
+    let mut previous = None;
+    let selected = poll(limit, || {
+        let current = sample()?;
+        let established = current.dpi == 192 && previous == Some(current);
+        previous = Some(current);
+        Ok(established.then_some(current))
+    })?
+    .context("The leased monitor did not reach 192 DPI")?;
+    emit(
+        "scale-192-observed",
+        json!({"slot":slot,"target":hidden.target,"scale":selected}),
+    )?;
+
+    previous = None;
+    poll(limit.saturating_sub(started.elapsed()), || {
+        let current = sample()?;
+        let restored = current == baseline && previous == Some(current);
+        previous = Some(current);
+        Ok(restored.then_some(()))
+    })?
+    .context("The leased monitor did not return to its original scale")?;
+    emit(
+        "scale-restored",
+        json!({
+            "slot":slot,"target":hidden.target,"scale":baseline,"originalScale":original_scale,
+            "activeTopologyUnchanged":true,"savedTopologyUnchanged":true,
+        }),
+    )
+}
+
+fn scale_settings_trial(guest: &GuestPin, pin: &DevicePin, seconds: u64) -> Result<()> {
+    ensure!(
+        (30..=600).contains(&seconds),
+        "Use a 30 to 600 second observation window"
+    );
+    require_scale_device(pin)?;
+    guest.verify()?;
+    Session::read()?.require_console()?;
+    let _lock = ExperimentLock::acquire()?;
+    let inspector = Device::open(pin, false)?;
+    require_console_driver(&inspector)?;
+    ensure!(
+        all_free(&inspector)?,
+        "The scale trial needs all Backstage slots free"
+    );
+    let baseline = snapshot()?;
+    check_baseline(&baseline, pin)?;
+    let args = OwnerArgs {
+        guest: guest.clone(),
+        pin: pin.clone(),
+        plug: Plug {
+            slot: 7,
+            width: 1920,
+            height: 1080,
+            scale_percent: 200,
+        },
+        baseline,
+        saved_baseline: Config::saved()?.snapshot()?,
+    };
+    let trial = (|| -> Result<()> {
+        let (owner, _lease) = Owner::start(&args)?;
+        let observation = (|| -> Result<()> {
+            let observed = observe_default(&args)?;
+            observed.check_originals(&args.baseline, &pin.instance)?;
+            Config::saved()?
+                .snapshot()?
+                .check_originals(&args.saved_baseline, &pin.instance)?;
+            observe_scale(guest, pin, args.plug.slot, seconds)
+        })();
+        match (observation, owner.unplug_and_join()) {
+            (Err(observation), Err(release)) => {
+                bail!("{observation:#}; owner release failed: {release:#}")
+            }
+            (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+            (Ok(()), Ok(())) => Ok(()),
+        }
+    })();
+    match (trial, wait_for_originals(&inspector, &args)) {
+        (Err(trial), Err(restore)) => bail!("{trial:#}; cleanup verification failed: {restore:#}"),
+        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+        (Ok(()), Ok(())) => emit("complete", json!({"ok":true})),
+    }
+}
+
 pub fn execute() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.as_slice() {
@@ -700,6 +913,34 @@ pub fn execute() -> Result<()> {
             };
             crate::production::q35_default_lease(&guest, &device, home.as_ref(), &proof)
         }
+        [mode, name, guid, mac, path, instance, class, slot, seconds]
+            if mode == "e2-observe-scale" =>
+        {
+            let guest = GuestPin {
+                name: name.clone(),
+                machine_guid: guid.clone(),
+                mac: mac.clone(),
+            };
+            let device = DevicePin {
+                path: path.clone(),
+                instance: instance.clone(),
+                class: class.clone(),
+            };
+            observe_scale(&guest, &device, slot.parse()?, seconds.parse()?)
+        }
+        [mode, name, guid, mac, path, instance, class, seconds] if mode == "e2-scale-settings" => {
+            let guest = GuestPin {
+                name: name.clone(),
+                machine_guid: guid.clone(),
+                mac: mac.clone(),
+            };
+            let device = DevicePin {
+                path: path.clone(),
+                instance: instance.clone(),
+                class: class.clone(),
+            };
+            scale_settings_trial(&guest, &device, seconds.parse()?)
+        }
         #[cfg(feature = "e4-signals")]
         [mode, name, guid, mac, adapter, nonce, seconds] if mode == "e4-signals" => {
             let guest = GuestPin {
@@ -829,7 +1070,7 @@ pub fn execute() -> Result<()> {
             }
         }
         _ => bail!(
-            "Usage: backstage-display-probe inspect DEVICE_PATH ROOT_INSTANCE INTERFACE_GUID\n       backstage-display-probe console-topology COMPUTER MACHINE_GUID MAC\n       backstage-display-probe node-preflight COMPUTER MACHINE_GUID MAC PROTECTED_DIRECTORY\n       backstage-display-probe e2 COMPUTER MACHINE_GUID MAC DEVICE_PATH ROOT_INSTANCE INTERFACE_GUID SLOT WIDTH HEIGHT SCALE"
+            "Usage: backstage-display-probe inspect DEVICE_PATH ROOT_INSTANCE INTERFACE_GUID\n       backstage-display-probe console-topology COMPUTER MACHINE_GUID MAC\n       backstage-display-probe node-preflight COMPUTER MACHINE_GUID MAC PROTECTED_DIRECTORY\n       backstage-display-probe e2 COMPUTER MACHINE_GUID MAC DEVICE_PATH ROOT_INSTANCE INTERFACE_GUID SLOT WIDTH HEIGHT SCALE\n       backstage-display-probe e2-observe-scale COMPUTER MACHINE_GUID MAC DEVICE_PATH ROOT_INSTANCE INTERFACE_GUID SLOT SECONDS\n       backstage-display-probe e2-scale-settings COMPUTER MACHINE_GUID MAC DEVICE_PATH ROOT_INSTANCE INTERFACE_GUID SECONDS"
         ),
     }
 }
