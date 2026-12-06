@@ -391,7 +391,7 @@ Every public command and option not listed is the same as on the Mac, with the s
 | `doctor` | Checks the Windows build (26100+), the driver, the monitor and layout, the guards, capture, mute, the hook DLLs, the isolated desktop |
 | `cleanup-displays`, `BACKSTAGE_LOCAL`, the CLI-install menu item | Removed: nothing to clean up, no stand-alone CLI build, the installer puts the CLI on `PATH` |
 | `settings hotkey` | Default `ctrl+alt+win+b` (`ctrl+alt+shift+b` if that won't register). Modifier names `ctrl`, `alt`, `shift`, `win` |
-| `settings auto-send` | Rules name an executable path or AppUserModelID. A running app is sent as is; relaunch-hidden only for a fresh start. Needs display mode |
+| `settings auto-send` | Rules name an executable path or AppUserModelID. A matching app is sent as is: its window moves to the hidden display and its process keeps running (never relaunched, since a saved preference doesn't show the app's state survives a restart). Needs display mode |
 | New settings | `mode`; `hook-dll on\|off` |
 | `screenshot` | Built from window surfaces. Default scale 1 (the Mac's is 2). `--full` takes `--display N` or `--mode isolated` when a session has apps on both |
 | `tree`, `find`, `action` | UIA control types and pattern names (`invoke`, `toggle`, `expand`, `select`, `scroll-into-view`, …) |
