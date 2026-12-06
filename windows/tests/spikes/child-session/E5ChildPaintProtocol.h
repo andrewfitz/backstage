@@ -39,7 +39,7 @@ inline Samples pattern(std::string_view nonce, bool second) {
 }
 
 inline bool matches(const Samples& expected, const Samples& observed) {
-    constexpr int tolerance = 24;
+    static constexpr int tolerance = 24;
     const auto close = [](int want, int got) {
         return -tolerance <= want - got && want - got <= tolerance;
     };
