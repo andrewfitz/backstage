@@ -335,6 +335,8 @@ Write-Output 'Both E3 repeat phases round-trip through the actual emitter, worke
 $runner = Join-Path $PSScriptRoot 'Invoke-ArmE2.ps1'
 $FirstPartyE1 = $false
 $FirstPartyE1Doctor = $false
+# Invoke-ArmE2.ps1 derives this at script scope; the extracted phase reads it.
+$frameCaptureEnabled = $false
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($runner, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
 foreach ($functionName in 'Invoke-ConsolePhase', 'Remove-OwnedTask', 'Invoke-Cleanup', 'Invoke-ProtectedTeardown', 'Read-FrameRequests') {
