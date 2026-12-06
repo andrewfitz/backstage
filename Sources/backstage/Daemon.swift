@@ -493,7 +493,7 @@ final class Daemon {
         finishClosing(now: now)
         if !extras.isEmpty, now >= nextRemovalCheck {
             nextRemovalCheck = now + 1
-            let pending = Launching.records()
+            let pending = launchRecordsForTick()
             // Read pending first: a launch may have just moved from pending to registered.
             if let apps = try? AppStore.read(allowMissing: !registryUnreadable && registry.isEmpty) {
                 for slot in extras.keys.sorted() {
@@ -982,6 +982,21 @@ final class Daemon {
     var launchesPending = false
     var orphanSince: [String: Double] = [:]
 
+    /// The launch records, read once for the tick's stray check, reap and display removal check.
+    /// Launches write records in their own processes (`backstage launch`, including auto-send's
+    /// relaunch), so the snapshot is reused only while the directory is unchanged: any record
+    /// written, rewritten (handed over) or removed since it was read forces a re-read. Dropped at
+    /// the start and end of every tick, and after the reap, which removes records itself.
+    private var launchRecordsCache: (version: FileVersion, records: [LaunchRecord])?
+    private func launchRecordsForTick() -> [LaunchRecord] {
+        let version = FileVersion(Launching.dir.path)
+        if let cache = launchRecordsCache, let version, cache.version == version { return cache.records }
+        let records = Launching.records()
+        // Sampled before listing, so a concurrent write triggers another read.
+        launchRecordsCache = version.map { ($0, records) }
+        return records
+    }
+
     func registered(_ pid: pid_t, _ birth: UInt64) throws -> Bool {
         let expectRegistry = registry.contains { $0.pid == pid && $0.matchesProcess }
         return try AppStore.read(allowMissing: !expectRegistry, matching: { $0.pid == pid }).contains {
@@ -997,8 +1012,10 @@ final class Daemon {
         guard !registryUnreadable, now >= nextReap else { return }
         nextReap = now + 1
         reapOrphanLaunches(deadSince: &orphanSince, registered: registered,
-                           didRegister: { pid, birth in self.toReveal[pid] = (birth, now + 15) }, log: log)
-        launchesPending = !Launching.records().isEmpty
+                           didRegister: { pid, birth in self.toReveal[pid] = (birth, now + 15) },
+                           records: launchRecordsForTick(), log: log)
+        launchRecordsCache = nil
+        launchesPending = !launchRecordsForTick().isEmpty
         revealRegistered(now: now)
     }
 
@@ -1092,7 +1109,8 @@ final class Daemon {
     func tick() {
         guard !stopping, !ticking else { return }
         ticking = true
-        defer { ticking = false }
+        launchRecordsCache = nil
+        defer { ticking = false; launchRecordsCache = nil }
         let now = ProcessInfo.processInfo.systemUptime
         // The lifecycle lock may still be held by a launch. Keep guarding while we wait.
         if let reason = pendingShutdown { shutdown(reason: reason) }
@@ -1198,7 +1216,7 @@ final class Daemon {
         // themselves; tests/strays.sh turns it on with a test display as the target.
         guard display.slot <= sharedDisplaySlots.upperBound || strayTestTargetSlot != nil else { return }
         guard !sendInFlight, !creatingDisplay, !registryUnreadable, pendingShutdown == nil else { straySince = [:]; return }
-        let pending = launchesPending ? Set(Launching.records().map { $0.id }) : []
+        let pending = launchesPending ? Set(launchRecordsForTick().map { $0.id }) : []
         let strays = findStrayWindows(displays: own.filter { $0.slot != strayTestTargetSlot }.map { ($0.slot, $0.bounds) },
                                       managed: managed, pendingLaunches: pending, windows: windows)
             .filter { $0.policy == .regular && !$0.launched }

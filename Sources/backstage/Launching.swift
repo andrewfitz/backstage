@@ -223,14 +223,16 @@ func hasLaunchToken(_ pid: pid_t, assignment: String) -> Bool {
 ///   session (or quit it if the session ran `stop` since); grace period `handOverWindow`.
 /// `final` (shutdown, with no launch able to run) takes every record now, with no grace period,
 /// and quits everything. `registered` tells apps that made it into the registry; `didRegister`
-/// is told about apps this registered. Returns the processes it quit.
+/// is told about apps this registered. `records`: the caller's current snapshot of Launching.records(),
+/// read just before (it must not predate a record's hand-over). Returns the processes it quit.
 @discardableResult
 func reapOrphanLaunches(deadSince: inout [String: Double], registered: (pid_t, UInt64) throws -> Bool,
                         final: Bool = false, didRegister: (pid_t, UInt64) -> Void = { _, _ in },
+                        records suppliedRecords: [LaunchRecord]? = nil,
                         log: (String) -> Void) -> [pid_t] {
     let now = Date().timeIntervalSince1970
     var quit: [pid_t] = []
-    let records = Launching.records()
+    let records = suppliedRecords ?? Launching.records()
     let recordIDs = Set(records.map(\.id))
     deadSince = deadSince.filter { recordIDs.contains($0.key) }
     for record in records where final || !record.cliAlive {
